@@ -39,7 +39,6 @@ if not hasattr(dist, "distribution"):
 from jax.typing import ArrayLike
 from numpyro.infer import MCMC, NUTS, SVI, Trace_ELBO, autoguide
 
-from . import fields as _fields_mod
 from ._utils import _safe_psd_root, _sigma_with_jitter
 from .cbm import CarbonBoxModel, SubspaceCBM
 from .data import Dataset
@@ -261,7 +260,12 @@ def _resolve_nuts_center_and_cov(
     init_u: ArrayLike | None,
     init_cov_u: ArrayLike | None,
 ) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
-    """Resolve non-centred warm-start ``z_center`` and ``u``-space Laplace covariance."""
+    """Resolve non-centred warm-start ``z_center`` and ``u``-space Laplace covariance.
+
+    Any failure while computing the optional Laplace covariance emits a
+    ``RuntimeWarning`` and falls back to ``cov_u=None`` (identity mass matrix)
+    across ``init_u``, ``init_map``, and initial-point warm-start branches.
+    """
     model, dataset = fast_lk_spec.base_model, fast_lk_spec.dataset
     pspace, cfg, sigma_jitter = (
         fast_lk_spec.parameter_space,
@@ -1459,7 +1463,6 @@ def reweight_exact_marginal(
 
 def _run_subspace_stage2_sampler(
     sampler: str,
-    model: RadiocarbonModel,
     dataset: Dataset,
     parameter_space: ParameterSpace,
     cfg_tan: LinearMarginalConfig,
@@ -1467,7 +1470,7 @@ def _run_subspace_stage2_sampler(
     samp_key: jax.Array,
     sigma_jitter: ArrayLike | None,
     skw: dict[str, Any],
-) -> tuple[az.InferenceData, dict[str, Any], jax.Array | None, jax.Array | None]:  # shape-exempt(carbon): internal Stage-2 dispatch forwarding model/dataset/config/MAP state
+) -> tuple[az.InferenceData, dict[str, Any], jax.Array | None, jax.Array | None]:
     """Run Stage-2 NUTS, SMC, or Laplace sampling under the MAP-centred tangent operator."""
     extra_diag: dict[str, Any] = {}
     if sampler == "nuts":
@@ -1476,7 +1479,7 @@ def _run_subspace_stage2_sampler(
         for k_ignore in ("init_map", "init_u", "init_cov_u"):
             skw.pop(k_ignore, None)
         idata = sample_nuts(
-            model,
+            map_result.model,
             dataset,
             parameter_space,
             cfg_tan,
@@ -1492,7 +1495,7 @@ def _run_subspace_stage2_sampler(
         return idata, extra_diag, None, None
     if sampler == "smc":
         smc_res = sample_smc(
-            model,
+            map_result.model,
             dataset,
             parameter_space,
             cfg_tan,
@@ -1523,7 +1526,6 @@ def _run_subspace_stage2_sampler(
 
 
 def _reweight_laplace_draws(
-    idata: az.InferenceData,
     laplace_u_draws: jax.Array,
     laplace_log_q: jax.Array,
     model: RadiocarbonModel,
@@ -1533,11 +1535,14 @@ def _reweight_laplace_draws(
     *,
     is_max_draws: int | None = None,
     sigma_jitter: ArrayLike | None = None,
-) -> tuple[az.InferenceData, dict[str, Any]]:  # shape-exempt(carbon): internal Stage-3 Laplace IS evaluator matching reweight_exact_marginal
+) -> tuple[az.InferenceData, dict[str, Any]]:
     """Compute exact IS weights and PSIS Pareto-``k`` for Gaussian Laplace draws."""
     n_c_lap, n_d_lap, d_lap = laplace_u_draws.shape
+    idata_raw = az.from_dict(
+        {"posterior": _unpack_constrained_samples(parameter_space, laplace_u_draws)}
+    )
     idata_sel, eval_idx, n_c_out, n_d_out = _thin_idata_for_is(
-        idata, n_c_lap, n_d_lap, is_max_draws
+        idata_raw, n_c_lap, n_d_lap, is_max_draws
     )
     u_eval = laplace_u_draws.reshape(-1, d_lap)[eval_idx]
     log_q_eval = laplace_log_q.reshape(-1)[eval_idx]
@@ -1638,11 +1643,12 @@ def _reweight_smc_particles(
 
 
 def _is_subspace_cbm(cbm: CarbonBoxModel) -> bool:
-    """Delegate subspace-chart check to ``fields._is_subspace_cbm`` when available."""
-    checker = getattr(_fields_mod, "_is_subspace_cbm", None)
-    if callable(checker):
-        return bool(checker(cbm))
-    return isinstance(cbm, SubspaceCBM)
+    """Return True for ``SubspaceCBM`` or a ``CarbonBoxModel`` carrying a subspace chart."""
+    return isinstance(cbm, SubspaceCBM) or (
+        isinstance(cbm, CarbonBoxModel)
+        and bool(getattr(cbm, "is_subspace", False))
+        and hasattr(cbm, "alpha")
+    )
 
 
 def fit_subspace_cbm_gp(
@@ -1674,8 +1680,8 @@ def fit_subspace_cbm_gp(
     """
     if not _is_subspace_cbm(model.cbm):
         raise TypeError(
-            "fit_subspace_cbm_gp requires a subspace CarbonBoxModel (SubspaceCBM or is_subspace=True); "
-            f"got {type(model.cbm).__name__}."
+            "fit_subspace_cbm_gp requires a subspace CarbonBoxModel "
+            f"(SubspaceCBM or cbm.to_subspace(...)); got {type(model.cbm).__name__}."
         )
     if sampler not in ("nuts", "smc", "laplace"):
         raise ValueError(
@@ -1725,7 +1731,6 @@ def fit_subspace_cbm_gp(
             RuntimeWarning,
             stacklevel=2,
         )
-    assert _is_subspace_cbm(map_result.model.cbm)
     lin_op = build_linearized_dct_operator(
         map_result.model.cbm,
         dataset,
@@ -1753,7 +1758,7 @@ def fit_subspace_cbm_gp(
     }
 
     idata, stage2_diag, lap_u, lap_lq = _run_subspace_stage2_sampler(
-        sampler, model, dataset, parameter_space, cfg_tan, map_result, samp_key, sigma_jitter, skw
+        sampler, dataset, parameter_space, cfg_tan, map_result, samp_key, sigma_jitter, skw
     )
     diagnostics.update(stage2_diag)
 
@@ -1761,7 +1766,6 @@ def fit_subspace_cbm_gp(
         if sampler == "laplace":
             assert lap_u is not None and lap_lq is not None
             idata, is_diag = _reweight_laplace_draws(
-                idata,
                 lap_u,
                 lap_lq,
                 model,

@@ -32,7 +32,7 @@ from ticktack.likelihood import (
 )
 from ticktack.model import RadiocarbonModel
 from ticktack.plotting import plot_evidence_grid, plot_field_draws
-from ticktack.production import MiyakeSpike, SteadyProduction
+from ticktack.production import LinearTrend, MiyakeSpike, SteadyProduction
 
 
 def _make_compact_spike_problem() -> tuple[RadiocarbonModel, Dataset, ParameterSpace, LinearMarginalConfig]:
@@ -383,10 +383,10 @@ def test_sample_smc_decomposed_zero_dim_and_modes() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_is_subspace_cbm_delegates_to_fields_and_fails_fast_before_fit_map(
+def test_is_subspace_cbm_and_entry_rejection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """_is_subspace_cbm stays aligned with fields.build_linearized_dct_operator and delegates cleanly."""
+    """_is_subspace_cbm checks SubspaceCBM or alpha-bearing is_subspace charts; plain CBMs fail fast."""
     cbm = tt.load_preset("Miyake17", kind="balanced", miyake17_closure="closed_shallow")
     assert isinstance(cbm, BalancedCBM)
     assert not tts._is_subspace_cbm(cbm)
@@ -399,8 +399,22 @@ def test_is_subspace_cbm_delegates_to_fields_and_fails_fast_before_fit_map(
     )
     assert tts._is_subspace_cbm(sub)
 
+    class _NoAlphaSubspaceStub(BalancedCBM):
+        is_subspace: bool = True
+
+    bad_stub = _NoAlphaSubspaceStub(
+        cbm.topology,
+        log_rates_free=cbm.log_rates_free,
+        log_total_mass=cbm.log_total_mass,
+    )
+    assert not tts._is_subspace_cbm(bad_stub)
+
     class _ChartSubspaceStub(BalancedCBM):
         is_subspace: bool = True
+
+        @property
+        def alpha(self) -> jax.Array:
+            return jnp.zeros((2,), dtype=jnp.float64)
 
     stub = _ChartSubspaceStub(
         cbm.topology,
@@ -408,9 +422,9 @@ def test_is_subspace_cbm_delegates_to_fields_and_fails_fast_before_fit_map(
         log_total_mass=cbm.log_total_mass,
     )
     assert not isinstance(stub, SubspaceCBM)
+    assert tts._is_subspace_cbm(stub)
 
-    # Pre-fields-decoupling: with a real GaussianField present, fit_subspace_cbm_gp rejects
-    # both plain BalancedCBM and unsupported non-SubspaceCBM stubs at entry with 0 fit_map calls
+    # Plain BalancedCBM and alpha-less stubs fail immediately at entry (0 fit_map calls)
     _, ds, _, cfg = _make_compact_spike_problem()
     gf = GaussianField(
         jnp.zeros((24,), dtype=jnp.float64),
@@ -426,22 +440,129 @@ def test_is_subspace_cbm_delegates_to_fields_and_fails_fast_before_fit_map(
         raise AssertionError("fit_map must not run before CBM entry validation")
 
     monkeypatch.setattr(tts, "fit_map", _forbid_fit_map)
-    for rejected in (cbm, stub):
+    for rejected in (cbm, bad_stub):
         rej_model = RadiocarbonModel(rejected, SteadyProduction() + gf)
-        with pytest.raises(TypeError, match="SubspaceCBM"):
+        with pytest.raises(TypeError, match="to_subspace"):
             tts.fit_subspace_cbm_gp(rej_model, ds, ParameterSpace(rej_model, []), cfg)
     assert fit_map_calls == 0
 
-    # Once fields._is_subspace_cbm is available (PR #83), sampling._is_subspace_cbm delegates to it
-    monkeypatch.setattr(
-        tts._fields_mod,
-        "_is_subspace_cbm",
-        lambda c: isinstance(c, SubspaceCBM) or bool(getattr(c, "is_subspace", False)),
-        raising=False,
+
+def test_closed_form_gaussian_oracle_for_likelihood_map_smc_and_reml_fisher() -> None:
+    """Independent dense NumPy conjugate Gaussian and REML Slepian-Bangs oracles."""
+    cbm = tt.load_preset("Miyake17", kind="balanced", miyake17_closure="closed_shallow")
+    t_years = np.arange(770.0, 782.0, 1.0)
+    sigma = np.linspace(1.2, 2.4, t_years.size)
+    slope_true = 0.08
+    trend_true = LinearTrend(slope=slope_true, t_ref=775.0, switched_on=False)
+    model_true = RadiocarbonModel(cbm, SteadyProduction() + trend_true)
+    ds_tmpl = Dataset(
+        (TreeRingSeries(years=t_years, d14c=np.zeros_like(t_years), sigma_d14c=sigma, hemisphere="north", name="s1"),)
     )
-    assert tts._is_subspace_cbm(stub)
-    assert tts._is_subspace_cbm(sub)
-    assert not tts._is_subspace_cbm(cbm)
+    rng = np.random.default_rng(2026)
+    y_obs = np.asarray(model_true.predict_d14c(ds_tmpl, concat=True)) + 9.0 + rng.normal(0.0, sigma)
+    ds = Dataset(
+        (TreeRingSeries(years=t_years, d14c=y_obs, sigma_d14c=sigma, hemisphere="north", name="s1"),)
+    )
+
+    # 1. Closed-form conjugate Gaussian oracle for linear slope parameter with marginalized shared offset
+    model = RadiocarbonModel(cbm, SteadyProduction() + LinearTrend(slope=0.0, t_ref=775.0, switched_on=False))
+    mu_u, sd_u, sd_off = 0.02, 0.15, 25.0
+    pspace = ParameterSpace(model, [ParamSpec.normal("production.trend.slope", mean=mu_u, sd=sd_u)])
+    cfg = LinearMarginalConfig(
+        offset_mode="shared", global_prior_sd=sd_off, marginalize_trend=False
+    )
+
+    d0 = np.asarray(model.predict_d14c(ds, concat=True), dtype=np.float64)
+    d1 = np.asarray(model.set("production.trend.slope", 1.0).predict_d14c(ds, concat=True), dtype=np.float64)
+    h_slope = d1 - d0
+    # Shared offset column r_ss_ratio at troposphere box (= 1.0 for single-troposphere Miyake17)
+    x_off = np.ones((t_years.size, 1), dtype=np.float64)
+    sigma_eff = np.diag(sigma**2) + (sd_off**2) * (x_off @ x_off.T)
+    r_at_u = y_obs - (d0 + slope_true * h_slope)
+    sign_s, logdet_s = np.linalg.slogdet(sigma_eff)
+    assert sign_s > 0.0
+    ln_l_oracle = -0.5 * (
+        float(r_at_u @ np.linalg.solve(sigma_eff, r_at_u))
+        + float(logdet_s)
+        + t_years.size * math.log(2.0 * math.pi)
+    )
+    ll_tt = float(_eval_model_log_likelihood(model_true, ds, cfg, sigma_jitter=None, parameter_space=pspace))
+    assert np.isclose(ll_tt, ln_l_oracle, rtol=1e-12, atol=1e-12)
+
+    # Exact conjugate Gaussian posterior mean, variance, and marginal evidence ln Z
+    prec_post = (1.0 / sd_u**2) + float(h_slope @ np.linalg.solve(sigma_eff, h_slope))
+    var_post = 1.0 / prec_post
+    u_post = var_post * (
+        mu_u / (sd_u**2) + float(h_slope @ np.linalg.solve(sigma_eff, y_obs - d0))
+    )
+    sigma_marg = sigma_eff + (sd_u**2) * np.outer(h_slope, h_slope)
+    r_prior = y_obs - (d0 + mu_u * h_slope)
+    _, logdet_m = np.linalg.slogdet(sigma_marg)
+    ln_z_oracle = -0.5 * (
+        float(r_prior @ np.linalg.solve(sigma_marg, r_prior))
+        + float(logdet_m)
+        + t_years.size * math.log(2.0 * math.pi)
+    )
+
+    map_res = ttf.fit_map(model, ds, pspace, cfg, method="BFGS", compute_linear_posterior=False)
+    assert np.isclose(float(map_res.u_map[0]), u_post, rtol=1e-6, atol=1e-8)
+    assert np.isclose(float(map_res.laplace_cov[0, 0]), var_post, rtol=1e-6, atol=1e-8)
+
+    smc_res = tts.sample_smc(
+        model, ds, pspace, cfg, num_particles=128, num_mcmc_steps=4, rng_key=jax.random.PRNGKey(21)
+    )
+    assert abs(float(smc_res.log_evidence) - ln_z_oracle) <= 4.0 * float(smc_res.log_evidence_err) + 0.15
+
+    # 2. Independent dense NumPy REML Slepian-Bangs Fisher oracle (CBM-independent per_series X_inf)
+    gf = GaussianField(
+        jnp.zeros((20,), dtype=jnp.float64),
+        t_start=766.0,
+        t_end=785.0,
+        kernel=MaternSpectrum(sigma=0.25, length_yr=8.0),
+    )
+    cfg_reml = LinearMarginalConfig(offset_mode="per_series", global_prior_sd=math.inf)
+    spec = cbm_gp_fisher_spectrum(
+        cbm, ds, gf, marginal_config=cfg_reml, prior_sd=0.25, include_covariance_fisher=True
+    )
+
+    def _mu_and_cov_np(log_rates: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        cbm_v = cbm.set("log_rates_free", jnp.asarray(log_rates, dtype=jnp.float64))
+        mod_v = RadiocarbonModel(cbm_v, gf)
+        mu_v = np.asarray(RadiocarbonModel(cbm_v, SteadyProduction()).predict_d14c(ds, concat=True))
+        x_v, _, ps_v = ttl._build_marginal_design(mod_v, ds, cfg_reml)
+        fin = np.isfinite(np.asarray(ps_v)) & (np.asarray(ps_v) > 0.0)
+        h_v = np.asarray(x_v)[:, fin] * np.asarray(ps_v)[None, fin]
+        return mu_v, np.diag(sigma**2) + h_v @ h_v.T
+
+    theta0 = np.asarray(cbm.log_rates_free, dtype=np.float64)
+    _, sig0 = _mu_and_cov_np(theta0)
+    x_inf = np.ones((t_years.size, 1), dtype=np.float64)
+    sig0_inv = np.linalg.inv(sig0)
+    s_inv_x = sig0_inv @ x_inf
+    p_reml = sig0_inv - s_inv_x @ np.linalg.solve(x_inf.T @ s_inv_x, s_inv_x.T)
+
+    p_free = theta0.size
+    eps_fd = 1e-5
+    d_mu = []
+    d_sig = []
+    for i in range(p_free):
+        e_i = np.zeros(p_free, dtype=np.float64)
+        e_i[i] = eps_fd
+        mu_p, sig_p = _mu_and_cov_np(theta0 + e_i)
+        mu_m, sig_m = _mu_and_cov_np(theta0 - e_i)
+        d_mu.append((mu_p - mu_m) / (2.0 * eps_fd))
+        d_sig.append((sig_p - sig_m) / (2.0 * eps_fd))
+
+    f_ref = np.zeros((p_free, p_free), dtype=np.float64)
+    for i in range(p_free):
+        for j in range(p_free):
+            mean_term = float(d_mu[i] @ (p_reml @ d_mu[j]))
+            cov_term = 0.5 * float(np.trace(p_reml @ d_sig[i] @ p_reml @ d_sig[j]))
+            f_ref[i, j] = mean_term + cov_term
+
+    active = np.asarray(spec.active_mask, dtype=bool)
+    f_tt_act = np.asarray(spec.marginal_fisher, dtype=np.float64)[np.ix_(active, active)]
+    assert np.allclose(f_tt_act, f_ref, rtol=1e-4, atol=1e-6)
 
 
 def test_rule10_docstrings_reml_fisher_and_function_shapes(

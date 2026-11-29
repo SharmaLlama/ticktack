@@ -280,11 +280,12 @@ def _sigmoid_logit_xp(theta: ArrayLike, low: float, high: float, xp: Any) -> Any
     )
 
 
-# Custom JVP on _sigmoid_unconstrain / _sigmoid_constrain prevents autodiff through
-# piecewise clip/where branches from producing 0/0 NaNs at interval tails. When
+# Custom JVP on _sigmoid_unconstrain / _sigmoid_constrain avoids 0/0 NaNs from
+# differentiating through piecewise clip/where branches at interval tails. When
 # exp_scale > 0, rescaling endpoints by 2^-exp_scale can flush subnormal gaps to 0
-# on aarch64 XLA backends (FTZ), so gaps below _FTZ_SAFE_GAP = 2^54 * DBL_MIN cross
-# over to unscaled endpoint differences before taking logarithms or reciprocals.
+# on aarch64 XLA backends (FTZ), so gaps below _FTZ_SAFE_GAP (= 2^54 * DBL_MIN,
+# keeping any subnormal flush error below 0.5 ulp) cross over to unscaled endpoint
+# differences before taking logarithms or reciprocals.
 @functools.partial(jax.custom_jvp, nondiff_argnums=(1, 2))
 def _sigmoid_unconstrain(t_arr: jax.Array, low: float, high: float) -> jax.Array:
     return _sigmoid_logit_xp(t_arr, low, high, jnp)

@@ -1486,12 +1486,12 @@ def _build_reml_whitening_and_sb(
         ds, x_0, ps_0, fin_idx, inf_idx
     )
 
-    # When nuisance offsets carry inf prior SD, the REML marginal likelihood acts on
-    # error contrasts K^T y orthogonal to X_inf. In whitened coordinates, projecting off
-    # Q_uninf = orth(L_eff^{-1} X_inf) yields P_reml = L_eff^{-T}(I - Q_uninf Q_uninf^T)L_eff^{-1}
-    # satisfying P_reml Sigma_eff P_reml = P_reml, so applying _whiten_reml to BOTH the
-    # mean prediction and H_cov produces the exact REML mean + 1/2 tr((P_reml dSigma)^2)
-    # Slepian-Bangs Fisher matrix without O(prior_sd^2) divergence.
+    # When nuisance offsets carry inf prior SD, projecting off Q_uninf = orth(L_eff^{-1} X_inf)
+    # in whitened coordinates gives P_reml = L_eff^{-T}(I - Q_uninf Q_uninf^T)L_eff^{-1}
+    # satisfying P_reml Sigma_eff P_reml = P_reml. Applying _whiten_reml to both the mean
+    # prediction and H_cov evaluates the fixed-subspace REML mean + 1/2 tr((P_reml dSigma)^2)
+    # Slepian-Bangs Fisher matrix (matching the prior_sd -> inf limit whenever col(X_inf) is
+    # CBM-independent, without O(prior_sd^2) divergence).
     def _whiten_reml(arr: jax.Array) -> jax.Array:
         w = jsl.solve_triangular(chol_eff, arr, lower=True)
         return w - q_uninf @ (q_uninf.T @ w) if q_uninf.shape[1] > 0 else w
