@@ -1452,12 +1452,10 @@ def _block_predict(
     p_zz, p_zxi, p_xixi = cov[:n_tr, :n_tr], cov[:n_tr, n_tr:], cov[n_tr:, n_tr:]
     m_pred = jnp.concatenate([kp_k * m_z + a_k @ m_xi, phi_xi @ m_xi])
     mx_pred = jnp.concatenate([kp_k[:, None] * mx_z + a_k @ mx_xi, phi_xi @ mx_xi], axis=0)
-    kp_pzxi = kp_k[:, None] * p_zxi
-    a_pxixi = a_k @ p_xixi
-    p_zxi_pred = (kp_pzxi + a_pxixi) @ phi_xi.T + w_ch_k @ dyn.sig_s_xi
-    u_zz = kp_pzxi + 0.5 * a_pxixi
-    ua_t = u_zz @ a_k.T
-    p_zz_pred = (kp_k[:, None] * p_zz) * kp_k[None, :] + ua_t + ua_t.T + w_ch_k @ dyn.sig_ss @ w_ch_k.T
+    t_zz = kp_k[:, None] * p_zz + a_k @ p_zxi.T
+    t_zxi = kp_k[:, None] * p_zxi + a_k @ p_xixi
+    p_zz_pred = t_zz * kp_k[None, :] + t_zxi @ a_k.T + w_ch_k @ dyn.sig_ss @ w_ch_k.T
+    p_zxi_pred = t_zxi @ phi_xi.T + w_ch_k @ dyn.sig_s_xi
     p_xixi_pred = phi_xi @ p_xixi @ phi_xi.T + sig_xi
     p_pred = jnp.block([[p_zz_pred, p_zxi_pred], [p_zxi_pred.T, p_xixi_pred]])
     return m_pred, 0.5 * (p_pred + p_pred.T), mx_pred
@@ -1483,12 +1481,10 @@ def _block_adjoint_pullback(
     lam_p = jnp.concatenate([kp_k * lam_z, a_k.T @ lam_z + phi_xi.T @ lam_xi])
     lx_p = jnp.concatenate([kp_k[:, None] * lx_z, a_k.T @ lx_z + phi_xi.T @ lx_xi], axis=0)
     czz_p = (kp_k[:, None] * czz) * kp_k[None, :]
-    czxi_a = czz @ a_k
-    bzxi = czxi @ phi_xi
-    czxi_p = kp_k[:, None] * (czxi_a + bzxi)
-    vzxi = 0.5 * czxi_a + bzxi
-    av = a_k.T @ vzxi
-    cxixi_p = phi_xi.T @ cxixi @ phi_xi + av + av.T
+    s_xiz = a_k.T @ czz + phi_xi.T @ czxi.T
+    s_xixi = a_k.T @ czxi + phi_xi.T @ cxixi
+    czxi_p = kp_k[:, None] * s_xiz.T
+    cxixi_p = s_xiz @ a_k + s_xixi @ phi_xi
     cap_p = jnp.block([[czz_p, czxi_p], [czxi_p.T, cxixi_p]])
     return lam_p, 0.5 * (cap_p + cap_p.T), lx_p
 
