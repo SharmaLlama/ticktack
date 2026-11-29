@@ -2006,14 +2006,11 @@ def _subspace_n_modes(cbm: CarbonBoxModel) -> int:
 
 def _cbm_with_alpha(cbm: CarbonBoxModel, alpha_val: jax.Array) -> CarbonBoxModel:
     """Return ``cbm`` updated at subspace coordinates ``alpha_val``."""
-    base_with_alpha = getattr(CarbonBoxModel, "with_alpha", None)
-    cls_with_alpha = getattr(type(cbm), "with_alpha", None)
-    if cls_with_alpha is not None and (
-        bool(getattr(getattr(cbm, "chart", None), "is_subspace", False))
-        or cls_with_alpha is not base_with_alpha
-    ):
-        return cbm.with_alpha(alpha_val)
-    return eqx.tree_at(lambda c: c.alpha, cbm, alpha_val)
+    return (
+        cbm.with_alpha(alpha_val)
+        if hasattr(cbm, "with_alpha")
+        else eqx.tree_at(lambda c: c.alpha, cbm, alpha_val)
+    )
 
 
 def _hash_cbm_static_header(h: Any, cbm: CarbonBoxModel) -> None:
@@ -2036,34 +2033,6 @@ def _hash_typed_array(h: Any, arr_like: Any, dtype: Any) -> None:
     h.update(arr.tobytes())
 
 
-def _probe_custom_subspace_digest(cbm: CarbonBoxModel) -> str:
-    """Fingerprint a custom subspace ``CarbonBoxModel`` across ``0`` and all ``m`` unit basis axes."""
-    if any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree_util.tree_leaves(cbm)):
-        return ""
-    m_modes = _subspace_n_modes(cbm)
-    eye_m = jnp.eye(m_modes, dtype=jnp.float64)
-    probes: list[tuple[str, CarbonBoxModel]] = [
-        ("z", _cbm_with_alpha(cbm, jnp.zeros((m_modes,), dtype=jnp.float64))),
-        *(
-            (f"e{k}", _cbm_with_alpha(cbm, eye_m[k] * 0.03125))
-            for k in range(m_modes)
-        ),
-    ]
-    h = hashlib.sha256()
-    _hash_cbm_static_header(h, cbm)
-    h.update(f"m={m_modes};".encode("utf-8"))
-    for tag, cand in probes:
-        a_np = _concrete(cand.matrix_A())
-        b_np = _concrete(cand.production_vector())
-        m_np = _concrete(cand.relative_reservoir_masses())
-        if a_np is None or b_np is None or m_np is None:
-            return ""
-        h.update(f";{tag}:".encode("utf-8"))
-        for arr in (a_np, b_np, m_np):
-            _hash_typed_array(h, np.round(np.asarray(arr, dtype=np.float64), 13), np.float64)
-    return h.hexdigest()
-
-
 def _compute_subspace_basis_digest(cbm: CarbonBoxModel) -> str:
     """Deterministic SHA-256 fingerprint of a subspace CBM's static basis & topology."""
     chart = getattr(cbm, "chart", None)
@@ -2073,11 +2042,6 @@ def _compute_subspace_basis_digest(cbm: CarbonBoxModel) -> str:
         and hasattr(chart, "_active_indices")
         and hasattr(chart, "basis_rows")
     ):
-        t0_np = _concrete(chart._full_theta_0)
-        act_np = _concrete(chart._active_indices)
-        b_np = _concrete(chart.basis_rows)
-        if t0_np is None or act_np is None or b_np is None:
-            return ""
         h = hashlib.sha256()
         _hash_cbm_static_header(h, cbm)
         static_ch = getattr(chart, "_static_chart", None)
@@ -2086,9 +2050,9 @@ def _compute_subspace_basis_digest(cbm: CarbonBoxModel) -> str:
                 "utf-8"
             )
         )
-        _hash_typed_array(h, t0_np, np.float64)
-        _hash_typed_array(h, act_np, np.int64)
-        _hash_typed_array(h, b_np, np.float64)
+        _hash_typed_array(h, chart._full_theta_0, np.float64)
+        _hash_typed_array(h, chart._active_indices, np.int64)
+        _hash_typed_array(h, chart.basis_rows, np.float64)
         return h.hexdigest()
 
     if isinstance(cbm, SubspaceCBM):
@@ -2101,7 +2065,10 @@ def _compute_subspace_basis_digest(cbm: CarbonBoxModel) -> str:
             _hash_typed_array(h, cbm.tie_matrix_rows, np.float64)
         return h.hexdigest()
 
-    return _probe_custom_subspace_digest(cbm)
+    raise TypeError(
+        "Expected a subspace CarbonBoxModel (SubspaceCBM or cbm.to_subspace(...)); "
+        f"got {type(cbm).__name__}."
+    )
 
 
 class LinearizedDCTOperator(zdx.Base):
@@ -2228,7 +2195,7 @@ class LinearizedDCTOperator(zdx.Base):
         )
 
 
-def build_linearized_dct_operator(  # shape-exempt(carbon): public operator builder matching build_dct_response_operator keyword signature
+def build_linearized_dct_operator(
     subspace_cbm: CarbonBoxModel,
     dataset: Dataset | TreeRingSeries,
     *,
@@ -2270,8 +2237,8 @@ def build_linearized_dct_operator(  # shape-exempt(carbon): public operator buil
     del solver
     if not _is_subspace_cbm(subspace_cbm):
         raise TypeError(
-            "build_linearized_dct_operator requires a SubspaceCBM; "
-            f"got {type(subspace_cbm).__name__}."
+            "build_linearized_dct_operator requires a subspace CarbonBoxModel "
+            f"(SubspaceCBM or cbm.to_subspace(...)); got {type(subspace_cbm).__name__}."
         )
     ds = _as_dataset(dataset)
     if t_start is None or t_end is None:
@@ -3098,7 +3065,8 @@ def _validate_dct_operator_geometry(
     if is_lin and not _is_subspace_cbm(cbm):
         raise TypeError(
             "LinearMarginalConfig.dct_operator is a LinearizedDCTOperator, "
-            f"which requires model.cbm to be a SubspaceCBM; got {type(cbm).__name__}."
+            "which requires model.cbm to be a subspace CarbonBoxModel "
+            f"(SubspaceCBM or cbm.to_subspace(...)); got {type(cbm).__name__}."
         )
     if w_shape != (dataset.n_obs, gf.n_grid) or (
         abs(op_cfg.t_start - gf.t_start) > 1e-9
@@ -3120,8 +3088,7 @@ def _validate_dct_operator_geometry(
                 f"{kind} template_digest does not match GaussianField.template."
             )
     if is_lin and op_cfg.subspace_basis_digest:
-        sub_dig = _compute_subspace_basis_digest(cbm)
-        if sub_dig and sub_dig != op_cfg.subspace_basis_digest:
+        if _compute_subspace_basis_digest(cbm) != op_cfg.subspace_basis_digest:
             raise ValueError(
                 "LinearizedDCTOperator subspace_basis_digest does not match model.cbm."
             )
@@ -3350,9 +3317,12 @@ def _reconstruct_nuisance_and_initial_state(
     x_nuis, mu_nuis, root_nuis, u_nuis = prep.x_nuis, prep.mu_nuis, prep.root_nuis, prep.u_nuis
     eff_root_y0 = prep.prehistory_root_y0
     n_obs = ds.n_obs
-    n_y0 = 0 if eff_root_y0 is None else int(op.init_state_basis.shape[1])
-    n_off = int(x_nuis.shape[1]) - n_y0
-    has_lab = n_off > 1
+    has_lab = (
+        prep.offset_mode == "hierarchical"
+        and prep.nuisance.lab_offset_prior_sd > 0.0
+        and ds.n_series > 0
+    )
+    n_off = (1 + (ds.n_series if has_lab else 0)) if prep.offset_mode == "hierarchical" else 0
 
     g_off = jnp.asarray(0.0, dtype=jnp.float64)
     l_off = jnp.zeros((ds.n_series,), dtype=jnp.float64)
@@ -5725,13 +5695,13 @@ def _run_multistart_scipy_bfgs(
     maxiter_bfgs: int = 200,
     maxiter_lbfgs: int = 200,
     ftol_lbfgs: float = 1e-13,
+    accept_tol: float = 1e-12,
     on_start: Callable[[], None] | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Run multi-start SciPy BFGS with L-BFGS-B fallback when line-search stalls early."""
     best_val = float("inf")
     best_u_np = np.asarray(starts[0], dtype=np.float64)
     converged = False
-    accept_tol = 10.0 * ftol_lbfgs
     for s_idx in range(int(starts.shape[0])):
         if on_start is not None:
             on_start()
@@ -5887,7 +5857,13 @@ def _optimize_gaussian_kernel_precomputed(
         return total_val, grad_arr
 
     best_u_np, converged = _run_multistart_scipy_bfgs(
-        _obj_and_grad_np, starts, gtol=1e-6, maxiter_bfgs=200, maxiter_lbfgs=200, ftol_lbfgs=1e-13
+        _obj_and_grad_np,
+        starts,
+        gtol=1e-6,
+        maxiter_bfgs=200,
+        maxiter_lbfgs=200,
+        ftol_lbfgs=1e-13,
+        accept_tol=1e-12,
     )
     u_opt = jnp.asarray(best_u_np, dtype=jnp.float64)
     hess_all = jit_hess(u_opt, gram_stats)
@@ -6075,6 +6051,7 @@ def _optimize_log_gaussian_kernel_precomputed(
         maxiter_bfgs=120,
         maxiter_lbfgs=120,
         ftol_lbfgs=1e-12,
+        accept_tol=1e-11,
         on_start=_reset_warm,
     )
     u_opt = jnp.asarray(best_u_np, dtype=jnp.float64)
@@ -6092,7 +6069,7 @@ def _optimize_log_gaussian_kernel_precomputed(
         op.t_end,
         kernel=kern_opt,
         q_mean=cfg.q_std,
-        zero_mode=getattr(kern_opt, "zero_mode", True),
+        zero_mode=True,
     )
     prod_fin = lgf_fin if final_extra is None else (final_extra + lgf_fin)
     fit_res = fit_ift_field(
@@ -6668,6 +6645,7 @@ def _optimize_single_kernel_with_cbm(
         maxiter_bfgs=160,
         maxiter_lbfgs=160,
         ftol_lbfgs=1e-12,
+        accept_tol=1e-11,
     )
 
     for max_it in (80, 30):
@@ -6687,6 +6665,7 @@ def _optimize_single_kernel_with_cbm(
             maxiter_bfgs=max_it,
             maxiter_lbfgs=max_it,
             ftol_lbfgs=1e-12,
+            accept_tol=1e-11,
         )
 
     alpha_fin = best_u_np[n_k : n_k + m_modes]

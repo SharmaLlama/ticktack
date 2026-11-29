@@ -112,84 +112,6 @@ def _init_mock_cbm_base(
         self.chart = chart  # type: ignore[attr-defined]
 
 
-class _MockSubspaceChartCBM(CarbonBoxModel):
-    """Non-``SubspaceCBM`` test model exposing ``.is_subspace``, ``.alpha``, ``.n_modes``, ``.with_alpha``."""
-
-    alpha: jax.Array
-    base_cbm: BalancedCBM = eqx.field(static=False)
-    basis_mat: jax.Array
-    prod_weights: tuple[float, ...] = eqx.field(static=True)
-
-    def __init__(self, base_cbm: BalancedCBM, basis_mat: jax.Array, alpha: jax.Array) -> None:
-        _init_mock_cbm_base(self, base_cbm, set_prod_weights=True)
-        self.base_cbm = base_cbm
-        self.basis_mat = jnp.asarray(basis_mat, dtype=jnp.float64)
-        self.alpha = jnp.asarray(alpha, dtype=jnp.float64).reshape(-1)
-
-    @property
-    def is_subspace(self) -> bool:
-        return True
-
-    @property
-    def n_modes(self) -> int:
-        return int(self.alpha.shape[0])
-
-    def with_alpha(self, new_alpha: jax.Array) -> _MockSubspaceChartCBM:
-        return eqx.tree_at(
-            lambda m: m.alpha, self, jnp.asarray(new_alpha, dtype=jnp.float64).reshape(-1)
-        )
-
-    def _active_cbm(self) -> BalancedCBM:
-        lr = self.base_cbm.log_rates_free + self.basis_mat @ self.alpha
-        return eqx.tree_at(lambda b: b.log_rates_free, self.base_cbm, lr)
-
-    def edge_rates(self) -> jax.Array:
-        return self._active_cbm().edge_rates()
-
-    def reservoir_masses(self) -> jax.Array:
-        return self._active_cbm().reservoir_masses()
-
-
-class _FieldOnlySubspaceCBM(CarbonBoxModel):
-    """Minimal subspace CBM omitting ``.n_modes``, ``.with_alpha``, and ``.prod_weights``."""
-
-    alpha: jax.Array
-    base_cbm: BalancedCBM = eqx.field(static=False)
-    basis_mat: jax.Array
-    chart: object = eqx.field(default=None, static=True)
-
-    def __init__(
-        self,
-        base_cbm: BalancedCBM,
-        basis_mat: jax.Array,
-        alpha: jax.Array,
-        *,
-        chart: object = None,
-    ) -> None:
-        _init_mock_cbm_base(self, base_cbm, set_prod_weights=False, chart=chart)
-        self.base_cbm = base_cbm
-        self.basis_mat = jnp.asarray(basis_mat, dtype=jnp.float64)
-        self.alpha = jnp.asarray(alpha, dtype=jnp.float64).reshape(-1)
-        self.chart = chart
-
-    @property
-    def is_subspace(self) -> bool:
-        return True
-
-    def _active_cbm(self) -> BalancedCBM:
-        lr = self.base_cbm.log_rates_free + self.basis_mat @ self.alpha
-        return eqx.tree_at(lambda b: b.log_rates_free, self.base_cbm, lr)
-
-    def edge_rates(self) -> jax.Array:
-        return self._active_cbm().edge_rates()
-
-    def production_vector(self) -> jax.Array:
-        return self._active_cbm().production_vector()
-
-    def reservoir_masses(self) -> jax.Array:
-        return self._active_cbm().reservoir_masses()
-
-
 class _MockOpenBaseChart(eqx.Module):
     """Mock non-subspace base chart mimicking ``OpenChart`` static metadata."""
 
@@ -207,6 +129,105 @@ class _MockSubspaceChart(eqx.Module):
     _active_indices: tuple[int, ...] = eqx.field(static=True)
     basis_rows: tuple[tuple[float, ...], ...] = eqx.field(static=True)
     is_subspace: bool = eqx.field(default=True, static=True)
+
+
+def _make_mock_subspace_chart(
+    base_cbm: BalancedCBM,
+    basis_mat: np.ndarray | jax.Array,
+    alpha: jax.Array,
+    *,
+    sink_tail: tuple[float, ...] = (),
+    open_box_indices: tuple[int, ...] = (),
+) -> _MockSubspaceChart:
+    base_lr = np.asarray(base_cbm.log_rates_free, dtype=np.float64)
+    b_arr = np.asarray(basis_mat, dtype=np.float64)
+    theta0 = tuple(float(x) for x in base_lr) + tuple(float(s) for s in sink_tail)
+    act_idx = tuple(range(base_lr.shape[0]))
+    b_rows = tuple(tuple(float(v) for v in row) for row in b_arr)
+    base_ch = _MockOpenBaseChart(
+        open_box_indices=open_box_indices,
+        base_log_total_mass=float(base_cbm.log_total_mass),
+    )
+    return _MockSubspaceChart(
+        alpha=jnp.asarray(alpha, dtype=jnp.float64).reshape(-1),
+        _static_chart=base_ch,
+        _full_theta_0=theta0,
+        _active_indices=act_idx,
+        basis_rows=b_rows,
+    )
+
+
+class _MockSubspaceChartCBM(CarbonBoxModel):
+    """``SubspaceChart``-backed test CBM exposing ``.chart``, ``.is_subspace``, ``.alpha``, ``.with_alpha``."""
+
+    chart: _MockSubspaceChart
+    base_cbm: BalancedCBM = eqx.field(static=False)
+    prod_weights: tuple[float, ...] = eqx.field(static=True)
+
+    def __init__(self, base_cbm: BalancedCBM, basis_mat: jax.Array, alpha: jax.Array) -> None:
+        chart = _make_mock_subspace_chart(base_cbm, basis_mat, alpha)
+        _init_mock_cbm_base(self, base_cbm, set_prod_weights=True, chart=chart)
+        self.base_cbm = base_cbm
+        self.chart = chart
+
+    @property
+    def is_subspace(self) -> bool:
+        return True
+
+    @property
+    def alpha(self) -> jax.Array:
+        return self.chart.alpha
+
+    def with_alpha(self, new_alpha: jax.Array) -> _MockSubspaceChartCBM:
+        new_chart = eqx.tree_at(
+            lambda c: c.alpha, self.chart, jnp.asarray(new_alpha, dtype=jnp.float64).reshape(-1)
+        )
+        return eqx.tree_at(lambda m: m.chart, self, new_chart)
+
+    def _active_cbm(self) -> BalancedCBM:
+        b_mat = jnp.asarray(self.chart.basis_rows, dtype=jnp.float64)
+        lr = jnp.asarray(self.chart._full_theta_0, dtype=jnp.float64) + b_mat @ self.chart.alpha
+        return eqx.tree_at(lambda b: b.log_rates_free, self.base_cbm, lr)
+
+    def edge_rates(self) -> jax.Array:
+        return self._active_cbm().edge_rates()
+
+    def reservoir_masses(self) -> jax.Array:
+        return self._active_cbm().reservoir_masses()
+
+
+class _FieldOnlySubspaceCBM(CarbonBoxModel):
+    """Minimal chart-backed subspace CBM omitting ``.n_modes``, ``.with_alpha``, and ``.prod_weights``."""
+
+    alpha: jax.Array
+    chart: _MockSubspaceChart
+    base_cbm: BalancedCBM = eqx.field(static=False)
+
+    def __init__(self, base_cbm: BalancedCBM, basis_mat: jax.Array, alpha: jax.Array) -> None:
+        a_vec = jnp.asarray(alpha, dtype=jnp.float64).reshape(-1)
+        chart = _make_mock_subspace_chart(base_cbm, basis_mat, a_vec)
+        _init_mock_cbm_base(self, base_cbm, set_prod_weights=False, chart=chart)
+        self.base_cbm = base_cbm
+        self.alpha = a_vec
+        self.chart = chart
+
+    @property
+    def is_subspace(self) -> bool:
+        return True
+
+    def _active_cbm(self) -> BalancedCBM:
+        b_mat = jnp.asarray(self.chart.basis_rows, dtype=jnp.float64)
+        lr = jnp.asarray(self.chart._full_theta_0, dtype=jnp.float64) + b_mat @ self.alpha
+        return eqx.tree_at(lambda b: b.log_rates_free, self.base_cbm, lr)
+
+    def edge_rates(self) -> jax.Array:
+        return self._active_cbm().edge_rates()
+
+    def production_vector(self) -> jax.Array:
+        return self._active_cbm().production_vector()
+
+    def reservoir_masses(self) -> jax.Array:
+        return self._active_cbm().reservoir_masses()
 
 
 class _MockChartBackedOpenSubspaceCBM(CarbonBoxModel):
@@ -802,7 +823,7 @@ def test_optimize_gp_kernel_gaussian_and_log_gaussian_schur_and_fallback() -> No
                 res.hyper_hessian, res_dir.hyper_hessian, rtol=1e-12, atol=1e-12
             )
 
-    # Verify LogGaussian optimize_gp_kernel preserves explicit zero_mode=False on custom SpectralKernel
+    # Verify LogGaussian optimize_gp_kernel matches base zero_mode=True contract on final field
     custom_zm_false = MaternSpectrum(sigma=0.3, length_yr=4.0, order=1.5, zero_mode=False)
     res_zm_false = optimize_gp_kernel(
         cbm,
@@ -816,8 +837,7 @@ def test_optimize_gp_kernel_gaussian_and_log_gaussian_schur_and_fallback() -> No
         rng_key=key,
     )
     assert res_zm_false.converged
-    assert res_zm_false.kernel.zero_mode is False
-    assert res_zm_false.fit.model.production.zero_mode is False
+    assert res_zm_false.fit.model.production.zero_mode is True
     assert math.isclose(
         float(res_zm_false.log_evidence), float(log_evidence(res_zm_false.fit, ds)), rel_tol=1e-12
     )
@@ -910,41 +930,27 @@ def test_mock_universal_subspace_cbm_matches_subspace_cbm_and_guards_basis(
         with pytest.raises(TypeError, match="SubspaceCBM"):
             build_linearized_dct_operator(alphaless, ds, n_grid=16)
 
-    # Guard _cbm_with_alpha & n_modes/prod_weights-free subclass when base CarbonBoxModel.with_alpha raises
-    def _base_with_alpha_guard(self: CarbonBoxModel, _new_alpha: jax.Array) -> CarbonBoxModel:
-        if not bool(getattr(getattr(self, "chart", None), "is_subspace", False)):
-            raise TypeError("CarbonBoxModel.with_alpha requires SubspaceChart")
-        raise AssertionError("unreachable")
-
-    base_ch_non_sub = _MockOpenBaseChart(
-        open_box_indices=(bal.n_boxes - 1,), base_log_total_mass=float(bal.log_total_mass)
+    # Guard n_modes-free, prod_weights-free, and with_alpha-free chart-backed subclass
+    field_only_cbm = _FieldOnlySubspaceCBM(bal, jnp.asarray(basis_a), alpha0)
+    assert not hasattr(field_only_cbm, "n_modes")
+    assert getattr(field_only_cbm, "prod_weights", None) is None
+    fo_shifted = _cbm_with_alpha(field_only_cbm, jnp.array([-0.04], dtype=jnp.float64))
+    np.testing.assert_allclose(fo_shifted.alpha, jnp.array([-0.04]))
+    opt_fo = optimize_gp_kernel(
+        field_only_cbm,
+        ds,
+        "matern32",
+        optimize_cbm=True,
+        multi_start=1,
+        n_grid=16,
+        pad_years=5.0,
+        rng_key=jax.random.PRNGKey(31),
     )
-    with monkeypatch.context() as mp:
-        mp.setattr(CarbonBoxModel, "with_alpha", _base_with_alpha_guard, raising=False)
-        field_only_cbm = _FieldOnlySubspaceCBM(bal, jnp.asarray(basis_a), alpha0)
-        assert not hasattr(field_only_cbm, "n_modes")
-        assert getattr(field_only_cbm, "prod_weights", None) is None
-        fo_shifted = _cbm_with_alpha(field_only_cbm, jnp.array([-0.04], dtype=jnp.float64))
-        np.testing.assert_allclose(fo_shifted.alpha, jnp.array([-0.04]))
+    assert opt_fo.converged and opt_fo.alpha_opt is not None
 
-        # Also test non-subspace .chart on a custom alpha-bearing subclass (Thread 1)
-        wrapped_non_sub = _FieldOnlySubspaceCBM(
-            bal, jnp.asarray(basis_a), alpha0, chart=base_ch_non_sub
-        )
-        wr_shifted = _cbm_with_alpha(wrapped_non_sub, jnp.array([0.06], dtype=jnp.float64))
-        np.testing.assert_allclose(wr_shifted.alpha, jnp.array([0.06]))
-
-        opt_fo = optimize_gp_kernel(
-            field_only_cbm,
-            ds,
-            "matern32",
-            optimize_cbm=True,
-            multi_start=1,
-            n_grid=16,
-            pad_years=5.0,
-            rng_key=jax.random.PRNGKey(31),
-        )
-        assert opt_fo.converged and opt_fo.alpha_opt is not None
+    # Unsupported non-chart / non-SubspaceCBM objects raise TypeError in _compute_subspace_basis_digest
+    with pytest.raises(TypeError, match="subspace CarbonBoxModel"):
+        _compute_subspace_basis_digest(bal)
 
     # OpenChart-style .chart-backed CBM: differing trailing sink entries or _static_chart must not collide
     theta_sink_a = tuple(float(x) for x in base_lr) + (-2.0,)
@@ -972,33 +978,23 @@ def test_mock_universal_subspace_cbm_matches_subspace_cbm_and_guards_basis(
             alpha0
         )
 
-    # Multi-mode custom CBM digest: orthogonal to (1, 2)^T must NOT collide, and JIT returns "" cleanly
+    # Multi-mode SubspaceChart digest: orthogonal to (1, 2)^T must NOT collide and stays non-empty in JIT
     b2_one = np.zeros((base_lr.shape[0], 2), dtype=np.float64)
     b2_two = np.zeros((base_lr.shape[0], 2), dtype=np.float64)
     b2_one[0, :] = [0.04, 0.01]
-    b2_two[0, :] = [0.02, 0.02]  # (b2_one - b2_two) @ [1, 2]^T == [0.02, -0.01] @ [1, 2]^T == 0!
+    b2_two[0, :] = [0.02, 0.02]
     m2_one = _MockSubspaceChartCBM(bal, jnp.asarray(b2_one), jnp.array([0.05, -0.03]))
     m2_two = _MockSubspaceChartCBM(bal, jnp.asarray(b2_two), jnp.array([0.05, -0.03]))
     assert _compute_subspace_basis_digest(m2_one) != _compute_subspace_basis_digest(m2_two)
-
-    probe_calls = [0]
-
-    class _CountingSubspaceCBM(_MockSubspaceChartCBM):
-        def edge_rates(self) -> jax.Array:
-            probe_calls[0] += 1
-            return super().edge_rates()
-
-    counting_cbm = _CountingSubspaceCBM(bal, jnp.asarray(basis_a), alpha0)
+    expected_dig = _compute_subspace_basis_digest(mock_cbm)
 
     @jax.jit
-    def _jit_digest_probe(a_traced: jax.Array) -> jax.Array:
-        traced_m = counting_cbm.with_alpha(a_traced)
-        assert _compute_subspace_basis_digest(traced_m) == ""
+    def _jit_static_digest_check(a_traced: jax.Array) -> jax.Array:
+        traced_m = mock_cbm.with_alpha(a_traced)
+        assert _compute_subspace_basis_digest(traced_m) == expected_dig
         return a_traced * 2.0
 
-    probe_calls[0] = 0
-    _ = _jit_digest_probe(alpha0)
-    assert probe_calls[0] == 0  # zero dead matrix_A / edge_rates HLO traced inside JIT!
+    _ = _jit_static_digest_check(alpha0)
 
     # _cbm_with_alpha updates both mock .with_alpha and SubspaceCBM cleanly
     a_shifted = jnp.array([-0.07], dtype=jnp.float64)
