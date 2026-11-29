@@ -205,7 +205,7 @@ def _build_tie_matrix(
     if tie_matrix is not None and symmetric_edge_groups is not None:
         raise ValueError("Specify at most one of tie_matrix or symmetric_edge_groups.")
     if tie_matrix is not None:
-        arr = np.asarray(tie_matrix, dtype=np.float64)
+        arr = np.asarray(_no_bool(tie_matrix, "tie_matrix"), dtype=np.float64)
         if arr.ndim != 2 or arr.shape[0] != n_edges or not np.all(np.isfinite(arr)):
             raise ValueError(f"tie_matrix must be finite ({n_edges}, p_free), got {arr.shape}.")
         return tuple(tuple(float(v) for v in row) for row in arr)
@@ -439,7 +439,7 @@ def _resolve_legacy_prod_kw(
 def _resolve_prod_weights(topology: Topology, prod_weights: ProdWeightsArg) -> tuple[float, ...]:
     if prod_weights is None:
         return (1.0 / len(topology.prod_box_indices),) * len(topology.prod_box_indices)
-    pw_arr = np.asarray(prod_weights, dtype=np.float64)
+    pw_arr = np.asarray(_no_bool(prod_weights, "prod_weights"), dtype=np.float64)
     if not np.all(np.isfinite(pw_arr)) or np.any(pw_arr < 0.0):
         raise ValueError("prod_weights must be finite and non-negative.")
     if pw_arr.shape == (topology.n_boxes,):
@@ -474,10 +474,14 @@ def _is_bool_like(val: Any) -> bool:
     return isinstance(val, (list, tuple)) and any(_is_bool_like(x) for x in val)
 
 
-def _f64(val: Any, name: str) -> jax.Array:
+def _no_bool(val: Any, name: str) -> Any:
     if _is_bool_like(val):
         raise ValueError(f"Boolean value {val!r} is not valid for {name}.")
-    return jnp.asarray(val, dtype=jnp.float64)
+    return val
+
+
+def _f64(val: Any, name: str) -> jax.Array:
+    return jnp.asarray(_no_bool(val, name), dtype=jnp.float64)
 
 
 def _coerce_dynamic_leaves(module: eqx.Module) -> eqx.Module:
@@ -1413,7 +1417,7 @@ class SubspaceChart(CBMChart):
     def __init__(self, base_chart: CBMChart, basis: ArrayLike, *, alpha: ArrayLike | None = None):
         if not isinstance(base_chart, CBMChart):
             raise TypeError(f"base_chart must be a CBMChart, got {type(base_chart).__name__}.")
-        basis_arr = np.asarray(_f64(basis, "basis"), dtype=np.float64)
+        basis_arr = np.asarray(_no_bool(basis, "basis"), dtype=np.float64)
         if basis_arr.ndim != 2 or not np.all(np.isfinite(basis_arr)):
             raise ValueError(f"basis must be a finite 2D matrix, got shape {basis_arr.shape}.")
         if isinstance(base_chart, SubspaceChart):
@@ -1922,8 +1926,7 @@ class CarbonBoxModel(_ValidatedCBMBase):
 
     def kirchhoff_residual(self) -> jax.Array:
         """Per-box net ``12C`` outflow minus inflow in ``GtC yr^-1``, shape ``(n_boxes,)``."""
-        F = self.flux_matrix()
-        return jnp.sum(F, axis=1) - jnp.sum(F, axis=0)
+        return jnp.sum(F := self.flux_matrix(), axis=1) - jnp.sum(F, axis=0)
 
     def _warn_if_effective_cal_mismatch(self, q_std: ArrayLike, alpha_unit: ArrayLike) -> None:
         base = self._base_chart()
@@ -1962,15 +1965,23 @@ class CarbonBoxModel(_ValidatedCBMBase):
         y_ss = self.steady_state_c14(q_std=q_std, alpha_unit=alpha_unit)
         return 1000.0 * ((y_ss / jnp.sum(y_ss[trop_idx])) / self.relative_reservoir_masses() - 1.0)
 
+    def _resolve_target_box(self, box: int | str | None, hemisphere: str | None) -> int | None:
+        if box is None:
+            return None if hemisphere is None else self.box_index("Troposphere", hemisphere)
+        if isinstance(box, str):
+            return self.box_index(box, hemisphere=hemisphere)
+        idx = _require_int(box, "box")
+        if hemisphere is not None or not (0 <= idx < self.n_boxes):
+            raise ValueError(f"Invalid integer box={idx!r} (hemisphere={hemisphere!r}).")
+        return idx
+
     def production_for_target_c14(
         self, target_c14: ArrayLike, *, box: int | str | None = None,
         hemisphere: str | None = None,
         alpha_unit: ArrayLike = ALPHA_ATOMS_CM2_S_TO_KG_YR) -> jax.Array:
         """Closed-form Güttler production rate ``Q_std`` in ``atoms cm^-2 s^-1`` yielding ``target_c14`` (``kg``)."""
         unit_vec = jnp.linalg.solve(-self.matrix_A(), self.production_vector())
-        has_sel = isinstance(box, str) or hemisphere is not None
-        idx = box if isinstance(box, int) else (
-            self.box_index(box or "Troposphere", hemisphere=hemisphere) if has_sel else None)
+        idx = self._resolve_target_box(box, hemisphere)
         trop = jnp.asarray(self.topology.trop_box_indices, dtype=jnp.int32)
         unit_y = jnp.sum(unit_vec[trop]) if idx is None else unit_vec[idx]
         return _f64(target_c14, "target_c14") / (_f64(alpha_unit, "alpha_unit") * unit_y)
@@ -2211,33 +2222,27 @@ class CarbonBoxModel(_ValidatedCBMBase):
         CarbonBoxModel
             Single-box ``CarbonBoxModel`` on ``Topology.one_box(name)``.
         """
-        m_val = _require_pos_scalar(mass, "mass", owner="CarbonBoxModel.one_box")
-        lam = _require_decay_rate(decay_rate)
+        fn = "CarbonBoxModel.one_box"
+        m_val, lam = _require_pos_scalar(mass, "mass", fn), _require_decay_rate(decay_rate)
         if sink_rate is not None and target_r_ref is not None:
             raise ValueError("Specify at most one of sink_rate or target_r_ref in one_box().")
         if sink_rate is None:
             r_in = GUTTLER15_R_REF_KG_PER_GTC if target_r_ref is None else target_r_ref
-            r_val = _require_pos_scalar(r_in, "target_r_ref", "CarbonBoxModel.one_box")
-            q_val = _require_pos_scalar(q_std, "q_std", "CarbonBoxModel.one_box")
-            a_val = _require_pos_scalar(alpha_unit, "alpha_unit", "CarbonBoxModel.one_box")
-            s_val = (a_val * q_val) / (m_val * r_val) - lam
+            a_v, q_v = _require_pos_scalar(alpha_unit, "alpha_unit", fn), _require_pos_scalar(
+                q_std, "q_std", fn)
+            s_val = (a_v * q_v) / (m_val * _require_pos_scalar(r_in, "target_r_ref", fn)) - lam
             if s_val <= 0.0:
                 raise ValueError(f"Calibrated 1-box sink_rate={s_val:.3e} yr^-1 must be > 0.")
         else:
-            s_val = _concrete_scalar_f64(sink_rate, "sink_rate", owner="CarbonBoxModel.one_box")
+            s_val = _concrete_scalar_f64(sink_rate, "sink_rate", owner=fn)
         topo = Topology.one_box(name=name)
-        if chart == "open":
-            if not math.isfinite(s_val) or s_val <= 0.0:
-                raise ValueError(f"sink_rate must be > 0 for chart='open', got {sink_rate!r}.")
-            chart_obj: CBMChart = OpenChart(
-                topo, jnp.zeros((0,), dtype=jnp.float64), math.log(m_val),
-                jnp.asarray([math.log(s_val)], dtype=jnp.float64), open_box_indices=(0,))
-        elif chart == "fixed":
-            if not math.isfinite(s_val) or s_val < 0.0:
-                raise ValueError(f"sink_rate must be >= 0 for chart='fixed', got {sink_rate!r}.")
-            chart_obj = FixedChart(topo, [m_val], [], sink_rates=[s_val])
-        else:
+        if chart not in ("open", "fixed"):
             raise ValueError(f"chart must be 'open' or 'fixed' for one_box(), got {chart!r}.")
+        if not math.isfinite(s_val) or (s_val <= 0.0 if chart == "open" else s_val < 0.0):
+            raise ValueError(f"Invalid sink_rate={sink_rate!r} for chart={chart!r}.")
+        chart_obj: CBMChart = (
+            OpenChart(topo, [], math.log(m_val), [math.log(s_val)], open_box_indices=(0,))
+            if chart == "open" else FixedChart(topo, [m_val], [], sink_rates=[s_val]))
         return CarbonBoxModel(topo, chart_obj, decay_rate=lam)
 
     @classmethod
@@ -2248,7 +2253,7 @@ class CarbonBoxModel(_ValidatedCBMBase):
         decay_rate: float = DECAY_CAMBRIDGE, check_scc: bool = True) -> CarbonBoxModel:
         """Construct a :class:`FixedChart` model from a dense ``(n, n)`` gross flux matrix in ``GtC yr^-1``."""
         n = len(box_names)
-        F = np.asarray(flux_matrix, dtype=np.float64)
+        F = np.asarray(_no_bool(flux_matrix, "flux_matrix"), dtype=np.float64)
         if F.shape != (n, n):
             raise ValueError(f"flux_matrix must have 2D shape ({n}, {n}), got {F.shape}.")
         if not np.all(np.isfinite(F)) or np.any(F < 0.0):
@@ -2256,9 +2261,8 @@ class CarbonBoxModel(_ValidatedCBMBase):
         src_idx, dst_idx = np.nonzero(F > 0.0)
         p_idx = None
         if prod_coefficients is not None:
-            p_arr = np.asarray(
-                _require_1d(prod_coefficients, n, "prod_coefficients", strict_pos=False),
-                dtype=np.float64)
+            p_1d = _require_1d(prod_coefficients, n, "prod_coefficients", strict_pos=False)
+            p_arr = np.asarray(p_1d, dtype=np.float64)
             if float(np.sum(p_arr)) <= 0.0:
                 raise ValueError("prod_coefficients must have positive sum (> 0).")
             p_idx = tuple(int(i) for i in np.flatnonzero(p_arr > 0.0))
@@ -2327,7 +2331,7 @@ class CarbonBoxModel(_ValidatedCBMBase):
         return CarbonBoxModel(topo, c_obj, decay_rate=decay_rate)
 
 
-def _wrap_chart(cls: type[Any], topology: Topology, chart: CBMChart, decay_rate: float) -> Any:
+def _wrap_chart(cls: type[Any], topology: Topology, chart: Any, decay_rate: float) -> Any:
     _require_topology(topology)
     decay_val = _require_decay_rate(decay_rate)
     chart._validate_topology(topology)
@@ -2642,9 +2646,10 @@ class SubspaceCBM(CarbonBoxModel):
         tie_matrix: ArrayLike | None = None, symmetric_edge_groups: TieGroupsArg = None,
         decay_rate: float = DECAY_CAMBRIDGE):
         pw = _resolve_legacy_prod_kw(prod_weights, prod_fractions)
-        base_arr = np.asarray(base_log_rates_free, dtype=np.float64).reshape(-1)
+        m_tot = _concrete_scalar_f64(
+            base_log_total_mass, "base_log_total_mass", owner="SubspaceCBM")
         base_chart = BalancedChart(
-            topology, base_arr, float(base_log_total_mass), prod_weights=pw,
+            topology, base_log_rates_free, m_tot, prod_weights=pw,
             tie_matrix=tie_matrix, symmetric_edge_groups=symmetric_edge_groups)
         super().__init__(
             topology, SubspaceChart(base_chart, basis, alpha=alpha), decay_rate=decay_rate)
@@ -2655,8 +2660,7 @@ class SubspaceCBM(CarbonBoxModel):
 
     def to_balanced_cbm(self) -> BalancedCBM:
         """Convert the current subspace point into an equivalent :class:`BalancedCBM`."""
-        bal: Any = self._base_chart()
-        return _wrap_chart(BalancedCBM, self.topology, bal, self.decay_rate)
+        return _wrap_chart(BalancedCBM, self.topology, self._base_chart(), self.decay_rate)
 
     @classmethod
     def from_fisher(cls, base_cbm: CarbonBoxModel, spectrum: Any, n_modes: int) -> SubspaceCBM:

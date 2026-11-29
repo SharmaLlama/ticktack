@@ -334,7 +334,7 @@ def test_load_preset_chart_vs_kind_parity_and_kirchhoff(
         miyake17_closure=closure,  # type: ignore[arg-type]
         tie_symmetric_edges=tie_sym,
     )
-    with pytest.warns(DeprecationWarning, match=r"Wave 6.*chart="):
+    with pytest.warns(DeprecationWarning, match=r"future release.*chart="):
         cbm_kind = load_preset(
             preset_name,
             kind=chart_kind,  # type: ignore[arg-type]
@@ -392,7 +392,7 @@ def test_load_preset_error_guards_and_random_kirchhoff_invariance() -> None:
 def test_active_parameter_mask_fisher_spectrum_and_subspace_compat() -> None:
     """Verify gauge-mask auto-detection in cbm_fisher_spectrum and SubspaceCBM.from_fisher compatibility."""
     cbm_bal_chart = load_preset("Guttler15", chart="balanced")
-    with pytest.warns(DeprecationWarning, match=r"Wave 6.*chart="):
+    with pytest.warns(DeprecationWarning, match=r"future release.*chart="):
         cbm_bal_kind = load_preset("Guttler15", kind="balanced")
     cbm_open_chart = load_preset("Miyake17", chart="open")
 
@@ -828,7 +828,7 @@ def test_to_fixed_jit_to_balanced_tying_overflow_and_chart_from_state() -> None:
     assert float(jnp.linalg.norm(g_via_fix.log_k_trop_to_sinks)) > 0.0
 
     # Thread 5: to_balanced() preserves tie_matrix_rows and avoids exp(800.0) overflow
-    with pytest.warns(DeprecationWarning, match=r"Wave 6.*chart="):
+    with pytest.warns(DeprecationWarning, match=r"future release.*chart="):
         b21_tied_kind = load_preset("Brehm21", kind="balanced", tie_symmetric_edges=True)
     for b21_tied in (
         load_preset("Brehm21", chart="balanced", tie_symmetric_edges=True),
@@ -1062,7 +1062,7 @@ def test_effective_param_specs_jit_open_sink_guards_and_fixed_validation() -> No
         _CustomDynamicCBM(topo_asym).param_specs(prior_sd=0.35)
 
     # 2. to_balanced() rejects OpenChart, OpenCBM, and calibrated EffectiveCBM under eqx.filter_jit / jax.jit
-    with pytest.warns(DeprecationWarning, match=r"Wave 6.*chart="):
+    with pytest.warns(DeprecationWarning, match=r"future release.*chart="):
         miyake_open_kind = load_preset("Miyake17", kind="open")
     for open_model in (
         load_preset("Miyake17", chart="open"),
@@ -1345,9 +1345,9 @@ def test_claude_gate5_exact_box_matching_default_prod_kirchhoff_msg_and_kind_dep
         )
 
     # 3. load_preset(..., kind=...) emits DeprecationWarning; chart=... and default do not
-    with pytest.warns(DeprecationWarning, match=r"Wave 6.*chart="):
+    with pytest.warns(DeprecationWarning, match=r"future release.*chart="):
         _ = load_preset("Guttler15", kind="balanced")
-    with pytest.warns(DeprecationWarning, match=r"Wave 6.*chart="):
+    with pytest.warns(DeprecationWarning, match=r"future release.*chart="):
         _ = load_preset("Guttler15", "fixed")
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", DeprecationWarning)
@@ -2436,6 +2436,58 @@ def test_carbon_round5_review_regressions() -> None:
     ]:
         with pytest.raises(ValueError, match="(?i)boolean"):
             bad_bool_sub_or_boxes()
+
+    # 12. Round-10 Carbon review regressions: production_for_target_c14 bounds/bool/empty-str/hemisphere
+    #     guards, PresetSpec zero/unnormalized/invalid prod_coefficients, and SubspaceCBM 2D/bool guards.
+    g15_f = load_preset("Guttler15", chart="fixed")
+    with pytest.raises(KeyError):
+        g15_f.production_for_target_c14(500.0, box="")
+    for bad_prod_box in [
+        lambda: g15_f.production_for_target_c14(500.0, box=11),
+        lambda: g15_f.production_for_target_c14(500.0, box=-1),
+        lambda: g15_f.production_for_target_c14(500.0, box=True),  # type: ignore[arg-type]
+        lambda: g15_f.production_for_target_c14(500.0, box=1, hemisphere="north"),
+    ]:
+        with pytest.raises(ValueError):
+            bad_prod_box()
+
+    spec_zero_p = PresetSpec(
+        "ZeroProd", ("Stratosphere", "Troposphere"), ("None", "None"), (90.0, 510.0),
+        ((0, 1, 45.0), (1, 0, 45.0)), (0.0, 0.0), (0.0, 0.0),
+    )
+    assert spec_zero_p.rate_matrix_K().shape == (2, 2)
+    assert spec_zero_p.matrix_A().shape == (2, 2)
+    np.testing.assert_array_equal(spec_zero_p.steady_state_c14(), [0.0, 0.0])
+    spec_half_p = PresetSpec(
+        "HalfProd", ("Stratosphere", "Troposphere"), ("None", "None"), (90.0, 510.0),
+        ((0, 1, 45.0), (1, 0, 45.0)), (0.35, 0.15), (0.0, 0.0),
+    )
+    spec_full_p = PresetSpec(
+        "FullProd", ("Stratosphere", "Troposphere"), ("None", "None"), (90.0, 510.0),
+        ((0, 1, 45.0), (1, 0, 45.0)), (0.70, 0.30), (0.0, 0.0),
+    )
+    np.testing.assert_allclose(
+        spec_half_p.steady_state_c14(), 0.5 * spec_full_p.steady_state_c14(), rtol=1e-14
+    )
+    for bad_spec_p in [(-0.1, 1.1), (float("nan"), 1.0)]:
+        with pytest.raises(ValueError, match="prod_coefficients"):
+            PresetSpec(
+                "BadP", ("Stratosphere", "Troposphere"), ("None", "None"),
+                (90.0, 510.0), ((0, 1, 45.0), (1, 0, 45.0)), bad_spec_p, (0.0, 0.0),
+            )
+
+    with pytest.raises(ValueError, match="log_rates_free"):
+        SubspaceCBM(topo_sym, np.zeros((2, 2)), np.eye(4, 2), 6.0)
+    for bad_scbm_bool in [
+        lambda: SubspaceCBM(topo_sym, [True, False, True, False], np.eye(4, 2), 6.0),  # type: ignore[list-item]
+        lambda: SubspaceCBM(topo_sym, [0.0] * 4, np.eye(4, 2), True),  # type: ignore[arg-type]
+        lambda: BalancedChart(topo_sym, [0.0] * 4, 6.0, prod_weights=[True, False]),  # type: ignore[list-item]
+        lambda: CarbonBoxModel.from_flux_matrix(
+            ["Stratosphere", "Troposphere"], [90.0, 510.0], [[False, True], [True, False]]
+        ),
+    ]:
+        with pytest.raises(ValueError):
+            bad_scbm_bool()
 
 
 

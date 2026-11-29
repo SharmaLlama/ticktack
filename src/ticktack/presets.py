@@ -89,14 +89,16 @@ class PresetSpec:
         for fname in ("hemispheres", "masses", "prod_coefficients", "sink_rates"):
             if len(getattr(self, fname)) != n:
                 raise ValueError(f"{fname} length must match box_names.")
-        if any(m <= 0.0 for m in self.masses):
-            raise ValueError("All reservoir masses must be strictly positive.")
-        if any(s < 0.0 for s in self.sink_rates):
-            raise ValueError("All sink_rates must be non-negative.")
+        if any(not math.isfinite(m) or m <= 0.0 for m in self.masses):
+            raise ValueError("All reservoir masses must be finite and strictly positive.")
+        if any(not math.isfinite(s) or s < 0.0 for s in self.sink_rates):
+            raise ValueError("All sink_rates must be finite and non-negative.")
+        if any(not math.isfinite(p) or p < 0.0 for p in self.prod_coefficients):
+            raise ValueError("All prod_coefficients must be finite and non-negative.")
         for idx, (src, dst, flux) in enumerate(self.edges):
             if not (0 <= src < n and 0 <= dst < n) or src == dst:
                 raise ValueError(f"Invalid edge endpoints at index {idx}: {(src, dst)}.")
-            if flux <= 0.0:
+            if not math.isfinite(flux) or flux <= 0.0:
                 raise ValueError(f"Non-positive edge flux at index {idx}: {flux}.")
 
     @property
@@ -133,14 +135,15 @@ class PresetSpec:
 
     def _to_cbm(self, decay_rate: float = _DECAY_CAMBRIDGE, *, req_trop: bool = False) -> Any:
         t_idx = self.trop_box_indices if req_trop else (_trop_indices(self.box_names) or (0,))
+        p_idx = self.prod_box_indices
         topo = Topology(
             self.box_names, [s for s, _, _ in self.edges], [d for _, d, _ in self.edges],
-            hemispheres=self.hemispheres, prod_box_indices=self.prod_box_indices or (0,),
+            hemispheres=self.hemispheres, prod_box_indices=p_idx or (0,),
             trop_box_indices=t_idx, check_scc=False)
-        chart = FixedChart(
+        c = FixedChart(
             topo, self.masses, [float(f) for _, _, f in self.edges],
-            prod_weights=self.prod_coefficients, sink_rates=self.sink_rates)
-        return CarbonBoxModel(topo, chart, decay_rate=decay_rate)
+            prod_weights=(self.prod_coefficients if p_idx else (1.0,)), sink_rates=self.sink_rates)
+        return CarbonBoxModel(topo, c, decay_rate=decay_rate)
 
     def flux_matrix(self) -> jax.Array:
         """Return dense ``(n, n)`` 12C flux matrix ``F`` in GtC/yr (``F[i, j]`` is ``i -> j``)."""
@@ -151,8 +154,7 @@ class PresetSpec:
 
     def kirchhoff_imbalance(self) -> jax.Array:
         """Return per-box net outgoing minus incoming 12C flux ``sum_j F_ij - sum_j F_ji``."""
-        F = self.flux_matrix()
-        return jnp.sum(F, axis=1) - jnp.sum(F, axis=0)
+        return jnp.sum(F := self.flux_matrix(), axis=1) - jnp.sum(F, axis=0)
 
     def rate_matrix_K(self) -> jax.Array:
         """Return ``(n, n)`` Metzler transfer-rate matrix ``K`` in ``yr^-1``."""
@@ -166,14 +168,15 @@ class PresetSpec:
         self, q_std: float = _DEFAULT_Q_STD, alpha_unit: float = _DEFAULT_ALPHA_UNIT,
         decay_rate: float = _DECAY_CAMBRIDGE) -> jax.Array:
         """Return steady-state 14C reservoir masses ``y_ss = alpha_unit * q_std * (-A)^-1 b``."""
-        return self._to_cbm(decay_rate).steady_state_c14(q_std=q_std, alpha_unit=alpha_unit)
+        y = self._to_cbm(decay_rate).steady_state_c14(q_std=q_std, alpha_unit=alpha_unit)
+        return float(sum(self.prod_coefficients)) * y
 
     def reference_specific_activity(
         self, q_std: float = _DEFAULT_Q_STD, alpha_unit: float = _DEFAULT_ALPHA_UNIT,
         decay_rate: float = _DECAY_CAMBRIDGE) -> jax.Array:
         """Return global tropospheric reference specific activity ``R_ref`` in kg/GtC."""
-        return self._to_cbm(decay_rate, req_trop=True).reference_specific_activity(
-            q_std, alpha_unit)
+        r = self._to_cbm(decay_rate, req_trop=True).reference_specific_activity(q_std, alpha_unit)
+        return float(sum(self.prod_coefficients)) * r
 
     def edge_tie_matrix(self, tie_symmetric_edges: bool = True) -> jax.Array:
         """Build ``(|E|, p_free)`` binary symmetry-tying matrix ``M_tie``."""
@@ -513,8 +516,9 @@ def load_preset(
     if chart is not None and kind is not None and chart != kind:
         raise ValueError(f"Conflicting preset chart={chart!r} and kind={kind!r}.")
     if kind is not None:
-        msg = "load_preset(..., kind=...) is deprecated (Wave 6); pass chart=... instead."
-        warnings.warn(msg, DeprecationWarning, stacklevel=2)
+        warnings.warn(
+            "load_preset(..., kind=...) is deprecated and will be removed in a future release; "
+            "pass chart=... instead.", DeprecationWarning, stacklevel=2)
     use_chart = chart is not None
     eff_kind = chart if use_chart else ("fixed" if kind is None else kind)
     default_decay = _DECAY_KUTSCHERA if legacy_v1_units else _DECAY_CAMBRIDGE
