@@ -1624,15 +1624,35 @@ def test_universal_subspace_chart_partition_projection_and_linearized_dct() -> N
             assert type(unp) is CarbonBoxModel and unp.is_subspace is False
             np.testing.assert_allclose(sub_f.matrix_A(), unp.matrix_A(), rtol=1e-14, atol=1e-15)
 
-            # Re-projecting an already subspace-backed CBM materializes cleanly
+            # Re-projecting an already subspace-backed CBM composes B_1 @ B_2 cleanly
+            a0 = np.asarray(sub_f.alpha)
             sub_re = sub_f.to_subspace(n_modes=1)
             np.testing.assert_allclose(sub_re.matrix_A(), unp.matrix_A(), rtol=1e-14, atol=1e-15)
+            np.testing.assert_allclose(
+                sub_re.with_alpha([0.37]).matrix_A(),
+                sub_f.with_alpha(a0 + np.array([0.37, 0.0])).matrix_A(),
+                rtol=1e-13,
+                atol=1e-15,
+            )
+            spec_re = cbm_fisher_spectrum(
+                lambda c, box=trop_box: solver.predict_d14c(c, prod, t_s, t_e, box_indices=box, q_std=1.78),
+                sub_f,
+                sigma,
+                prior_cbm_sd=1.0,
+            )
+            sub_re_fish = sub_f.to_subspace(spec_re, n_modes=1)
+            v0 = np.asarray(spec_re.parameter_loadings, dtype=np.float64)[:, 0]
+            np.testing.assert_allclose(
+                sub_re_fish.with_alpha([0.29]).matrix_A(),
+                sub_f.with_alpha(a0 + 0.29 * v0).matrix_A(),
+                rtol=1e-13,
+                atol=1e-15,
+            )
 
             def _loss_sub(m: CarbonBoxModel, box: int = trop_box) -> jax.Array:
                 return jnp.sum(solver.predict_d14c(m, prod, t_s, t_e, box_indices=box, q_std=1.78) ** 2)
 
             g_alpha = np.asarray(eqx.filter_grad(_loss_sub)(sub_f).alpha)
-            a0 = np.asarray(sub_f.alpha)
             eps = 1e-4
             fd_a = np.array(
                 [
@@ -2072,6 +2092,67 @@ def test_carbon_round5_review_regressions() -> None:
     ):
         doc = fn.__doc__ or ""
         assert "Parameters" in doc and "Returns" in doc
+
+    # 7. Round-6 regressions: duplicate topo indices, 0-edge tie_matrix, NaN/Inf leaf guards,
+    #    with_calibration on EffectiveCBM & SubspaceChart(EffectiveChart), and B_1 @ B_2 composition
+    with pytest.raises(ValueError, match="unique"):
+        Topology(("Stratosphere", "Troposphere"), (0, 1), (1, 0), prod_box_indices=(0, 0))
+    with pytest.raises(ValueError, match="unique"):
+        Topology(("Stratosphere", "Troposphere"), (0, 1), (1, 0), trop_box_indices=(1, 1))
+
+    t1 = Topology.one_box()
+    b0_tied = BalancedChart(t1, [], 6.0, tie_matrix=np.zeros((0, 0)))
+    assert b0_tied.tie_matrix_rows == () and b0_tied.edge_rates(t1).shape == (0,)
+    b0_p2 = BalancedChart(t1, [0.1, -0.2], 6.0, tie_matrix=np.zeros((0, 2)))
+    assert b0_p2.edge_rates(t1).shape == (0,) and b0_p2.reservoir_masses(t1).shape == (1,)
+    b0_inv = BalancedChart.from_masses_and_fluxes(t1, [510.0], [], tie_matrix=np.zeros((0, 0)))
+    assert b0_inv.edge_rates(t1).shape == (0,)
+
+    for bad_nonfinite in [
+        lambda: BalancedChart(topo_sym, [float("nan"), 0.0, 0.0, 0.0], 6.0),
+        lambda: BalancedChart(topo_sym, [0.0] * 4, float("inf")),
+        lambda: BalancedChart(topo_sym, [0.0] * 4, 6.0, tie_matrix=np.full((4, 4), float("nan"))),
+        lambda: ReversibleChart(topo_sym, [float("nan"), 6.0, 8.0], [3.8, 4.1]),
+        lambda: OpenChart(topo_sym, [0.0] * 4, 6.0, [float("-inf")], open_box_indices=(2,)),
+        lambda: EffectiveChart(K=3, log_k_strat_to_trop=float("nan")),
+        lambda: EffectiveChart(K=3, sink_tau_params=[float("inf")]),
+        lambda: SubspaceChart(bc, np.full((4, 2), float("nan"))),
+        lambda: SubspaceChart(bc, np.eye(4, 2), alpha=[float("nan"), 0.0]),
+        lambda: SubspaceChart(bc, np.eye(4, 2)).with_alpha([0.0, float("inf")]),
+        lambda: bc.set("log_rates_free", [float("nan"), 0.0, 0.0, 0.0]),
+    ]:
+        with pytest.raises(ValueError):
+            bad_nonfinite()
+
+    ecbm_cal = EffectiveCBM(K=3).with_calibration(q_std=2.35)
+    assert type(ecbm_cal) is EffectiveCBM
+    sub_eff_cal = (
+        CarbonBoxModel.effective(K=3)
+        .to_subspace(n_modes=2, alpha=[0.18, -0.12])
+        .with_calibration(q_std=2.35)
+    )
+    assert float(sub_eff_cal.reference_specific_activity(q_std=2.35)) == pytest.approx(
+        GUTTLER15_R_REF_KG_PER_GTC, rel=1e-12
+    )
+    sub_eff_0 = CarbonBoxModel.effective(K=3).to_subspace(n_modes=0).with_calibration(q_std=2.1)
+    assert float(sub_eff_0.reference_specific_activity(q_std=2.1)) == pytest.approx(
+        GUTTLER15_R_REF_KG_PER_GTC, rel=1e-12
+    )
+    with pytest.raises(TypeError, match="EffectiveChart"):
+        CarbonBoxModel(topo_sym, SubspaceChart(bc, np.eye(4, 2))).with_calibration(q_std=2.0)
+
+    b1_mat = np.array([[1.0, 0.0], [0.0, 1.0], [0.5, -0.5], [-0.25, 0.75]])
+    b2_mat = np.array([[0.6], [-0.8]])
+    sc1 = SubspaceChart(bc, b1_mat, alpha=[0.2, -0.3])
+    sc2 = SubspaceChart(sc1, b2_mat, alpha=[0.5])
+    np.testing.assert_allclose(
+        sc2.materialize_chart().edge_rates(topo_sym),
+        SubspaceChart(bc, b1_mat, alpha=np.array([0.2, -0.3]) + (b2_mat @ [0.5])).materialize_chart().edge_rates(topo_sym),
+        rtol=1e-14,
+    )
+    with pytest.raises(ValueError, match="basis shape"):
+        SubspaceChart(sc1, np.eye(4, 1))
+
 
 
 

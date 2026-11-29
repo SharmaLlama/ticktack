@@ -153,15 +153,13 @@ class PresetSpec:
 
     def steady_state_c14(
         self, q_std: float = _DEFAULT_Q_STD, alpha_unit: float = _DEFAULT_ALPHA_UNIT,
-        decay_rate: float = _DECAY_CAMBRIDGE,
-    ) -> jax.Array:
+        decay_rate: float = _DECAY_CAMBRIDGE) -> jax.Array:
         """Return steady-state 14C reservoir masses ``y_ss = alpha_unit * q_std * (-A)^-1 b``."""
         return self._to_cbm(decay_rate).steady_state_c14(q_std=q_std, alpha_unit=alpha_unit)
 
     def reference_specific_activity(
         self, q_std: float = _DEFAULT_Q_STD, alpha_unit: float = _DEFAULT_ALPHA_UNIT,
-        decay_rate: float = _DECAY_CAMBRIDGE,
-    ) -> jax.Array:
+        decay_rate: float = _DECAY_CAMBRIDGE) -> jax.Array:
         """Return global tropospheric reference specific activity ``R_ref`` in kg/GtC."""
         return self._to_cbm(decay_rate).reference_specific_activity(q_std, alpha_unit)
 
@@ -497,8 +495,7 @@ def load_preset(
     eff_decay = default_decay if decay_rate is None else float(decay_rate)
     spec = get_preset_spec(
         name, legacy_v1_units=legacy_v1_units,
-        miyake17_closure=miyake17_closure, decay_rate=eff_decay,
-    )
+        miyake17_closure=miyake17_closure, decay_rate=eff_decay)
     model = _build_preset_model(cbm_mod, spec, eff_kind, eff_decay, tie_symmetric_edges)
     if use_chart:
         return cbm_mod.CarbonBoxModel(model.topology, model.chart, decay_rate=model.decay_rate)

@@ -195,8 +195,8 @@ def _build_tie_matrix(
         raise ValueError("Specify at most one of tie_matrix or symmetric_edge_groups.")
     if tie_matrix is not None:
         arr = np.asarray(tie_matrix, dtype=np.float64)
-        if arr.ndim != 2 or arr.shape[0] != n_edges:
-            raise ValueError(f"tie_matrix must have shape ({n_edges}, p_free), got {arr.shape}.")
+        if arr.ndim != 2 or arr.shape[0] != n_edges or not np.all(np.isfinite(arr)):
+            raise ValueError(f"tie_matrix must be finite ({n_edges}, p_free), got {arr.shape}.")
         return tuple(tuple(float(v) for v in row) for row in arr)
     if symmetric_edge_groups is None:
         return None
@@ -241,8 +241,8 @@ def _resolve_topo_indices(
         out = tuple(i for i, b in enumerate(names) if _norm_box_token(b) in defaults)
     else:
         out = tuple(int(i) for i in indices)
-    if not out or any(i < 0 or i >= len(names) for i in out):
-        raise ValueError(f"{label} must be non-empty in [0, {len(names)}), got {out}.")
+    if not out or any(i < 0 or i >= len(names) for i in out) or len(set(out)) != len(out):
+        raise ValueError(f"{label} must be unique and non-empty in [0, {len(names)}), got {out}.")
     return out
 
 
@@ -494,9 +494,16 @@ class CBMChart(zdx.Base):
         return updated
 
     def _validate_leaves(self) -> None:
-        return None
+        for f in dataclasses.fields(self):  # type: ignore[arg-type]
+            if f.metadata.get("static", False):
+                continue
+            val = getattr(self, f.name)
+            if val is not None and not isinstance(val, (eqx.Module, jax.core.Tracer)):
+                if not np.all(np.isfinite(np.asarray(val, dtype=np.float64))):
+                    raise ValueError(f"{f.name} must contain only finite values.")
 
     def _validate_topology(self, topology: Topology) -> None:
+        self._validate_leaves()
         pw = getattr(self, "prod_weights", None)
         exp = (len(topology.prod_box_indices),)
         if pw is not None and np.shape(pw) != exp:
@@ -604,6 +611,9 @@ def _invert_perron_chart(
         topology.n_edges, tie_matrix=tie_matrix, symmetric_edge_groups=symmetric_edge_groups)
     if tie_rows is None:
         return log_k, log_m_tot
+    if not tie_rows:
+        p_f = int(np.asarray(tie_matrix).shape[1]) if tie_matrix is not None else 0
+        return jnp.zeros((p_f,), dtype=jnp.float64), log_m_tot
     M_tie = jnp.asarray(tie_rows, dtype=jnp.float64)
     theta_free, _, _, _ = jnp.linalg.lstsq(M_tie, log_k, rcond=None)
     log_k_np = np.asarray(log_k, dtype=np.float64)
@@ -680,18 +690,20 @@ class _PerronChart(CBMChart):
 
     prod_weights: tuple[float, ...] = eqx.field(static=True)
     tie_matrix_rows: tuple[tuple[float, ...], ...] | None = eqx.field(static=True)
+    _tie_p_free: int | None = eqx.field(static=True)
 
     def _init_perron(
         self, topology: Topology, prod_weights: ProdWeightsArg = None,
         tie_matrix: ArrayLike | None = None, symmetric_edge_groups: TieGroupsArg = None,
-    ) -> int:
+    ) -> None:
         _require_topology(topology)
         topology.check_strongly_connected()
         self.prod_weights = _resolve_prod_weights(topology, prod_weights)
-        self.tie_matrix_rows = _build_tie_matrix(
-            topology.n_edges, tie_matrix=tie_matrix, symmetric_edge_groups=symmetric_edge_groups
-        )
-        return topology.n_edges if self.tie_matrix_rows is None else len(self.tie_matrix_rows[0])
+        rows = _build_tie_matrix(
+            topology.n_edges, tie_matrix=tie_matrix, symmetric_edge_groups=symmetric_edge_groups)
+        self.tie_matrix_rows = rows
+        p_in = int(np.asarray(tie_matrix).shape[1]) if tie_matrix is not None else 0
+        self._tie_p_free = None if rows is None else (len(rows[0]) if rows else p_in)
 
     def _validate_topology(self, topology: Topology) -> None:
         super()._validate_topology(topology)
@@ -699,7 +711,7 @@ class _PerronChart(CBMChart):
         rows = self.tie_matrix_rows
         if rows is not None and len(rows) != topology.n_edges:
             raise ValueError(f"tie_matrix rows ({len(rows)}) != n_edges ({topology.n_edges}).")
-        expected_p = topology.n_edges if rows is None else (len(rows[0]) if rows else 0)
+        expected_p = topology.n_edges if self._tie_p_free is None else self._tie_p_free
         if np.shape(self.log_rates_free) != (expected_p,):  # type: ignore[attr-defined]
             raise ValueError(f"log_rates_free must have shape ({expected_p},).")
         if np.shape(self.log_total_mass) != ():  # type: ignore[attr-defined]
@@ -707,9 +719,10 @@ class _PerronChart(CBMChart):
 
     def edge_log_rates(self) -> jax.Array:
         lr = jnp.asarray(self.log_rates_free, dtype=jnp.float64)  # type: ignore[attr-defined]
-        if self.tie_matrix_rows is None:
+        rows = self.tie_matrix_rows
+        if rows is None:
             return lr
-        return jnp.asarray(self.tie_matrix_rows, dtype=jnp.float64) @ lr
+        return jnp.asarray(rows, dtype=jnp.float64).reshape(len(rows), lr.size) @ lr
 
     def edge_rates(self, topology: Topology) -> jax.Array:
         return jnp.exp(self.edge_log_rates())
@@ -1129,13 +1142,11 @@ class EffectiveChart(CBMChart):
             _snap_nom(self.log_k_strat_to_trop, nom_k01),
             _snap_nom(self.log_k_trop_to_strat, nom_k10),
             _snap_nom(self.log_k_trop_to_sinks, nom_kup),
-            _snap_nom(self.sink_tau_params, nom_tau), nom_ds,
-        )
+            _snap_nom(self.sink_tau_params, nom_tau), nom_ds)
 
     def with_calibration(
         self, *, target_r_ref: float | None = None, q_std: float | None = None,
-        alpha_unit: float | None = None,
-    ) -> EffectiveChart:
+        alpha_unit: float | None = None) -> EffectiveChart:
         """Return a copy of ``self`` with updated positive finite ``R_ref`` calibration constants."""
         r_v = _cal_val(target_r_ref, self.target_r_ref, "target_r_ref")
         q_v = _cal_val(q_std, self.q_std_cal, "q_std")
@@ -1149,26 +1160,21 @@ class EffectiveChart(CBMChart):
         return out
 
     def _validate_leaves(self) -> None:
+        super()._validate_leaves()
         n_s = self.K - 2
         if np.shape(self.log_k_strat_to_trop) != () or np.shape(self.log_k_trop_to_strat) != ():
             raise ValueError("log_k_strat_to_trop and log_k_trop_to_strat must be scalar ().")
         if np.shape(self.log_k_trop_to_sinks) != (n_s,) or np.shape(self.sink_tau_params) != (n_s,):
             raise ValueError(f"log_k_trop_to_sinks and sink_tau_params must have shape ({n_s},).")
-        if self.log_deep_sink_rate is not None:
-            if np.shape(self.log_deep_sink_rate) != ():
-                raise ValueError("log_deep_sink_rate must have scalar shape ().")
-            if not isinstance(self.log_deep_sink_rate, jax.core.Tracer):
-                if not math.isfinite(float(np.asarray(self.log_deep_sink_rate, dtype=np.float64))):
-                    raise ValueError("log_deep_sink_rate must be finite.")
+        if self.log_deep_sink_rate is not None and np.shape(self.log_deep_sink_rate) != ():
+            raise ValueError("log_deep_sink_rate must have scalar shape ().")
 
     def _validate_topology(self, topology: Topology) -> None:
         super()._validate_topology(topology)
-        self._validate_leaves()
         exp = Topology.mammillary(self.K)
         got = (
             topology.n_boxes, topology.edges_src, topology.edges_dst,
-            topology.prod_box_indices, topology.trop_box_indices,
-        )
+            topology.prod_box_indices, topology.trop_box_indices)
         if got != (self.K, exp.edges_src, exp.edges_dst, (0, 1), (1,)):
             raise ValueError(f"EffectiveChart(K={self.K}) requires Topology.mammillary({self.K}).")
 
@@ -1303,12 +1309,18 @@ class SubspaceChart(CBMChart):
     def __init__(self, base_chart: CBMChart, basis: ArrayLike, *, alpha: ArrayLike | None = None):
         if not isinstance(base_chart, CBMChart):
             raise TypeError(f"base_chart must be a CBMChart, got {type(base_chart).__name__}.")
+        basis_arr = np.asarray(basis, dtype=np.float64)
+        if basis_arr.ndim != 2 or not np.all(np.isfinite(basis_arr)):
+            raise ValueError(f"basis must be a finite 2D matrix, got shape {basis_arr.shape}.")
         if isinstance(base_chart, SubspaceChart):
+            if basis_arr.shape[0] != base_chart.n_modes:
+                raise ValueError(f"basis shape {basis_arr.shape} != ({base_chart.n_modes}, m).")
+            b1 = np.asarray(base_chart.basis_rows, dtype=np.float64).reshape(
+                len(base_chart._active_indices), base_chart.n_modes)
+            basis_arr = b1 @ basis_arr
             base_chart = base_chart.materialize_chart()
         if isinstance(base_chart, FixedChart):
-            raise ValueError(
-                "SubspaceChart cannot wrap FixedChart (0 free parameters); call .to_balanced()."
-            )
+            raise ValueError("SubspaceChart cannot wrap FixedChart; call .to_balanced() first.")
         # Partition base_chart so _static_chart holds only None + hashable Python metadata
         # (zero static JAX/NumPy arrays -> zero Equinox warnings & valid filter_jit hashing),
         # while active_parameter_mask() selects the non-gauge coordinates updated by B @ alpha.
@@ -1317,19 +1329,19 @@ class SubspaceChart(CBMChart):
         leaf_shapes = tuple(tuple(int(d) for d in x.shape) for x in leaves)
         parts = [np.asarray(x, dtype=np.float64).reshape(-1) for x in leaves]
         full_arr = np.concatenate(parts) if parts else np.zeros((0,), dtype=np.float64)
+        if not np.all(np.isfinite(full_arr)):
+            raise ValueError("base_chart leaves must contain only finite values.")
         act_mask = np.asarray(base_chart.active_parameter_mask(), dtype=bool).reshape(-1)
         if act_mask.shape != full_arr.shape:
             raise ValueError(f"active_parameter_mask {act_mask.shape} != leaves {full_arr.shape}.")
         act_idx = tuple(int(i) for i in np.flatnonzero(act_mask))
-        basis_arr = np.asarray(basis, dtype=np.float64)
-        if basis_arr.ndim != 2 or basis_arr.shape[0] != len(act_idx):
+        if basis_arr.shape[0] != len(act_idx):
             raise ValueError(f"basis shape {basis_arr.shape} != ({len(act_idx)}, n_modes).")
         m_modes = int(basis_arr.shape[1])
         self.n_modes = m_modes
         self.alpha = (
             jnp.zeros((m_modes,), dtype=jnp.float64)
-            if alpha is None else jnp.asarray(alpha, dtype=jnp.float64)
-        )
+            if alpha is None else jnp.asarray(alpha, dtype=jnp.float64))
         self.theta_0 = tuple(float(v) for v in full_arr[list(act_idx)])
         self.basis_rows = tuple(tuple(float(v) for v in row) for row in basis_arr)
         self._full_theta_0 = tuple(float(v) for v in full_arr)
@@ -1340,8 +1352,18 @@ class SubspaceChart(CBMChart):
         self._validate_leaves()
 
     def _validate_leaves(self) -> None:
+        super()._validate_leaves()
         if np.shape(self.alpha) != (self.n_modes,):
             raise ValueError(f"alpha shape {np.shape(self.alpha)} != ({self.n_modes},).")
+
+    def with_calibration(self, **cal_kwargs: Any) -> SubspaceChart:
+        if not isinstance(self._static_chart, EffectiveChart):
+            cname = type(self._static_chart).__name__
+            raise TypeError(f"with_calibration() requires EffectiveChart, got {cname}.")
+        z = jnp.zeros((self.n_modes,), dtype=jnp.float64)
+        cal_base = self.with_alpha(z).materialize_chart().with_calibration(**cal_kwargs)
+        b_mat = np.asarray(self.basis_rows).reshape(len(self._active_indices), self.n_modes)
+        return SubspaceChart(cal_base, b_mat, alpha=self.alpha)
 
     def _require_perron_base(self) -> _PerronChart:
         if isinstance(self._static_chart, _PerronChart):
@@ -1374,9 +1396,9 @@ class SubspaceChart(CBMChart):
 
     def with_alpha(self, alpha: ArrayLike) -> SubspaceChart:
         alpha_arr = jnp.asarray(alpha, dtype=jnp.float64)
-        if np.shape(alpha_arr) != (self.n_modes,):
-            raise ValueError(f"alpha must have shape ({self.n_modes},), got {np.shape(alpha_arr)}.")
-        return eqx.tree_at(lambda c: c.alpha, self, alpha_arr)
+        out = eqx.tree_at(lambda c: c.alpha, self, alpha_arr)
+        out._validate_leaves()
+        return out
 
     def materialize_chart(self) -> CBMChart:
         """Reconstruct the underlying :class:`CBMChart` at ``theta_0 + B @ alpha``."""
@@ -1489,7 +1511,7 @@ def _lookup_box(rk: Any, lookup: dict[Any, int]) -> int:
 
 
 def _resolve_named_vector(
-    spec: Mapping[Any, float] | Sequence[float] | None, n: int, lookup: dict[Any, int]
+    spec: Mapping[Any, float] | Sequence[float] | None, n: int, lookup: dict[Any, int],
 ) -> np.ndarray | None:
     if spec is None:
         return None
@@ -1517,13 +1539,11 @@ def _check_hemi_prefix(rk: Any, bname: str, hemi: str, has_hemi: bool) -> None:
     pref = "north" if tok.startswith("nh_") else ("south" if tok.startswith("sh_") else None)
     if pref is not None and (not has_hemi or hemi != pref):
         raise ValueError(
-            f"Invalid hemispheric prefix in {rk!r}; use 2-tuple keys ('Name', 'north'|'south')."
-        )
+            f"Invalid hemispheric prefix in {rk!r}; use 2-tuple keys ('Name', 'north'|'south').")
 
 
 def _parse_reservoir_items(
-    items: Sequence[tuple[Any, Any]],
-) -> tuple[bool, list[str], list[str], dict[Any, int]]:
+    items: Sequence[tuple[Any, Any]]) -> tuple[bool, list[str], list[str], dict[Any, int]]:
     has_hemi = isinstance(items[0][0], tuple)
     valid = all(
         (isinstance(rk, tuple) and len(rk) == 2 and isinstance(rk[0], str))
@@ -1633,8 +1653,7 @@ def _chart_from_state(
 
 
 def _resolve_subspace_basis(
-    base_chart: CBMChart, spectrum_or_basis: Any, n_modes: int | None
-) -> np.ndarray:
+    base_chart: CBMChart, spectrum_or_basis: Any, n_modes: int | None) -> np.ndarray:
     """Resolve active-parameter subspace basis ``(d_active, m)`` from Fisher spectrum, matrix, or None."""
     act_mask = np.asarray(base_chart.active_parameter_mask(), dtype=bool).reshape(-1)
     d_full = int(act_mask.size)
@@ -1704,8 +1723,7 @@ class CarbonBoxModel(zdx.Base):
             if exp_cls is not None and not isinstance(coerced, exp_cls):
                 raise TypeError(f"{type(updated).__name__} requires {exp_cls.__name__}.")
             if isinstance(updated, SubspaceCBM) and not isinstance(
-                coerced.materialize_chart(), BalancedChart  # type: ignore[attr-defined]
-            ):
+                coerced.materialize_chart(), BalancedChart):  # type: ignore[attr-defined]
                 raise TypeError("SubspaceCBM requires a BalancedChart-backed SubspaceChart.")
             if coerced is not updated.chart:
                 updated = eqx.tree_at(lambda m: m.chart, updated, coerced)
@@ -1882,8 +1900,7 @@ class CarbonBoxModel(zdx.Base):
 
     def with_calibration(
         self, *, target_r_ref: float | None = None, q_std: float | None = None,
-        alpha_unit: float | None = None,
-    ) -> CarbonBoxModel:
+        alpha_unit: float | None = None) -> CarbonBoxModel:
         """Return a copy of an ``EffectiveChart`` model with updated ``R_ref`` calibration constants.
 
         Parameters
@@ -1900,12 +1917,12 @@ class CarbonBoxModel(zdx.Base):
         CarbonBoxModel
             Copy of ``self`` calibrated to the updated ``(target_r_ref, q_std, alpha_unit)``.
         """
-        if not isinstance(self.chart, EffectiveChart):
-            cname = type(self.chart).__name__
-            raise TypeError(f"with_calibration() requires EffectiveChart, got {cname}.")
-        new_c = self.chart.with_calibration(
-            target_r_ref=target_r_ref, q_std=q_std, alpha_unit=alpha_unit)
-        return CarbonBoxModel(self.topology, new_c, decay_rate=self.decay_rate)
+        if isinstance(self.chart, (EffectiveChart, SubspaceChart)):
+            new_c = self.chart.with_calibration(
+                target_r_ref=target_r_ref, q_std=q_std, alpha_unit=alpha_unit)
+            return _wrap_chart(type(self), self.topology, new_c, self.decay_rate)
+        cname = type(self.chart).__name__
+        raise TypeError(f"with_calibration() requires EffectiveChart, got {cname}.")
 
     def with_alpha(self, alpha: ArrayLike) -> CarbonBoxModel:
         """Return a copy of a subspace-backed model evaluated at mode vector ``alpha`` (shape ``(m,)``)."""
@@ -1916,8 +1933,7 @@ class CarbonBoxModel(zdx.Base):
 
     def to_subspace(
         self, spectrum_or_basis: Any = None, n_modes: int | None = None, *,
-        alpha: ArrayLike | None = None,
-    ) -> CarbonBoxModel:
+        alpha: ArrayLike | None = None) -> CarbonBoxModel:
         """Project ``self`` onto a linear :class:`SubspaceChart` ``theta(alpha) = theta_0 + B @ alpha``.
 
         Parameters
@@ -1935,14 +1951,13 @@ class CarbonBoxModel(zdx.Base):
             :class:`SubspaceCBM` when projecting ``BalancedChart``, else :class:`CarbonBoxModel`
             wrapping :class:`SubspaceChart` (raises ``ValueError`` on ``FixedChart``).
         """
-        self._require_chart()
+        chart = self._require_chart()
         base = self._base_chart()
         assert base is not None
         if isinstance(base, FixedChart):
             raise ValueError("to_subspace() cannot wrap FixedChart; call .to_balanced() first.")
         sub_chart = SubspaceChart(
-            base, _resolve_subspace_basis(base, spectrum_or_basis, n_modes), alpha=alpha
-        )
+            chart, _resolve_subspace_basis(chart, spectrum_or_basis, n_modes), alpha=alpha)
         if isinstance(base, BalancedChart):
             return _wrap_chart(SubspaceCBM, self.topology, sub_chart, self.decay_rate)
         return CarbonBoxModel(self.topology, sub_chart, decay_rate=self.decay_rate)
@@ -1958,8 +1973,7 @@ class CarbonBoxModel(zdx.Base):
         masses, flx = self._state_masses_and_fluxes()
         chart = FixedChart(
             self.topology, masses, flx,
-            prod_weights=_extract_prod_weights(self), sink_rates=self.sink_rates(),
-        )
+            prod_weights=_extract_prod_weights(self), sink_rates=self.sink_rates())
         return CarbonBoxModel(self.topology, chart, decay_rate=self.decay_rate)
 
     def to_balanced(
@@ -1985,8 +1999,7 @@ class CarbonBoxModel(zdx.Base):
                 return CarbonBoxModel(self.topology, fast_chart, decay_rate=self.decay_rate)
         base = self._base_chart()
         if isinstance(base, OpenChart) or (
-            isinstance(base, EffectiveChart) and base.calibrate_deep_sink
-        ):
+            isinstance(base, EffectiveChart) and base.calibrate_deep_sink):
             raise ValueError("balanced chart does not allow positive sinks; use chart='open'.")
         sinks = self.sink_rates()
         if isinstance(sinks, jax.core.Tracer):
@@ -1996,8 +2009,7 @@ class CarbonBoxModel(zdx.Base):
         masses, flx = self._state_masses_and_fluxes()
         chart = BalancedChart.from_masses_and_fluxes(
             self.topology, masses, flx, prod_weights=_extract_prod_weights(self),
-            tie_matrix=tie_matrix, symmetric_edge_groups=symmetric_edge_groups,
-        )
+            tie_matrix=tie_matrix, symmetric_edge_groups=symmetric_edge_groups)
         return CarbonBoxModel(self.topology, chart, decay_rate=self.decay_rate)
 
     def param_specs(self, prefix: str = "cbm", **kwargs: Any) -> tuple[Any, ...]:
@@ -2058,8 +2070,7 @@ class CarbonBoxModel(zdx.Base):
     def effective(
         cls, K: int = 3, *, decay_rate: float = DECAY_CAMBRIDGE,
         target_r_ref: float | None = None, q_std: float | None = None,
-        alpha_unit: float | None = None, **chart_kwargs: Any,
-    ) -> CarbonBoxModel:
+        alpha_unit: float | None = None, **chart_kwargs: Any) -> CarbonBoxModel:
         """Construct a ``K``-box mammillary :class:`CarbonBoxModel` backed by :class:`EffectiveChart`.
 
         Parameters
@@ -2141,8 +2152,7 @@ class CarbonBoxModel(zdx.Base):
                 raise ValueError(f"sink_rate must be > 0 for chart='open', got {sink_rate!r}.")
             chart_obj: CBMChart = OpenChart(
                 topo, jnp.zeros((0,), dtype=jnp.float64), math.log(m_val),
-                jnp.asarray([math.log(s_val)], dtype=jnp.float64), open_box_indices=(0,),
-            )
+                jnp.asarray([math.log(s_val)], dtype=jnp.float64), open_box_indices=(0,))
         elif chart == "fixed":
             if not math.isfinite(s_val) or s_val < 0.0:
                 raise ValueError(f"sink_rate must be >= 0 for chart='fixed', got {sink_rate!r}.")
@@ -2273,8 +2283,7 @@ class FixedCBM(CarbonBoxModel):
         m = CarbonBoxModel.from_flux_matrix(
             box_names, masses, flux_matrix, hemispheres=hemispheres,
             prod_coefficients=prod_coefficients, sink_rates=sink_rates,
-            decay_rate=decay_rate, check_scc=check_scc,
-        )
+            decay_rate=decay_rate, check_scc=check_scc)
         assert m.chart is not None
         return _wrap_chart(cls, m.topology, m.chart, m.decay_rate)
 
