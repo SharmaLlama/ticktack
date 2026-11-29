@@ -25,16 +25,13 @@ from .likelihood import (
     LinearMarginalConfig,
     LinearPosteriorResult,
     ParameterSpace,
+    _eval_model_log_likelihood,
     _extract_single_lgf,
     _make_fast_unconstrained_loglike,
     _offset_only_cfg,
     _uses_joint_mode,
     _whiten_model_data,
-    joint_log_likelihood,
-    joint_log_posterior,
     linear_posterior,
-    marginal_log_likelihood,
-    marginal_log_posterior,
 )
 from .model import RadiocarbonModel
 from .solvers import ModaxSolver
@@ -79,58 +76,6 @@ class MAPResult(NamedTuple):
     """Optimization method used."""
 
 
-def _eval_log_posterior(
-    u_vec: jax.Array,
-    model: RadiocarbonModel,
-    dataset: Dataset,
-    parameter_space: ParameterSpace,
-    cfg: LinearMarginalConfig,
-    sigma_jitter: ArrayLike | None,
-    map_space: Literal["unconstrained", "constrained"] = "unconstrained",
-) -> jax.Array:
-    if _uses_joint_mode(model, parameter_space, cfg):
-        return joint_log_posterior(
-            model,
-            dataset,
-            parameter_space,
-            u_vec,
-            cfg=cfg,
-            sigma_jitter=sigma_jitter,
-            target_space=map_space,
-        )
-    return marginal_log_posterior(
-        model,
-        dataset,
-        parameter_space,
-        u_vec,
-        cfg,
-        sigma_jitter=sigma_jitter,
-        target_space=map_space,
-    )
-
-
-def _eval_log_likelihood(
-    model_eval: RadiocarbonModel,
-    dataset: Dataset,
-    cfg: LinearMarginalConfig,
-    sigma_jitter: ArrayLike | None,
-    parameter_space: ParameterSpace | None = None,
-) -> jax.Array:
-    if _uses_joint_mode(model_eval, parameter_space, cfg):
-        return joint_log_likelihood(
-            model_eval,
-            dataset,
-            cfg=cfg,
-            sigma_jitter=sigma_jitter,
-        )
-    return marginal_log_likelihood(
-        model_eval,
-        dataset,
-        cfg,
-        sigma_jitter=sigma_jitter,
-    )
-
-
 def _neg_log_post_from_spec(
     u: jax.Array,
     fast_lk_spec: FastLogLikeSpec,
@@ -149,23 +94,12 @@ def _eval_fast_log_post_jit(
     fast_lk_spec: FastLogLikeSpec,
     u_vec: jax.Array,
     map_space: Literal["unconstrained", "constrained"],
-) -> jax.Array:
-    return fast_lk_spec(u_vec) + fast_lk_spec.parameter_space.log_prior_unconstrained(
+) -> tuple[jax.Array, jax.Array]:
+    log_lk = fast_lk_spec(u_vec)
+    log_pr = fast_lk_spec.parameter_space.log_prior_unconstrained(
         u_vec, target_space=map_space
     )
-
-
-@eqx.filter_jit
-def _eval_fast_log_lk_jit(
-    fast_lk_spec: FastLogLikeSpec,
-    u_vec: jax.Array,
-) -> jax.Array:
-    return fast_lk_spec(u_vec)
-
-
-def _bfgs_obj(u: jax.Array, args: Any) -> jax.Array:
-    fast_lk_spec, map_space = args
-    return _neg_log_post_from_spec(u, fast_lk_spec, map_space)
+    return log_lk + log_pr, log_lk
 
 
 @eqx.filter_jit
@@ -178,7 +112,7 @@ def _solve_bfgs_jit(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     solver = optx.BFGS(rtol=tol, atol=tol)
     res = optx.minimise(
-        _bfgs_obj,
+        lambda u, args: _neg_log_post_from_spec(u, args[0], args[1]),
         solver,
         u_init,
         max_steps=max_steps,
@@ -367,8 +301,8 @@ def _run_levenberg_marquardt(
             if fast_lk_spec is None
             else fast_lk_spec
         )
-        lp0_chk = _eval_fast_log_post_jit(spec, u0, map_space)
-        lp_lm_chk = _eval_fast_log_post_jit(spec, u_opt, map_space)
+        lp0_chk, _ = _eval_fast_log_post_jit(spec, u0, map_space)
+        lp_lm_chk, _ = _eval_fast_log_post_jit(spec, u_opt, map_space)
         u_polish_init = (
             u_opt
             if (bool(jnp.isfinite(lp_lm_chk)) and float(lp_lm_chk) >= float(lp0_chk))
@@ -488,17 +422,7 @@ def _laplace_cov_fwd_jit(
     H = jax.jacfwd(
         jax.jacfwd(lambda u_: _neg_log_post_from_spec(u_, fast_lk_spec, map_space))
     )(u_map)
-    H_sym = 0.5 * (H + H.T)
-    prior_sds = fast_lk_spec.parameter_space.prior_sds
-    prior_prec_floor = 1.0 / jnp.maximum(jnp.max(jnp.square(prior_sds)), 1.0)
-    eigvals, eigvecs = jnp.linalg.eigh(H_sym)
-    scale_floor = jnp.maximum(
-        regularize * jnp.maximum(jnp.max(jnp.abs(eigvals)), 1.0),
-        1e-8 * prior_prec_floor,
-    )
-    safe_eigvals = jnp.maximum(eigvals, scale_floor)
-    cov = (eigvecs * (1.0 / safe_eigvals)[None, :]) @ eigvecs.T
-    return 0.5 * (cov + cov.T)
+    return _regularize_hessian_to_cov(H, fast_lk_spec.parameter_space.prior_sds, regularize)
 
 
 @eqx.filter_jit
@@ -511,17 +435,7 @@ def _laplace_cov_rev_jit(
     H = jax.hessian(
         lambda u_: _neg_log_post_from_spec(u_, fast_lk_spec, map_space)
     )(u_map)
-    H_sym = 0.5 * (H + H.T)
-    prior_sds = fast_lk_spec.parameter_space.prior_sds
-    prior_prec_floor = 1.0 / jnp.maximum(jnp.max(jnp.square(prior_sds)), 1.0)
-    eigvals, eigvecs = jnp.linalg.eigh(H_sym)
-    scale_floor = jnp.maximum(
-        regularize * jnp.maximum(jnp.max(jnp.abs(eigvals)), 1.0),
-        1e-8 * prior_prec_floor,
-    )
-    safe_eigvals = jnp.maximum(eigvals, scale_floor)
-    cov = (eigvecs * (1.0 / safe_eigvals)[None, :]) @ eigvecs.T
-    return 0.5 * (cov + cov.T)
+    return _regularize_hessian_to_cov(H, fast_lk_spec.parameter_space.prior_sds, regularize)
 
 
 @eqx.filter_jit
@@ -648,10 +562,8 @@ def fit_map(
 
     u0 = parameter_space.unconstrain(model)
     if parameter_space.n_params == 0:
-        lp0 = _eval_log_posterior(
-            u0, model, dataset, parameter_space, cfg, sigma_jitter, map_space
-        )
-        lk0 = _eval_log_likelihood(model, dataset, cfg, sigma_jitter, parameter_space)
+        lk0 = _eval_model_log_likelihood(model, dataset, cfg, sigma_jitter, parameter_space)
+        lp0 = lk0 + parameter_space.log_prior_unconstrained(u0, target_space=map_space)
         lp_lin = (
             linear_posterior(
                 model,
@@ -687,7 +599,7 @@ def fit_map(
         model, dataset, parameter_space, cfg, sigma_jitter
     )
     best_u: jax.Array = u0
-    best_lp = _eval_fast_log_post_jit(fast_lk_spec, u0, map_space)
+    best_lp, best_lk = _eval_fast_log_post_jit(fast_lk_spec, u0, map_space)
     best_converged = False
     best_n_steps = 0
 
@@ -745,16 +657,17 @@ def fit_map(
                 fast_lk_spec=fast_lk_spec,
             )
 
-        lp = _eval_fast_log_post_jit(fast_lk_spec, u_opt, map_space)
+        lp, lk = _eval_fast_log_post_jit(fast_lk_spec, u_opt, map_space)
         if bool(jnp.isfinite(lp)) and float(lp) >= float(best_lp):
             best_u = u_opt
             best_lp = lp
+            best_lk = lk
             best_converged = conv
             best_n_steps = n_steps
 
     u_map = best_u
     model_map = parameter_space.constrain(u_map, model)
-    log_lk = _eval_fast_log_lk_jit(fast_lk_spec, u_map)
+    log_lk = best_lk
     theta_map = {spec.path: model_map.get(spec.path) for spec in parameter_space.specs}
 
     if compute_laplace:

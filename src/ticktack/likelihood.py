@@ -30,7 +30,8 @@ from __future__ import annotations
 
 import functools
 import math
-from typing import Any, Literal, NamedTuple
+from collections.abc import Callable
+from typing import Any, Literal, NamedTuple, Self, TypeVar
 
 import equinox as eqx
 import jax
@@ -123,7 +124,8 @@ _LMCFG_SET_FIELDS = frozenset(
         "whiten_method", "dct_operator",
     }
 )
-_ZDX_BINARY_OPS: dict[str, Any] = {
+_T = TypeVar("_T")
+_ZDX_BINARY_OPS: dict[str, Callable[[Any, Any], Any]] = {
     "add": lambda a, b: a + b,
     "multiply": lambda a, b: a * b,
     "divide": lambda a, b: a / b,
@@ -141,14 +143,14 @@ _ZDX_BINARY_OPS: dict[str, Any] = {
 }
 
 
-def _validate_choice(val: Any, allowed: tuple[str, ...], name: str, owner: str) -> str:
+def _validate_choice(val: object, allowed: tuple[str, ...], name: str, owner: str) -> str:
     if val not in allowed:
         raise ValueError(f"{owner}: {name} must be one of {allowed}; got {val!r}.")
     return str(val)
 
 
 def _check_lmcfg_sd(
-    val: Any, name: str, *, allow_zero: bool = False, allow_inf: bool = False
+    val: ArrayLike | None, name: str, *, allow_zero: bool = False, allow_inf: bool = False
 ) -> float:
     if val is None and allow_inf:
         return math.inf
@@ -186,7 +188,7 @@ class _ValidatedZodiaxBase(zdx.Base):
 
     def _apply_zdx_op(
         self, method: str, parameters: Any, values: Any, updates: dict[str, Any]
-    ) -> Any:
+    ) -> Self:
         p_norm, v_norm = _zdx_base._normalise_mutation_inputs(
             parameters, values, updates=updates, method_name=method, require_values=True
         )
@@ -199,22 +201,22 @@ class _ValidatedZodiaxBase(zdx.Base):
             acc[key] = op(cur, val)
         return self.set(acc)
 
-    def add(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
+    def add(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Self:
         return self._apply_zdx_op("add", parameters, values, updates)
 
-    def multiply(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
+    def multiply(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Self:
         return self._apply_zdx_op("multiply", parameters, values, updates)
 
-    def divide(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
+    def divide(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Self:
         return self._apply_zdx_op("divide", parameters, values, updates)
 
-    def power(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
+    def power(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Self:
         return self._apply_zdx_op("power", parameters, values, updates)
 
-    def min(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
+    def min(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Self:
         return self._apply_zdx_op("min", parameters, values, updates)
 
-    def max(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
+    def max(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Self:
         return self._apply_zdx_op("max", parameters, values, updates)
 
 
@@ -278,6 +280,12 @@ def _sigmoid_logit_xp(theta: ArrayLike, low: float, high: float, xp: Any) -> Any
     )
 
 
+# Custom JVP on _sigmoid_unconstrain / _sigmoid_constrain avoids 0/0 NaNs from
+# differentiating through piecewise clip/where branches at interval tails. When
+# exp_scale > 0, rescaling endpoints by 2^-exp_scale can flush subnormal gaps to 0
+# on aarch64 XLA backends (FTZ), so gaps below _FTZ_SAFE_GAP (= 2^54 * DBL_MIN,
+# keeping any subnormal flush error below 0.5 ulp) cross over to unscaled endpoint
+# differences before taking logarithms or reciprocals.
 @functools.partial(jax.custom_jvp, nondiff_argnums=(1, 2))
 def _sigmoid_unconstrain(t_arr: jax.Array, low: float, high: float) -> jax.Array:
     return _sigmoid_logit_xp(t_arr, low, high, jnp)
@@ -807,9 +815,9 @@ class ParameterSpace(zdx.Base):
     def apply_unconstrained(
         self,
         u_vec: ArrayLike,
-        fn: Any,
+        fn: Callable[[RadiocarbonModel], _T],
         base_model: RadiocarbonModel | None = None,
-    ) -> Any:
+    ) -> _T:
         """Evaluate ``fn(constrained_model)`` from unconstrained vector ``u_vec``."""
         return fn(self.constrain(u_vec, base_model))
 
@@ -1429,6 +1437,23 @@ def _uses_joint_mode(
     return _has_loggp(model.production)
 
 
+def _eval_model_log_likelihood(
+    model_eval: RadiocarbonModel,
+    dataset: Dataset,
+    cfg: LinearMarginalConfig,
+    sigma_jitter: ArrayLike | None,
+    parameter_space: ParameterSpace | None = None,
+) -> jax.Array:
+    """Dispatch a model evaluation to joint or marginal log-likelihood."""
+    if _uses_joint_mode(model_eval, parameter_space, cfg):
+        return joint_log_likelihood(
+            model_eval, dataset, cfg=cfg, sigma_jitter=sigma_jitter
+        )
+    return marginal_log_likelihood(
+        model_eval, dataset, cfg, sigma_jitter=sigma_jitter
+    )
+
+
 def _marginal_design_is_static(
     base_model: RadiocarbonModel,
     parameter_space: ParameterSpace,
@@ -1562,6 +1587,12 @@ class _StaticLogLikeCache(NamedTuple):
 class FastLogLikeSpec(eqx.Module):
     """PyTree-callable unconstrained log-likelihood for module-level ``@eqx.filter_jit`` caching."""
 
+    # Separates static vs dynamic CBM/design modes:
+    # - Static (static_cache is not None): neither CBM rates nor marginalized GP/field
+    #   hyperparameters vary in parameter_space, so Woodbury/QR whitening factors and the
+    #   ExactLinearSolver modal eigendecomposition are pre-factored once and reused per call.
+    # - Dynamic (static_cache is None): sampled CBM or GP parameters alter the linear design
+    #   or A-matrix eigensystem at every u_vec, so __call__ dispatches to the full likelihood.
     base_model: RadiocarbonModel
     dataset: Dataset
     parameter_space: ParameterSpace

@@ -31,7 +31,7 @@ from __future__ import annotations
 import math
 import warnings
 from collections.abc import Callable, Sequence
-from typing import Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import equinox as eqx
 import jax
@@ -43,6 +43,13 @@ from jax.typing import ArrayLike
 
 from ._utils import _concrete, _safe_psd_root
 from .constants import ALPHA_ATOMS_CM2_S_TO_KG_YR, DEFAULT_Q_STD
+
+if TYPE_CHECKING:
+    from .cbm import CarbonBoxModel
+    from .data import Dataset, TreeRingSeries
+    from .fields import GaussianField, SpectralKernel
+    from .likelihood import LinearMarginalConfig
+    from .production import GPProduction, ProductionTerm
 
 __all__ = [
     "CBMModeImpulseResult",
@@ -76,7 +83,7 @@ def _partition_inexact(params: Any) -> tuple[jax.Array, Callable[[jax.Array], An
 
 def _whiten_jacobian(
     jacobian: jax.Array,
-    sigma_or_prec: Any,
+    sigma_or_prec: ArrayLike,
     kind: Literal["auto", "sigma", "precision", "cov"] = "auto",
 ) -> jax.Array:
     """Return ``L_d⁻¹ J`` such that ``(L_d⁻¹ J)ᵀ (L_d⁻¹ J) = Jᵀ Σ_d⁻¹ J``."""
@@ -168,9 +175,9 @@ def _jacfwd_chunked(
 
 
 def expected_fisher(
-    forward_fn: Callable[[Any], Any],
+    forward_fn: Callable[[Any], ArrayLike],
     params: Any,
-    sigma_or_prec: Any,
+    sigma_or_prec: ArrayLike,
     *,
     ridge: float = 0.0,
     kind: Literal["auto", "sigma", "precision", "cov"] = "auto",
@@ -196,9 +203,8 @@ def expected_fisher(
         Interpretation of ``sigma_or_prec``. ``"auto"`` (default) treats 0D/1D
         inputs as ``"sigma"`` and 2D inputs as ``"precision"``.
     return_unravel : bool, optional
-        If ``True``, return ``(fisher_matrix, unravel_fn)`` matching
-        ``virgil.inference.expected_fisher``; if ``False`` (default), return
-        ``fisher_matrix`` directly.
+        If ``True``, return ``(fisher_matrix, unravel_fn)``; if ``False``
+        (default), return ``fisher_matrix`` directly.
 
     Returns
     -------
@@ -223,13 +229,12 @@ def expected_fisher(
     return fmat
 
 
-def regularized_inverse(matrix: Any, ridge: float = 1e-10) -> jax.Array:
+def regularized_inverse(matrix: ArrayLike, ridge: float = 1e-10) -> jax.Array:
     """Invert a symmetric positive-definite curvature matrix with relative ridge fallback.
 
-    Follows ``virgil.inference.regularized_inverse``: if ``matrix`` is strictly
-    positive definite, its exact inverse is returned; otherwise a scale-aware
-    diagonal ridge ``ridge * |matrix_ii|`` is added first and a
-    ``RuntimeWarning`` is emitted outside ``jax.jit``.
+    If ``matrix`` is strictly positive definite, its exact inverse is returned;
+    otherwise a scale-aware diagonal ridge ``ridge * |matrix_ii|`` is added
+    first and a ``RuntimeWarning`` is emitted outside ``jax.jit``.
     """
     mat = jnp.asarray(matrix, dtype=jnp.float64)
     mat = 0.5 * (mat + mat.T)
@@ -277,7 +282,7 @@ def laplace_covariance(
     return regularized_inverse(hess, ridge=ridge)
 
 
-def fisher_projection(fmat: Any, eps: float = 1e-12) -> jax.Array:
+def fisher_projection(fmat: ArrayLike, eps: float = 1e-12) -> jax.Array:
     """Return ``P = V diag(λ⁻¹/²)`` mapping standard-normal draws to ``F⁻¹`` steps."""
     evals, evecs = jnp.linalg.eigh(0.5 * (jnp.asarray(fmat, dtype=jnp.float64) + jnp.asarray(fmat, dtype=jnp.float64).T))
     largest = jnp.max(jnp.abs(evals))
@@ -1027,7 +1032,7 @@ class CBMModeImpulseResult(NamedTuple):
     source: str
 
 
-def _resolve_trop_box_index(cbm: Any, hemisphere: str) -> int:
+def _resolve_trop_box_index(cbm: CarbonBoxModel, hemisphere: str) -> int:
     """Resolve the tropospheric box index for ``hemisphere`` on ``cbm``."""
     try:
         return int(cbm.box_index("Troposphere", hemisphere=hemisphere))
@@ -1085,7 +1090,7 @@ def _trapezoidal_weights(t_lag: jax.Array) -> jax.Array:
 
 
 def cbm_mode_impulse_responses(
-    cbm: Any,
+    cbm: CarbonBoxModel,
     t_lag: ArrayLike,
     spectrum: FisherSpectrumResult | None = None,
     *,
@@ -1352,21 +1357,21 @@ def _resolve_spike_prior_precision(
 
 
 def _resolve_gp_fisher_model_and_cfg(
-    ds: Any,
-    gp_or_field: Any,
-    cfg: Any,
+    ds: Dataset,
+    gp_or_field: SpectralKernel | GaussianField | GPProduction | None,
+    cfg: LinearMarginalConfig,
     per_series_prior_sd: float | Literal["from_config"] | None,
     n_grid: int,
     pad_years: float,
     q_std_f: float,
-) -> tuple[Any, Any]:
+) -> tuple[ProductionTerm, LinearMarginalConfig]:
     """Map ``(gp_or_field, cfg, per_series_prior_sd)`` to ``(stoch_prod, cfg_cov)``."""
     from .fields import GaussianField, SpectralKernel
     from .likelihood import LinearMarginalConfig
     from .production import GPProduction, SteadyProduction
 
     if gp_or_field is None:
-        stoch_prod: Any = SteadyProduction(q_std_f)
+        stoch_prod: ProductionTerm = SteadyProduction(q_std_f)
     elif isinstance(gp_or_field, SpectralKernel):
         span_lo, span_hi = ds.time_span
         stoch_prod = GaussianField(
@@ -1416,7 +1421,7 @@ def _resolve_gp_fisher_model_and_cfg(
 
 
 def _compute_reml_factors(
-    ds: Any,
+    ds: Dataset,
     x_0: jax.Array,
     ps_0: jax.Array,
     fin_idx: jax.Array,
@@ -1446,14 +1451,14 @@ def _compute_reml_factors(
 
 
 def _build_reml_whitening_and_sb(
-    cbm: Any,
-    ds: Any,
-    stoch_prod: Any,
-    cfg_cov: Any,
+    cbm: CarbonBoxModel,
+    ds: Dataset,
+    stoch_prod: ProductionTerm,
+    cfg_cov: LinearMarginalConfig,
     q_std_f: float,
     alpha_unit_f: float,
     include_covariance_fisher: bool,
-) -> Callable[[Any, Any | None], jax.Array]:
+) -> Callable[[CarbonBoxModel, ProductionTerm | None], jax.Array]:
     """Build REML-projected whitened mean + Slepian--Bangs covariance forward map."""
     from .likelihood import _build_marginal_design
     from .model import RadiocarbonModel
@@ -1461,7 +1466,7 @@ def _build_reml_whitening_and_sb(
 
     steady_prod = SteadyProduction(q_std_f)
 
-    def _design_for(cbm_v: Any) -> tuple[jax.Array, jax.Array, jax.Array]:
+    def _design_for(cbm_v: CarbonBoxModel) -> tuple[jax.Array, jax.Array, jax.Array]:
         mod_v = RadiocarbonModel(
             cbm_v, stoch_prod, q_std=q_std_f, alpha_unit=alpha_unit_f
         )
@@ -1481,6 +1486,12 @@ def _build_reml_whitening_and_sb(
         ds, x_0, ps_0, fin_idx, inf_idx
     )
 
+    # When nuisance offsets carry inf prior SD, projecting off Q_uninf = orth(L_eff^{-1} X_inf)
+    # in whitened coordinates gives P_reml = L_eff^{-T}(I - Q_uninf Q_uninf^T)L_eff^{-1}
+    # satisfying P_reml Sigma_eff P_reml = P_reml. Applying _whiten_reml to both the mean
+    # prediction and H_cov evaluates the fixed-subspace REML mean + 1/2 tr((P_reml dSigma)^2)
+    # Slepian-Bangs Fisher matrix (matching the prior_sd -> inf limit whenever col(X_inf) is
+    # CBM-independent, without O(prior_sd^2) divergence).
     def _whiten_reml(arr: jax.Array) -> jax.Array:
         w = jsl.solve_triangular(chol_eff, arr, lower=True)
         return w - q_uninf @ (q_uninf.T @ w) if q_uninf.shape[1] > 0 else w
@@ -1491,7 +1502,7 @@ def _build_reml_whitening_and_sb(
         tril_i, tril_j = onp.tril_indices(int(q_0.shape[1]), k=-1)
         inv_sqrt2 = 1.0 / math.sqrt(2.0)
 
-    def _eval_whitened(cbm_v: Any, sp_v: Any | None) -> jax.Array:
+    def _eval_whitened(cbm_v: CarbonBoxModel, sp_v: ProductionTerm | None) -> jax.Array:
         prod = steady_prod if sp_v is None else (steady_prod + sp_v)
         pred = RadiocarbonModel(
             cbm_v, prod, q_std=q_std_f, alpha_unit=alpha_unit_f
@@ -1521,14 +1532,14 @@ def _build_reml_whitening_and_sb(
     return _eval_whitened
 
 
-def cbm_gp_fisher_spectrum(  # shape-exempt(carbon): public Fisher entry point preserving keyword options alongside cbm_fisher_spectrum
-    cbm: Any,
-    dataset: Any,
-    gp_or_field: Any,
+def cbm_gp_fisher_spectrum(
+    cbm: CarbonBoxModel,
+    dataset: Dataset | TreeRingSeries,
+    gp_or_field: SpectralKernel | GaussianField | GPProduction | None,
     *,
-    spike: Any | None = None,
+    spike: ProductionTerm | None = None,
     spike_prior_precision: ArrayLike | None = None,
-    marginal_config: Any | None = None,
+    marginal_config: LinearMarginalConfig | None = None,
     per_series_prior_sd: float | Literal["from_config"] | None = "from_config",
     prior_sd: float | ArrayLike | None = None,
     n_grid: int = 56,
@@ -1681,15 +1692,15 @@ def cbm_gp_fisher_spectrum(  # shape-exempt(carbon): public Fisher entry point p
         prior_psi_prec: jax.Array | None = _resolve_spike_prior_precision(
             int(flat_sp.shape[0]), spike_prior_precision
         )
-        psi_nuisance: Any = spike
+        psi_nuisance: ProductionTerm | None = spike
 
-        def _fwd(cbm_v: Any, sp_v: Any) -> jax.Array:
+        def _fwd(cbm_v: CarbonBoxModel, sp_v: ProductionTerm) -> jax.Array:
             return eval_whitened(cbm_v, sp_v)
     else:
         prior_psi_prec = None
         psi_nuisance = None
 
-        def _fwd(cbm_v: Any) -> jax.Array:
+        def _fwd(cbm_v: CarbonBoxModel) -> jax.Array:
             return eval_whitened(cbm_v, None)
 
     eff_mass_fn = (
