@@ -2234,6 +2234,105 @@ def test_carbon_round5_review_regressions() -> None:
     ) / (12.0 * h_fd)
     assert g_lam0 == pytest.approx(fd_lam0, rel=1e-10, abs=1e-14)
 
+    # 9. Round-8 regressions: boolean arrays/sequences, actionable None-leaf errors, validated
+    #    zdx.Base arithmetic/min/max ops, center='nominal' across Balanced/Reversible/Open,
+    #    0-active-param SubspaceChart materialize, from_flux_matrix prod_coefficients length,
+    #    SubspaceCBM.from_fisher / integer guards, and presets decay_rate validation.
+    for bad_bool_update in [
+        lambda: bc.set("log_rates_free", np.array([True, False, True, False])),
+        lambda: bc.set("log_rates_free", [True, False, True, False]),
+        lambda: bc.set("log_total_mass", np.array(True)),
+        lambda: bc.set("log_total_mass", jnp.asarray(True)),
+        lambda: bc.add("log_rates_free", True),
+        lambda: FixedChart(topo_sym, [True, True, True], [45.0, 45.0, 60.0, 60.0]),  # type: ignore[list-item]
+    ]:
+        with pytest.raises(ValueError, match="(?i)boolean"):
+            bad_bool_update()
+
+    with pytest.raises(ValueError, match="inactive"):
+        CarbonBoxModel.effective(K=3).set("log_deep_sink_rate", -3.0)
+    with pytest.raises(ValueError, match="cleared to None"):
+        CarbonBoxModel.effective(K=3, deep_sink_rate=0.02).set("log_deep_sink_rate", None)
+
+    for bad_zdx_op in [
+        lambda: fc.add("masses", -200.0),
+        lambda: fc.multiply("masses", -1.0),
+        lambda: fc.divide("masses", 0.0),
+        lambda: fc.min("masses", -5.0),
+        lambda: bc.add("log_rates_free", np.ones((2, 4))),
+        lambda: cbm_b.add("log_rates_free", np.ones((2, 4))),
+        lambda: cbm_b.max("log_rates_free", float("nan")),
+        lambda: CarbonBoxModel.effective(K=3).add("log_deep_sink_rate", 1.0),
+    ]:
+        with pytest.raises(ValueError):
+            bad_zdx_op()
+    np.testing.assert_allclose(
+        cbm_b.add("log_rates_free", 0.25).power("log_total_mass", 1.0).log_rates_free,
+        np.full((4,), 0.25),
+    )
+
+    for base_m, leaf_name, delta in [
+        (CarbonBoxModel(topo_sym, bc), "log_rates_free", [0.4, -0.3, 0.2, -0.1]),
+        (CarbonBoxModel(topo_sym, rc), "log_masses", [5.0, 6.5, 8.2]),
+        (CarbonBoxModel(topo_sym, oc), "log_sink_rates", [-3.2]),
+    ]:
+        orig_val = np.asarray(getattr(base_m, leaf_name), dtype=np.float64)
+        moved_m = base_m.set(leaf_name, delta)
+        sp_n = {s.path: np.asarray(s.prior_mean) for s in moved_m.param_specs(prior_sd=0.4)}
+        sp_c = {
+            s.path: np.asarray(s.prior_mean)
+            for s in moved_m.param_specs(prior_sd=0.4, center="current")
+        }
+        np.testing.assert_allclose(sp_n[f"cbm.{leaf_name}"], orig_val, rtol=1e-14)
+        np.testing.assert_allclose(sp_c[f"cbm.{leaf_name}"], np.asarray(delta), rtol=1e-14)
+
+    sub_d0 = SubspaceChart(BalancedChart(t1, [], 6.0), np.zeros((0, 2)), alpha=[0.4, -0.7])
+    assert sub_d0.materialize_chart().edge_rates(t1).shape == (0,)
+
+    f_mat3 = np.array([[0.0, 10.0, 0.0], [10.0, 0.0, 20.0], [0.0, 20.0, 0.0]])
+    with pytest.raises(ValueError, match="prod_coefficients"):
+        CarbonBoxModel.from_flux_matrix(
+            ["Ocean", "Stratosphere", "Troposphere"],
+            [3000.0, 90.0, 510.0],
+            f_mat3,
+            prod_coefficients=[0.7, 0.3],
+        )
+    with pytest.raises(ValueError, match="positive sum"):
+        CarbonBoxModel.from_flux_matrix(
+            ["Ocean", "Stratosphere", "Troposphere"],
+            [3000.0, 90.0, 510.0],
+            f_mat3,
+            prod_coefficients=[0.0, 0.0, 0.0],
+        )
+
+    assert "1D shape" in (FixedCBM.__doc__ or "") and "from_flux_matrix" in (FixedCBM.__doc__ or "")
+
+    with pytest.raises(TypeError, match="FixedChart"):
+        SubspaceCBM.from_fisher(load_preset("Guttler15", chart="fixed"), object(), 2)
+    with pytest.raises(TypeError, match="FisherSpectrumResult"):
+        SubspaceCBM.from_fisher(cbm_b, None, 2)
+    for bad_int_call in [
+        lambda: Topology.mammillary(True),  # type: ignore[arg-type]
+        lambda: Topology.mammillary(3.5),  # type: ignore[arg-type]
+        lambda: EffectiveChart(K=3.5),  # type: ignore[arg-type]
+        lambda: cbm_b.to_subspace(n_modes=True),  # type: ignore[arg-type]
+        lambda: cbm_b.to_subspace(n_modes=1.5),  # type: ignore[arg-type]
+    ]:
+        with pytest.raises(ValueError, match="integer"):
+            bad_int_call()
+
+    for bad_preset_decay in [
+        lambda: load_preset("Guttler15", chart="fixed", decay_rate=True),  # type: ignore[arg-type]
+        lambda: load_preset("Miyake17", chart="open", decay_rate=float("nan")),
+        lambda: calibrate_miyake17_ms_sink_rate(decay_rate=True),  # type: ignore[arg-type]
+        lambda: calibrate_miyake17_ms_sink_rate(
+            decay_rate=float("nan"), target_r_ref_per_q_tilde=0.2
+        ),
+        lambda: load_preset_hdf5("Guttler15", decay_rate=True),  # type: ignore[arg-type]
+    ]:
+        with pytest.raises(ValueError):
+            bad_preset_decay()
+
 
 
 

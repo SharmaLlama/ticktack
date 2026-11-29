@@ -34,10 +34,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .cbm import (
+    CarbonBoxModel, FixedChart, Topology, _build_tie_matrix,
+    _require_decay_rate, _require_pos_scalar)
 from .constants import (
     ALPHA_ATOMS_CM2_S_TO_KG_YR as _DEFAULT_ALPHA_UNIT, DECAY_CAMBRIDGE as _DECAY_CAMBRIDGE,
-    DECAY_KUTSCHERA as _DECAY_KUTSCHERA, DEFAULT_Q_STD as _DEFAULT_Q_STD,
-)
+    DECAY_KUTSCHERA as _DECAY_KUTSCHERA, DEFAULT_Q_STD as _DEFAULT_Q_STD)
 
 LEGACY_V1_C14_OVER_C12_RATIO: float = 14.003242 / 12.0
 PresetName = Literal["Guttler15", "Brehm21", "Buntgen18", "Miyake17"]
@@ -126,13 +128,10 @@ class PresetSpec:
         raise KeyError(f"No box matching {box_name!r} ({hemisphere!r}) in {self.name!r}.")
 
     def _to_cbm(self, decay_rate: float = _DECAY_CAMBRIDGE) -> Any:
-        from .cbm import CarbonBoxModel, FixedChart, Topology
-
         topo = Topology.from_spec(self, check_scc=False)
         chart = FixedChart(
             topo, self.masses, [float(f) for _, _, f in self.edges],
-            prod_weights=self.prod_coefficients, sink_rates=self.sink_rates,
-        )
+            prod_weights=self.prod_coefficients, sink_rates=self.sink_rates)
         return CarbonBoxModel(topo, chart, decay_rate=decay_rate)
 
     def flux_matrix(self) -> jax.Array:
@@ -167,8 +166,6 @@ class PresetSpec:
         """Build ``(|E|, p_free)`` binary symmetry-tying matrix ``M_tie``."""
         if not tie_symmetric_edges or not self.symmetric_edge_groups:
             return jnp.eye(self.n_edges, dtype=jnp.float64)
-        from .cbm import _build_tie_matrix
-
         rows = _build_tie_matrix(self.n_edges, symmetric_edge_groups=self.symmetric_edge_groups)
         return jnp.asarray(rows, dtype=jnp.float64)
 
@@ -187,8 +184,7 @@ def _find_symmetric_rate_groups(
     for idx, (src, dst, flux) in enumerate(edges):
         if idx in visited:
             continue
-        src_hem = hemispheres[src]
-        dst_hem = hemispheres[dst]
+        src_hem, dst_hem = hemispheres[src], hemispheres[dst]
         pair_idx: int | None = None
         if src_hem == "south" and dst_hem == "south":
             n_src = box_by_hem.get(("north", norm_names[src]))
@@ -207,8 +203,7 @@ def _find_symmetric_rate_groups(
 
 _ELEVEN_BOX_NAMES: tuple[str, ...] = (
     "Stratosphere", "Troposphere", "Surface Water", "Surface Biota", "Intermediate & Deep water",
-    "Short-lived biota", "Long-lived Biota", "Litter", "Soil", "Peat", "Sedimentary Sink",
-)
+    "Short-lived biota", "Long-lived Biota", "Litter", "Soil", "Peat", "Sedimentary Sink")
 
 
 def _build_guttler15_spec() -> PresetSpec:
@@ -217,23 +212,19 @@ def _build_guttler15_spec() -> PresetSpec:
         (10, 1, 0.7), (0, 1, 45.0), (1, 0, 45.0), (1, 2, 60.5), (2, 1, 61.0), (2, 3, 40.0),
         (3, 2, 36.0), (3, 4, 4.0), (4, 2, 42.0), (2, 4, 38.2), (2, 10, 0.3), (4, 10, 0.2),
         (1, 5, 115.0), (5, 1, 60.0), (5, 6, 15.0), (6, 7, 15.0), (5, 7, 40.0), (7, 8, 3.0),
-        (7, 9, 1.0), (7, 2, 1.0), (7, 1, 50.0), (8, 1, 3.0), (9, 1, 0.8), (9, 10, 0.2),
-    )
+        (7, 9, 1.0), (7, 2, 1.0), (7, 1, 50.0), (8, 1, 3.0), (9, 1, 0.8), (9, 10, 0.2))
     prod = (0.7, 0.3) + (0.0,) * 9
     return PresetSpec(
-        "Guttler15", _ELEVEN_BOX_NAMES, ("None",) * 11, masses, edges, prod, (0.0,) * 11
-    )
+        "Guttler15", _ELEVEN_BOX_NAMES, ("None",) * 11, masses, edges, prod, (0.0,) * 11)
 
 
 _TWO_HEM_BOX_NAMES: tuple[str, ...] = (
     *_ELEVEN_BOX_NAMES[:4], "Intermediate and Deep water", *_ELEVEN_BOX_NAMES[5:],
-    *_ELEVEN_BOX_NAMES,
-)
+    *_ELEVEN_BOX_NAMES)
 _TWO_HEM_TAGS: tuple[str, ...] = ("south",) * 11 + ("north",) * 11
 _TWO_HEM_MASSES: tuple[float, ...] = (
     44.5, 250.5, 540.0, 1.8, 22680.0, 33.0, 135.0, 90.0, 405.0, 150.0, 189000.0,
-    44.5, 250.5, 360.0, 1.2, 15120.0, 77.0, 315.0, 210.0, 945.0, 350.0, 189000.0,
-)
+    44.5, 250.5, 360.0, 1.2, 15120.0, 77.0, 315.0, 210.0, 945.0, 350.0, 189000.0)
 _TWO_HEM_PROD: tuple[float, ...] = (0.35, 0.15) + (0.0,) * 9 + (0.35, 0.15) + (0.0,) * 9
 
 _BREHM21_EDGES: tuple[tuple[int, int, float], ...] = (
@@ -245,37 +236,31 @@ _BREHM21_EDGES: tuple[tuple[int, int, float], ...] = (
     (12, 13, 24.4), (12, 16, 80.5), (13, 12, 24.89), (13, 2, 10.0), (13, 14, 16.0), (13, 15, 28.29),
     (16, 12, 42.0), (16, 17, 10.5), (16, 18, 28.0), (17, 18, 10.5), (14, 13, 14.4), (14, 15, 1.6),
     (13, 21, 0.12), (15, 13, 26.8), (15, 21, 0.09), (15, 4, 18.12), (18, 13, 0.7), (18, 19, 2.1),
-    (18, 12, 35.0), (18, 20, 0.7), (19, 12, 2.1), (20, 12, 0.56), (20, 21, 0.14), (21, 12, 0.35),
-)
+    (18, 12, 35.0), (18, 20, 0.7), (19, 12, 2.1), (20, 12, 0.56), (20, 21, 0.14), (21, 12, 0.35))
 
 # Büntgen et al. (2018) overrides 24 Brehm21 edges (including zero-flux SwN -> SwS = (13, 2): 0.0).
 _BUNTGEN18_EDGE_OVERRIDES: dict[tuple[int, int], float] = {
     (0, 1): 23.8, (1, 0): 23.8, (1, 5): 35.36, (5, 1): 18.86, (1, 2): 38.25, (2, 1): 38.25,
     (2, 4): 8.52, (2, 13): 28.8, (4, 2): 39.6, (4, 15): 0.72, (0, 11): 22.25, (1, 12): 71.6,
     (11, 0): 22.25, (12, 1): 71.6, (11, 12): 23.8, (12, 11): 23.8, (12, 13): 29.16, (12, 16): 80.51,
-    (13, 12): 29.65, (13, 2): 0.0, (13, 15): 49.69, (16, 12): 42.01, (15, 13): 22.4, (15, 4): 29.52,
-}
+    (13, 12): 29.65, (13, 2): 0.0, (13, 15): 49.69, (16, 12): 42.01, (15, 13): 22.4, (15, 4): 29.52}
 
 
 def _build_two_hem_spec(
-    name: str, flux_overrides: Mapping[tuple[int, int], float] | None = None
-) -> PresetSpec:
+    name: str, flux_overrides: Mapping[tuple[int, int], float] | None = None) -> PresetSpec:
     """Build a 22-box two-hemisphere ``PresetSpec`` (``Brehm21`` or ``Buntgen18``)."""
     ov = {} if flux_overrides is None else flux_overrides
     edges = tuple(
-        (s, d, ov.get((s, d), f)) for s, d, f in _BREHM21_EDGES if ov.get((s, d), f) > 0.0
-    )
+        (s, d, ov.get((s, d), f)) for s, d, f in _BREHM21_EDGES if ov.get((s, d), f) > 0.0)
     sym = _find_symmetric_rate_groups(_TWO_HEM_MASSES, _TWO_HEM_TAGS, _TWO_HEM_BOX_NAMES, edges)
     return PresetSpec(
         name, _TWO_HEM_BOX_NAMES, _TWO_HEM_TAGS, _TWO_HEM_MASSES, edges,
-        _TWO_HEM_PROD, (0.0,) * 22, sym,
-    )
+        _TWO_HEM_PROD, (0.0,) * 22, sym)
 
 
 def calibrate_miyake17_ms_sink_rate(
     *, decay_rate: float = _DECAY_CAMBRIDGE, target_r_ref_per_q_tilde: float | None = None,
-    rate_scale: float = 1.0,
-) -> float:
+    rate_scale: float = 1.0) -> float:
     """Closed-form ``Marine surface`` deep-ocean loss rate ``k_sink`` (``yr^-1``) for ``Miyake17``.
 
     Parameters
@@ -293,17 +278,19 @@ def calibrate_miyake17_ms_sink_rate(
     float
         Calibrated open loss rate ``k_sink`` on ``Marine surface`` in ``yr^-1``.
     """
-    lam = float(decay_rate)
+    lam = _require_decay_rate(decay_rate)
+    scale = _require_pos_scalar(rate_scale, "rate_scale", "calibrate_miyake17_ms_sink_rate")
     m0, m1, m2, m3 = 112.5, 637.5, 900.0, 1600.0
-    k01, k10 = 0.5 * rate_scale, (m0 * 0.5 * rate_scale) / m1
-    k12, k21 = rate_scale / 11.0, (m1 * rate_scale / 11.0) / m2
-    k13, k31 = rate_scale / 23.0, (m1 * rate_scale / 23.0) / m3
+    k01, k10 = 0.5 * scale, (m0 * 0.5 * scale) / m1
+    k12, k21 = scale / 11.0, (m1 * scale / 11.0) / m2
+    k13, k31 = scale / 23.0, (m1 * scale / 23.0) / m3
     if target_r_ref_per_q_tilde is None:
         g15 = _build_guttler15_spec()
-        target_r_ref_per_q_tilde = float(
-            g15.reference_specific_activity(q_std=1.0, alpha_unit=1.0, decay_rate=lam)
-        )
-    y1_tilde = m1 * float(target_r_ref_per_q_tilde)
+        t_r = float(g15.reference_specific_activity(q_std=1.0, alpha_unit=1.0, decay_rate=lam))
+    else:
+        t_r = _require_pos_scalar(
+            target_r_ref_per_q_tilde, "target_r_ref_per_q_tilde", "calibrate_miyake17_ms_sink_rate")
+    y1_tilde = m1 * t_r
     loss_terms = 1.0 + k10 / (k01 + lam) + k13 / (k31 + lam)
     net_ms = 0.3 + (k01 / (k01 + lam)) * 0.7 - lam * y1_tilde * loss_terms
     denom = k12 * y1_tilde - net_ms
@@ -317,34 +304,30 @@ def calibrate_miyake17_ms_sink_rate(
 
 def _build_miyake17_spec(
     *, legacy_v1_units: bool = False, miyake17_closure: Miyake17Closure = "open_ocean_sink",
-    decay_rate: float | None = None, target_per_q: float | None = None,
-) -> PresetSpec:
+    decay_rate: float | None = None, target_per_q: float | None = None) -> PresetSpec:
     if miyake17_closure not in ("open_ocean_sink", "closed_shallow"):
         raise ValueError(f"Invalid miyake17_closure={miyake17_closure!r}.")
+    eff_decay = _DECAY_CAMBRIDGE if decay_rate is None else _require_decay_rate(decay_rate)
     scale = LEGACY_V1_C14_OVER_C12_RATIO if legacy_v1_units else 1.0
     f01, f12, f13 = 112.5 * 0.5 * scale, (637.5 / 11.0) * scale, (637.5 / 23.0) * scale
     edges = ((0, 1, f01), (1, 0, f01), (1, 2, f12), (2, 1, f12), (1, 3, f13), (3, 1, f13))
     if legacy_v1_units or miyake17_closure == "closed_shallow":
         sinks = (0.0, 0.0, 0.0, 0.0)
     else:
-        eff_decay = _DECAY_CAMBRIDGE if decay_rate is None else float(decay_rate)
         k_ms = calibrate_miyake17_ms_sink_rate(
-            decay_rate=eff_decay, target_r_ref_per_q_tilde=target_per_q, rate_scale=scale
-        )
+            decay_rate=eff_decay, target_r_ref_per_q_tilde=target_per_q, rate_scale=scale)
         sinks = (0.0, 0.0, k_ms, 0.0)
     names = ("Stratosphere", "Troposphere", "Marine surface", "Biosphere")
     return PresetSpec(
         "Miyake17", names, ("None",) * 4, (112.5, 637.5, 900.0, 1600.0), edges,
-        (0.7, 0.3, 0.0, 0.0), sinks,
-    )
+        (0.7, 0.3, 0.0, 0.0), sinks)
 
 
 def get_preset_spec(
     name: PresetName | str, *, legacy_v1_units: bool = False,
     miyake17_closure: Miyake17Closure = "open_ocean_sink", decay_rate: float | None = None,
     target_r_ref: float | None = None, q_std: float = _DEFAULT_Q_STD,
-    alpha_unit: float | None = None,
-) -> PresetSpec:
+    alpha_unit: float | None = None) -> PresetSpec:
     """Return the immutable :class:`PresetSpec` for a named literature CBM.
 
     Parameters
@@ -369,6 +352,8 @@ def get_preset_spec(
     PresetSpec
         Immutable reservoir specification for ``name``.
     """
+    if decay_rate is not None:
+        _require_decay_rate(decay_rate)
     if name == "Guttler15":
         return _build_guttler15_spec()
     if name == "Brehm21":
@@ -376,12 +361,15 @@ def get_preset_spec(
     if name == "Buntgen18":
         return _build_two_hem_spec("Buntgen18", _BUNTGEN18_EDGE_OVERRIDES)
     if name == "Miyake17":
-        eff_alpha = _DEFAULT_ALPHA_UNIT if alpha_unit is None else float(alpha_unit)
-        t_per_q = None if target_r_ref is None else float(target_r_ref) / (eff_alpha * float(q_std))
+        t_per_q = None
+        if target_r_ref is not None:
+            r_v = _require_pos_scalar(target_r_ref, "target_r_ref", "get_preset_spec")
+            q_v = _require_pos_scalar(q_std, "q_std", "get_preset_spec")
+            a_in = _DEFAULT_ALPHA_UNIT if alpha_unit is None else alpha_unit
+            t_per_q = r_v / (_require_pos_scalar(a_in, "alpha_unit", "get_preset_spec") * q_v)
         return _build_miyake17_spec(
             legacy_v1_units=legacy_v1_units, miyake17_closure=miyake17_closure,
-            decay_rate=decay_rate, target_per_q=t_per_q,
-        )
+            decay_rate=decay_rate, target_per_q=t_per_q)
     raise ValueError(f"Unknown preset {name!r}; expected one of {PRESET_NAMES}.")
 
 
@@ -392,8 +380,8 @@ def _decode_hdf5_strings(arr: np.ndarray) -> tuple[str, ...]:
 
 def load_preset_hdf5(
     name_or_path: str | Path, *, legacy_v1_units: bool = False,
-    miyake17_closure: Miyake17Closure = "open_ocean_sink", decay_rate: float | None = None,
-) -> PresetSpec:
+    miyake17_closure: Miyake17Closure = "open_ocean_sink",
+    decay_rate: float | None = None) -> PresetSpec:
     """Load a :class:`PresetSpec` from a bundled preset name or ``.hd5`` file path.
 
     Parameters
@@ -413,6 +401,8 @@ def load_preset_hdf5(
     PresetSpec
         Immutable reservoir specification loaded from HDF5.
     """
+    if decay_rate is not None:
+        _require_decay_rate(decay_rate)
     with ExitStack() as stack:
         if isinstance(name_or_path, str) and name_or_path in PRESET_NAMES:
             default_name = name_or_path
@@ -426,14 +416,12 @@ def load_preset_hdf5(
         cal_sink = undo_v1 and miyake17_closure == "open_ocean_sink"
         return _read_hdf5_file(
             resolved, default_name=default_name, undo_v1_miyake_inflation=undo_v1,
-            calibrate_miyake_sink=cal_sink, decay_rate=decay_rate,
-        )
+            calibrate_miyake_sink=cal_sink, decay_rate=decay_rate)
 
 
 def _read_hdf5_file(
     path: Path, *, default_name: str, undo_v1_miyake_inflation: bool,
-    calibrate_miyake_sink: bool, decay_rate: float | None,
-) -> PresetSpec:
+    calibrate_miyake_sink: bool, decay_rate: float | None) -> PresetSpec:
     with h5py.File(path, "r") as f:
         name = str(f.attrs.get("name", default_name))
         has_v2 = bool(f.attrs.get("ticktack_format_version", 1) >= 2)
@@ -454,7 +442,7 @@ def _read_hdf5_file(
             s_raw = np.asarray(f["sink_rates"], dtype=np.float64).reshape(-1)
             sinks = tuple(float(x) for x in s_raw)
         elif calibrate_miyake_sink:
-            eff_decay = _DECAY_CAMBRIDGE if decay_rate is None else float(decay_rate)
+            eff_decay = _DECAY_CAMBRIDGE if decay_rate is None else _require_decay_rate(decay_rate)
             sinks = (0.0, 0.0, calibrate_miyake17_ms_sink_rate(decay_rate=eff_decay), 0.0)
         else:
             sinks = (0.0,) * len(box_names)
@@ -463,16 +451,14 @@ def _read_hdf5_file(
     sym = _find_symmetric_rate_groups(masses, hemispheres, box_names, edges) if has_hemi else None
     return PresetSpec(
         name, box_names, hemispheres, masses, edges,
-        tuple(float(x) for x in prod_arr), sinks, sym or None,
-    )
+        tuple(float(x) for x in prod_arr), sinks, sym or None)
 
 
 def save_preset_hdf5(spec: PresetSpec, path: str | Path) -> None:
     """Serialize a :class:`PresetSpec` to HDF5 in v1/v2-compatible dataset layout."""
     str_dt = h5py.string_dtype(encoding="utf-8")
     with h5py.File(Path(path), "w") as f:
-        f.attrs["name"] = spec.name
-        f.attrs["ticktack_format_version"] = 2
+        f.attrs["name"], f.attrs["ticktack_format_version"] = spec.name, 2
         f.create_dataset("fluxes", data=np.asarray(spec.flux_matrix(), dtype=np.float64))
         f.create_dataset("reservoir content", data=np.asarray(spec.masses, dtype=np.float64)[None])
         f.create_dataset("production coefficients", data=np.asarray(spec.prod_coefficients, float))
@@ -485,8 +471,7 @@ def load_preset(
     name: PresetName | str, kind: Literal["fixed", "balanced", "open", "reversible"] | None = None,
     *, chart: Literal["fixed", "balanced", "open", "reversible"] | None = None,
     legacy_v1_units: bool = False, miyake17_closure: Miyake17Closure = "open_ocean_sink",
-    tie_symmetric_edges: bool = False, decay_rate: float | None = None,
-) -> Any:
+    tie_symmetric_edges: bool = False, decay_rate: float | None = None) -> Any:
     """Instantiate a :class:`~ticktack.cbm.CarbonBoxModel` PyTree for a named preset.
 
     Parameters
@@ -495,7 +480,7 @@ def load_preset(
         Preset identifier (``"Guttler15"``, ``"Brehm21"``, ``"Buntgen18"``, or ``"Miyake17"``).
     kind : {"fixed", "balanced", "open", "reversible"}, optional
         Deprecated alias for ``chart`` returning the legacy ``*CBM`` wrapper subclass
-        (emits :class:`DeprecationWarning` and will be removed in Wave 6).
+        (emits :class:`DeprecationWarning` and will be removed in a future release).
     chart : {"fixed", "balanced", "open", "reversible"}, optional
         Coordinate chart name returning a concrete :class:`~ticktack.cbm.CarbonBoxModel`
         backed by the corresponding :class:`~ticktack.cbm.CBMChart`.
@@ -520,13 +505,11 @@ def load_preset(
     if kind is not None:
         warnings.warn(
             "load_preset(..., kind=...) is deprecated and will be removed in Wave 6; "
-            "pass chart=... instead.",
-            DeprecationWarning, stacklevel=2,
-        )
+            "pass chart=... instead.", DeprecationWarning, stacklevel=2)
     use_chart = chart is not None
     eff_kind = chart if use_chart else ("fixed" if kind is None else kind)
     default_decay = _DECAY_KUTSCHERA if legacy_v1_units else _DECAY_CAMBRIDGE
-    eff_decay = default_decay if decay_rate is None else float(decay_rate)
+    eff_decay = default_decay if decay_rate is None else cbm_mod._require_decay_rate(decay_rate)
     spec = get_preset_spec(
         name, legacy_v1_units=legacy_v1_units,
         miyake17_closure=miyake17_closure, decay_rate=eff_decay)
@@ -537,8 +520,7 @@ def load_preset(
 
 
 def _build_preset_model(
-    cbm_mod: Any, spec: PresetSpec, kind: str, decay_rate: float, tie_sym: bool
-) -> Any:
+    cbm_mod: Any, spec: PresetSpec, kind: str, decay_rate: float, tie_sym: bool) -> Any:
     """Build the ``*CBM`` model of type ``kind`` for a preset ``spec``."""
     if kind == "fixed":
         return cbm_mod.FixedCBM.from_spec(spec, decay_rate=decay_rate)
@@ -549,8 +531,7 @@ def _build_preset_model(
     if any(s > 0.0 for s in spec.sink_rates):
         raise ValueError(
             f"Preset {spec.name!r} has open sink_rates; pass chart='open' or "
-            "miyake17_closure='closed_shallow' for closed charts."
-        )
+            "miyake17_closure='closed_shallow' for closed charts.")
     if kind == "reversible":
         return cbm_mod.ReversibleCBM.from_spec(spec, decay_rate=decay_rate)
     return cbm_mod.BalancedCBM.from_spec(spec, tie_symmetric=tie_sym, decay_rate=decay_rate)
