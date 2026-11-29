@@ -1,6 +1,6 @@
 # Linear Marginalization & Causal POD (`ticktack.linear`)
 
-Shared analytical Gaussian marginalization primitives (`LinearMarginal`, `posterior`), Solin–Särkkä Hilbert-space GP projection (`solin_sarkka_basis`, `project_causal_gp`), and 24-step Smith-doubling stationary pre-history covariance (`stationary_cbm_gp_cov`). State-space Kalman GP marginalization and smoothing (`KalmanGPResult`, `kalman_gp_marginal`), block-arrow solvers, and canonical POD modes live in [`ticktack.kalman`](#state-space-kalman-gp-block-arrow-solvers-and-canonical-pod-ticktackkalman); their old `ticktack.linear` names remain as temporary aliases. See [Gaussian Processes & Information Field Theory](../gp_and_ift.md).
+Shared analytical Gaussian marginalization primitives (`LinearMarginal`, `posterior`), Solin–Särkkä Hilbert-space GP projection (`solin_sarkka_basis`, `project_causal_gp`), and 24-step Smith-doubling stationary pre-history covariance (`stationary_cbm_gp_cov`). State-space Kalman GP marginalization and smoothing (`KalmanGPResult`, `kalman_gp_marginal`, `kalman_gp_loglike`, `kalman_gp_dataset`, `kalman_gp_dataset_loglike`), block-arrow solvers, and canonical POD modes live in [`ticktack.kalman`](#state-space-kalman-gp-block-arrow-solvers-and-canonical-pod-ticktackkalman); their old `ticktack.linear` names remain as temporary aliases. See [Gaussian Processes & Information Field Theory](../gp_and_ift.md).
 
 ---
 
@@ -12,7 +12,41 @@ Shared analytical Gaussian marginalization primitives (`LinearMarginal`, `poster
 
 ## State-space Kalman GP, block-arrow solvers, and canonical POD (`ticktack.kalman`)
 
-Continuous-time Joseph-form Kalman filter and Rauch–Tung–Striebel / Bryson–Frazier smoother (`KalmanGPResult`, `kalman_gp_marginal`), block-arrow linear-Gaussian solvers (`ArrowProblem`, `arrow_problem`, `arrow_at`), and canonical data- and prior-orthogonal Wiener SVD modes (`CanonicalPODResult`, `canonical_pod_modes`).
+Continuous-time Joseph-form Kalman filter, gap-jump carry-only marginal likelihood (`kalman_gp_loglike`, `kalman_gp_dataset_loglike`), Rauch–Tung–Striebel / Bryson–Frazier smoother (`KalmanGPResult`, `kalman_gp_marginal`, `kalman_gp_dataset`), block-arrow linear-Gaussian solvers (`ArrowProblem`, `arrow_problem`, `arrow_at`), and canonical data- and prior-orthogonal Wiener SVD modes (`CanonicalPODResult`, `canonical_pod_modes`).
+
+### Choosing carry-only likelihood vs dense smoothed posterior
+
+- **Carry-only likelihood (`kalman_gp_dataset_loglike`, `kalman_gp_loglike`)**: Propagates a fixed-size state carry across active observation clusters and jumps over unmeasured inter-observation gaps via PSD Van Loan + Smith-squaring propagators without allocating `(N_grid, d_state, d_state)` covariance arrays. Use this path for hyperparameter optimization, `jax.grad` / NUTS loops, and multi-millennial or 55,000 yr IntCal20-scale schedules.
+
+- **Dense smoothed posterior (`kalman_gp_dataset`, `kalman_gp_marginal`)**: Constructs a uniform `t_grid` spanning `[min(t_starts), max(t_ends)]` and runs both the forward Joseph filter and the backward Bryson–Frazier RTS smoother to return smoothed `δq(t)` and reservoir `δy(t)` trajectories alongside marginalized baseline offsets. Use this path on bounded event or Holocene windows once hyperparameters are fixed.
+
+```python
+import jax
+from tinygp.kernels import quasisep as tgq
+import ticktack as tt
+import ticktack.kalman as ttk
+
+cbm = tt.load_preset("Brehm21", kind="balanced")
+model = tt.RadiocarbonModel(cbm, tt.SteadyProduction())
+series = tt.TreeRingSeries(
+    years=[770.0, 771.0, 774.0, 775.0, 778.0],
+    d14c=[-15.2, -14.8, -2.1, -0.4, -4.3],
+    sigma_d14c=[1.2, 1.1, 1.0, 1.1, 1.2],
+    hemisphere="north",
+    seasonal_weights="may-september",
+)
+dataset = tt.Dataset([series])
+
+# Carry-only marginal log-likelihood & gradient (scales across multi-millennial gaps)
+ll_val, g_log_sigma = jax.value_and_grad(
+    lambda ls: ttk.kalman_gp_dataset_loglike(
+        model, dataset, tgq.Matern52(scale=3.0, sigma=jax.numpy.exp(ls))
+    )
+)(jax.numpy.log(0.8))
+
+# Dense smoothed production & reservoir posterior on a bounded window
+posterior = ttk.kalman_gp_dataset(model, dataset, tgq.Matern52(scale=3.0, sigma=0.8))
+```
 
 ::: ticktack.kalman
     options:

@@ -29,10 +29,12 @@ import ticktack as tt
 import ticktack.kalman as tt_kalman
 from ticktack.data import SeasonalWeights
 from ticktack.kalman import (
+    _CompressedKalmanSchedule,
     _KalmanForwardPass,
     _build_compressed_kalman_schedule,
     _build_seasonal_kalman_schedule,
     _prepare_kalman_nuisance,
+    _resolve_auto_step_dt,
     _resolve_kalman_time_grid,
     _run_kalman_forward_pass,
     _van_loan_kalman_step_dynamics,
@@ -612,8 +614,8 @@ def test_kalman_gp_loglike_gap_jump_oracle_parity_across_kernels(kernel_kind: st
     np.testing.assert_allclose(ll_no_nuis, oracle_no_nuis["loglike"], rtol=1e-11, atol=1e-11)
 
     if kernel_kind == "matern32":
-        # Negative control 1: passing sigma_xi_inf = 0 in the Lyapunov gap contraction
-        # (omitting integrated gap process noise Σ_∞ - Φ_gap Σ_∞ Φ_gap^T) fails parity!
+        # Negative control 1: setting q_joint = 0 in gap propagation (omitting integrated
+        # gap process noise Σ_gap) fails parity by > 1.0 nat!
         f_gp, q_sde, h_gp = tt_kalman._extract_markov_sde(kernel, "test")
         comp = _build_compressed_kalman_schedule(
             (fx["starts"], fx["ends"], fx["weights"]),
@@ -621,6 +623,7 @@ def test_kalman_gp_loglike_gap_jump_oracle_parity_across_kernels(kernel_kind: st
             jnp.asarray(fx["sigma_obs"] ** 2),
             1.0 / 12.0,
         )
+        assert isinstance(comp, _CompressedKalmanSchedule)
         dyn = _van_loan_kalman_step_dynamics(
             jnp.asarray(a_mat),
             jnp.asarray(b_eff),
@@ -630,16 +633,15 @@ def test_kalman_gp_loglike_gap_jump_oracle_parity_across_kernels(kernel_kind: st
             1.0 / 12.0,
             has_tracks=True,
         )
+        dyn_no_gap_q = dyn._replace(q_joint=jnp.zeros_like(dyn.q_joint))
+        _, _, sig_inf = tt.linear.stationary_cbm_gp_cov(
+            a_mat, b_eff, kernel, alpha_unit=1.0, return_full_state=True
+        )
         nuis_spec = _prepare_kalman_nuisance(
             jnp.asarray(fx["resid"]), fx["nuis_x"], fx["nuis_mean"], None, fx["nuis_root"]
         )
         ll_bad_gap = float(
-            tt_kalman._run_compressed_kalman_loglike(
-                comp,
-                dyn,
-                jnp.zeros((3 + f_gp.shape[0], 3 + f_gp.shape[0]), dtype=jnp.float64),
-                nuis_spec,
-            )
+            tt_kalman._run_compressed_kalman_loglike(comp, dyn_no_gap_q, sig_inf, nuis_spec)
         )
         assert abs(ll_bad_gap - float(oracle["loglike"])) > 1.0
         with pytest.raises(AssertionError):
@@ -668,14 +670,64 @@ def test_kalman_gp_loglike_gap_jump_oracle_parity_across_kernels(kernel_kind: st
         np.testing.assert_allclose(half_ld_stream, qr_ref.half_logdet, rtol=1e-14, atol=1e-14)
 
 
+def test_short_gap_extreme_prior_to_noise_ratio_and_rational_gcd_steps() -> None:
+    """Verify PSD Smith-squaring short-gap stability and rational-GCD commensurate steps."""
+    # 1. Rational-GCD auto step: 5/10 yr blocks -> 5.0 yr; 1/8 -> 0.125 yr; 1/16..1/365 -> 1/k yr.
+    w1 = np.ones((2, 1), dtype=np.float64)
+    assert _resolve_auto_step_dt((np.array([[0.0], [10.0]]), np.array([[5.0], [20.0]]), w1)) == 5.0
+    assert _resolve_auto_step_dt((np.array([[0.0], [1.0]]), np.array([[0.125], [1.25]]), w1)) == 0.125
+    for k_den in (16, 24, 36, 52, 73, 365):
+        s_k = np.array([[-53050.0], [774.0 + 3.0 / k_den]], dtype=np.float64)
+        e_k = np.array([[-53045.0], [774.0 + 7.0 / k_den]], dtype=np.float64)
+        assert _resolve_auto_step_dt((s_k, e_k, w1)) == pytest.approx(1.0 / k_den, rel=1e-14)
+
+    # 52-bin weekly SeasonalWeights + explicit dt override on kalman_gp_loglike.
+    a_mat, b_vec = _make_asymmetric_three_box_cbm()
+    kern_wk = tgq.Matern32(scale=3.2, sigma=1.4)
+    win_wk = np.array([[100.0 + 10.0 / 52.0, 100.0 + 30.0 / 52.0], [120.0, 121.0]], dtype=np.float64)
+    ll_wk_auto = float(kalman_gp_loglike(a_mat, b_vec, kern_wk, [0.9, -0.6], 0.8, win_wk))
+    ll_wk_dt = float(
+        kalman_gp_loglike(a_mat, b_vec, kern_wk, [0.9, -0.6], 0.8, win_wk, dt=1.0 / 104.0)
+    )
+    oracle_wk = _scipy_dblquad_mvn_oracle(
+        a_mat,
+        b_vec,
+        "matern32",
+        3.2,
+        1.4,
+        np.array([0.9, -0.6]),
+        np.array([0.8, 0.8]),
+        win_wk[:, 0:1],
+        win_wk[:, 1:2],
+        np.ones((2, 1)),
+        np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+    )
+    np.testing.assert_allclose(ll_wk_auto, oracle_wk["loglike"], rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(ll_wk_dt, oracle_wk["loglike"], rtol=1e-11, atol=1e-11)
+
+    # 2. Adversarial extreme prior-to-noise ratio across short 1/24-yr point gaps:
+    # Matern52(scale=50.0, sigma=1e5) with sigma_obs=1e-3 (ulp(Sigma_inf) > s_exact).
+    kern_ext = tgq.Matern52(scale=50.0, sigma=1.0e5)
+    t_pts = np.arange(6, dtype=np.float64) / 24.0
+    resid_ext = np.array([1.2, -0.7, 0.4, -0.9, 0.3, 0.8], dtype=np.float64)
+    ll_ext = float(kalman_gp_loglike(a_mat, 1.4 * b_vec, kern_ext, resid_ext, 1.0e-3, t_pts))
+    ll_ext_marg = float(
+        kalman_gp_marginal(
+            a_mat, b_vec, kern_ext, resid_ext, 1.0e-3, t_pts, dt=1.0 / 24.0, alpha_unit=1.4
+        ).loglike
+    )
+    assert math.isfinite(ll_ext)
+    np.testing.assert_allclose(ll_ext, ll_ext_marg, rtol=1e-11, atol=1e-11)
+
+
 # =============================================================================
 # 3. High-Level (RadiocarbonModel, Dataset) Bridges vs SciPy Oracle
 # =============================================================================
 
 
 def _build_multiseries_radiocarbon_dataset() -> tuple[tt.RadiocarbonModel, tt.Dataset]:
-    """Multi-hemisphere Dataset mixing NH seasonal, SH cross-year, and 5/10-yr blocks."""
-    cbm = tt.load_preset("Miyake17")
+    """2-hemisphere 22-box Brehm21 Dataset: NH oak, SH kauri, SH surface ocean, and blocks."""
+    cbm = tt.load_preset("Brehm21", kind="balanced", tie_symmetric_edges=False)
     prod = tt.ProductionSum(
         steady=tt.SteadyProduction(),
         solar=tt.HarmonicSolar.from_polar(amplitudes=0.22, phases=0.4),
@@ -697,14 +749,25 @@ def _build_multiseries_radiocarbon_dataset() -> tuple[tt.RadiocarbonModel, tt.Da
     )
     s_sh = tt.TreeRingSeries(
         years=[771.0, 774.0],
-        d14c=[-16.5, -13.9],
+        d14c=[-18.5, -15.9],
         sigma_d14c=[1.2, 1.05],
         hemisphere="south",
         year_convention="schulman_start",
         seasonal_weights=sw_sh,
         name="SH_kauri",
     )
-    # 185-yr gap followed by 5-yr and 10-yr IntCal20-style block windows
+    s_marine = tt.TreeRingSeries(
+        years=[772.0, 775.0],
+        d14c=[-68.4, -66.9],
+        sigma_d14c=[1.6, 1.5],
+        hemisphere="south",
+        year_convention="explicit_bounds",
+        t_starts=[771.5, 774.5],
+        t_ends=[772.5, 775.5],
+        box_name="Surface Water",
+        name="SH_coral",
+    )
+    # 184.5-yr gap followed by 5-yr and 10-yr IntCal20-style block windows
     s_blk = tt.TreeRingSeries(
         years=[960.0, 970.0],
         d14c=[-15.1, -14.4],
@@ -715,18 +778,29 @@ def _build_multiseries_radiocarbon_dataset() -> tuple[tt.RadiocarbonModel, tt.Da
         t_ends=[965.0, 975.0],
         name="IntCal_blocks",
     )
-    return model, tt.Dataset([s_nh, s_sh, s_blk])
+    return model, tt.Dataset([s_nh, s_sh, s_marine, s_blk])
 
 
 @pytest.mark.parametrize("offset_mode", ["hierarchical", "per_series", "shared", "none"])
 def test_kalman_gp_dataset_and_loglike_modes_and_scipy_oracle(offset_mode: str) -> None:
-    """Verify ``kalman_gp_dataset_loglike`` & ``kalman_gp_dataset`` match SciPy across offset modes."""
+    """Verify ``kalman_gp_dataset_loglike`` (default ``dt=1/24`` & ``dt=None``) & ``kalman_gp_dataset``."""
     model, dataset = _build_multiseries_radiocarbon_dataset()
     scale, sigma_gp = 4.3, 0.68
     kernel = tgq.Matern32(scale=scale, sigma=sigma_gp)
     gsd, lsd = 85.0, 1.7
 
-    ll_fast = float(
+    # Exercise BOTH default dt=1/24 (omitting dt) AND auto rational-GCD dt=None.
+    ll_default_dt = float(
+        kalman_gp_dataset_loglike(
+            model,
+            dataset,
+            kernel,
+            offset_mode=offset_mode,  # type: ignore[arg-type]
+            global_offset_prior_sd=gsd,
+            lab_offset_prior_sd=lsd,
+        )
+    )
+    ll_auto_dt = float(
         kalman_gp_dataset_loglike(
             model,
             dataset,
@@ -746,23 +820,27 @@ def test_kalman_gp_dataset_and_loglike_modes_and_scipy_oracle(offset_mode: str) 
         global_offset_prior_sd=gsd,
         lab_offset_prior_sd=lsd,
     )
-    np.testing.assert_allclose(ll_fast, float(res_full.loglike), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(ll_default_dt, ll_auto_dt, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(ll_default_dt, float(res_full.loglike), rtol=1e-12, atol=1e-12)
 
-    # Independent SciPy oracle from raw model/dataset physical equations.
+    # First-principles physical oracle from reservoir masses M_c (GtC) and R_ref (kg/GtC)
+    # per docs/conventions.md: Δ¹⁴C_c(t) = 1000 * ((y_c(t) / M_c) / R_ref - 1).
     cbm = model.cbm
     a_np = np.asarray(cbm.matrix_A(), dtype=np.float64)
     b_eff_np = float(model.alpha_unit) * np.asarray(cbm.production_vector(), dtype=np.float64)
+    masses_gtc = np.asarray(cbm.reservoir_masses(), dtype=np.float64)
     y_ss = np.asarray(cbm.steady_state_c14(q_std=model.q_std, alpha_unit=model.alpha_unit))
-    y_trop = float(np.sum(y_ss[np.asarray(cbm.topology.trop_box_indices, dtype=int)]))
-    m_rel = np.asarray(cbm.relative_reservoir_masses(), dtype=np.float64)
+    r_ref = float(cbm.reference_specific_activity(q_std=model.q_std, alpha_unit=model.alpha_unit))
     box_idx = np.array(
         [model._box_index_for_series(s) for s in dataset.series for _ in range(s.n_obs)], dtype=int
     )
+    assert len(set(box_idx.tolist())) == 3  # NH Trop (12), SH Trop (1), SH Surface Water (2)
     c_obs = np.zeros((dataset.n_obs, a_np.shape[0]), dtype=np.float64)
-    c_obs[np.arange(dataset.n_obs), box_idx] = 1000.0 / (y_trop * m_rel[box_idx])
+    c_obs[np.arange(dataset.n_obs), box_idx] = 1000.0 / (masses_gtc[box_idx] * r_ref)
     pred_base = np.asarray(model.predict_d14c(dataset, concat=True), dtype=np.float64)
     resid = np.asarray(dataset.d14c_flat, dtype=np.float64) - pred_base
-    obs_ratios = ((y_ss / y_trop) / m_rel)[box_idx]
+    obs_ratios = ((y_ss[box_idx] / masses_gtc[box_idx]) / r_ref).astype(np.float64)
+    assert np.all(np.abs(obs_ratios - 1.0) > 1e-3)
 
     m_max = max(int(s.sub_t_starts.shape[1]) for s in dataset.series)
     starts = np.vstack(
@@ -824,13 +902,66 @@ def test_kalman_gp_dataset_and_loglike_modes_and_scipy_oracle(offset_mode: str) 
         nuis_mean=nuis_mean,
         nuis_root=nuis_root,
     )
-    np.testing.assert_allclose(ll_fast, oracle["loglike"], rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(ll_default_dt, oracle["loglike"], rtol=1e-11, atol=1e-11)
     assert np.all(np.isfinite(res_full.production_mean))
     if offset_mode == "none":
         assert res_full.nuisance_mean is None and res_full.nuisance_cov is None
     else:
         assert res_full.nuisance_mean is not None and res_full.nuisance_cov is not None
         np.testing.assert_allclose(res_full.nuisance_mean, oracle["nuis_mean"], rtol=1e-11, atol=1e-11)
+
+    if offset_mode == "hierarchical":
+        # Negative control A: replacing m_rel with 1.0 (omitting 0.5 NH/SH mass split and
+        # 540/501 marine mass ratio in c_obs) breaks parity!
+        y_trop = float(np.sum(y_ss[np.asarray(cbm.topology.trop_box_indices, dtype=int)]))
+        c_obs_unit_m = np.zeros_like(c_obs)
+        c_obs_unit_m[np.arange(dataset.n_obs), box_idx] = 1000.0 / y_trop
+        bad_m_oracle = _scipy_dblquad_mvn_oracle(
+            a_np,
+            b_eff_np,
+            "matern32",
+            scale,
+            sigma_gp,
+            resid,
+            np.asarray(dataset.sigma_flat, dtype=np.float64),
+            starts,
+            ends,
+            weights,
+            c_obs_unit_m,
+            nuis_design=nuis_x,
+            nuis_mean=nuis_mean,
+            nuis_root=nuis_root,
+        )
+        with pytest.raises(AssertionError):
+            np.testing.assert_allclose(ll_default_dt, bad_m_oracle["loglike"], rtol=1e-11, atol=1e-11)
+
+        # Negative control B: replacing obs_ratios with 1.0 (erasing NH/SH/marine specific
+        # activity ratios in hierarchical offset design) breaks parity!
+        hx_u, hm_u, hs_u = hierarchical_offset_design(
+            dataset.series_indices,
+            n_series=dataset.n_series,
+            box_activity_ratios=np.ones_like(obs_ratios),
+            global_prior_sd=gsd,
+            lab_prior_sd=lsd,
+        )
+        bad_r_oracle = _scipy_dblquad_mvn_oracle(
+            a_np,
+            b_eff_np,
+            "matern32",
+            scale,
+            sigma_gp,
+            resid,
+            np.asarray(dataset.sigma_flat, dtype=np.float64),
+            starts,
+            ends,
+            weights,
+            c_obs,
+            nuis_design=np.asarray(hx_u),
+            nuis_mean=np.asarray(hm_u),
+            nuis_root=np.diag(np.asarray(hs_u)),
+        )
+        with pytest.raises(AssertionError):
+            np.testing.assert_allclose(ll_default_dt, bad_r_oracle["loglike"], rtol=1e-11, atol=1e-11)
 
 
 # =============================================================================
@@ -897,22 +1028,37 @@ def test_kalman_gp_loglike_fourth_order_fd_gradients_and_zero_boundary() -> None
     assert np.all(np.isfinite(grad_ad)) and np.all(np.abs(grad_ad) > 1e-4)
     np.testing.assert_allclose(grad_ad, grad_fd, rtol=1e-7, atol=1e-9)
 
-    # High-level kalman_gp_dataset_loglike gradient wrt GP kernel + CBM exchange flux leaf.
+    # High-level kalman_gp_dataset_loglike gradient wrt GP kernel + asymmetric BalancedCBM
+    # log_rates_free entries (exercising non-zero d(m_rel)/dφ, d(y_trop)/dφ, and d(obs_ratios)/dφ).
     base_model, dataset = _build_multiseries_radiocarbon_dataset()
-    base_fluxes = base_model.cbm.edge_fluxes
+    base_log_rates = base_model.cbm.log_rates_free
+
+    def _perturbed_cbm(d_r0: jax.Array, d_r5: jax.Array):
+        lr = base_log_rates.at[0].add(d_r0).at[5].add(d_r5)
+        return eqx.tree_at(lambda c: c.log_rates_free, base_model.cbm, lr)
+
+    def _phys_leaves(pair: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        c_p = _perturbed_cbm(pair[0], pair[1])
+        m_r = c_p.relative_reservoir_masses()
+        y_s = c_p.steady_state_c14(q_std=base_model.q_std, alpha_unit=base_model.alpha_unit)
+        y_t = jnp.sum(y_s[jnp.asarray(c_p.topology.trop_box_indices, dtype=jnp.int32)])
+        return m_r, y_t, (y_s / y_t) / m_r
+
+    j_mr, j_yt, j_rat = jax.jacrev(_phys_leaves)(jnp.array([0.08, -0.06], dtype=jnp.float64))
+    assert float(jnp.linalg.norm(j_mr)) > 1e-3
+    assert float(jnp.linalg.norm(j_yt)) > 1e-3
+    assert float(jnp.linalg.norm(j_rat)) > 1e-5
 
     def _dataset_obj(phi: jax.Array) -> jax.Array:
-        log_sig, log_scl, log_f_scale = phi
-        scaled_cbm = eqx.tree_at(
-            lambda c: c.edge_fluxes, base_model.cbm, base_fluxes * jnp.exp(log_f_scale)
-        )
-        mod = eqx.tree_at(lambda m: m.cbm, base_model, scaled_cbm)
+        log_sig, log_scl, d_r0, d_r5 = phi
+        mod = eqx.tree_at(lambda m: m.cbm, base_model, _perturbed_cbm(d_r0, d_r5))
         kern = tgq.Matern32(scale=jnp.exp(log_scl), sigma=jnp.exp(log_sig))
+        # Use default dt=1/24 (omitting dt) to verify default-dt AD path end to end.
         return kalman_gp_dataset_loglike(
-            mod, dataset, kern, dt=None, offset_mode="hierarchical", global_offset_prior_sd=90.0
+            mod, dataset, kern, offset_mode="hierarchical", global_offset_prior_sd=90.0
         )
 
-    phi0 = np.array([math.log(0.73), math.log(3.8), 0.12], dtype=np.float64)
+    phi0 = np.array([math.log(0.73), math.log(3.8), 0.08, -0.06], dtype=np.float64)
     ds_grad_ad = np.asarray(jax.jit(jax.grad(_dataset_obj))(jnp.asarray(phi0)))
     ds_grad_fd = _fourth_order_central_fd(_dataset_obj, phi0, step=1e-3)
     assert np.all(np.isfinite(ds_grad_ad)) and np.all(np.abs(ds_grad_ad) > 1e-4)
@@ -979,6 +1125,8 @@ def test_kalman_gp_validation_errors() -> None:
     model, dataset = _build_multiseries_radiocarbon_dataset()
     with pytest.raises(TypeError, match="RadiocarbonModel"):
         kalman_gp_dataset_loglike("bad", dataset, kern)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="kalman_gp_dataset_loglike requires a Markov"):
+        kalman_gp_dataset_loglike(model, dataset, tgk.ExpSquared(2.0))
     with pytest.raises(ValueError, match="offset_mode"):
         kalman_gp_dataset_loglike(model, dataset, kern, offset_mode="invalid")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="global_offset_prior_sd"):
@@ -989,17 +1137,37 @@ def test_kalman_gp_validation_errors() -> None:
         jax.jit(lambda gsd: kalman_gp_dataset_loglike(model, dataset, kern, global_offset_prior_sd=gsd))(
             jnp.asarray(50.0)
         )
+    # Traced Dataset window leaves under eqx.filter_jit raise clean ValueError("concrete").
+    with pytest.raises(ValueError, match="concrete"):
+        eqx.filter_jit(lambda ds: kalman_gp_dataset_loglike(model, ds, kern))(dataset)
+    # Non-positive mutated sigma_d14c via eqx.tree_at raises ValueError("sigma must be finite").
+    bad_ds_zero = eqx.tree_at(
+        lambda d: d.series[0].sigma_d14c, dataset, jnp.zeros_like(dataset.series[0].sigma_d14c)
+    )
+    with pytest.raises(ValueError, match="sigma must be finite and strictly positive"):
+        kalman_gp_dataset_loglike(model, bad_ds_zero, kern)
+
+    # Non-autonomous solver (Suess-dilution masses_fn on DiffraxSolver) is rejected even on autonomous CBM.
+    suess_solver = tt.DiffraxSolver(
+        masses_fn=lambda t: model.cbm.reservoir_masses() * (1.0 + 0.0 * t)
+    )
+    suess_model = tt.RadiocarbonModel(model.cbm, model.production, solver=suess_solver)
+    with pytest.raises(ValueError, match="autonomous"):
+        kalman_gp_dataset_loglike(suess_model, dataset, kern)
+
+    # Non-autonomous CBM subclass is also rejected.
+    miyake = tt.load_preset("Miyake17")
 
     class _NonAutonomousCBM(tt.FixedCBM):
         def reservoir_masses_at(self, t: jax.Array) -> jax.Array:
             return self.reservoir_masses() * (1.0 + 0.0 * t)
 
     nonauto_cbm = _NonAutonomousCBM(
-        topology=model.cbm.topology,
-        masses=model.cbm.masses,
-        edge_fluxes=model.cbm.edge_fluxes,
-        sink_rates=model.cbm.sink_rates_arr,
-        prod_weights=model.cbm.prod_weights,
+        topology=miyake.topology,
+        masses=miyake.masses,
+        edge_fluxes=miyake.edge_fluxes,
+        sink_rates=miyake.sink_rates_arr,
+        prod_weights=miyake.prod_weights,
     )
     nonauto_model = tt.RadiocarbonModel(nonauto_cbm, model.production)
     with pytest.raises(ValueError, match="autonomous"):
@@ -1078,12 +1246,12 @@ def test_intcal20_55kyr_gapped_schedule_memory_and_value_and_grad() -> None:
     comp = _build_compressed_kalman_schedule(
         (starts, ends, weights), jnp.asarray(c_obs), jnp.asarray(sigma_obs**2), 1.0 / 24.0
     )
-    assert comp[3] == pytest.approx(1.0 / 24.0)
-    assert comp[2] < 60_000  # > 20x compression vs 1,320,000 nominal 1/24-yr steps
+    assert comp.step_dt == pytest.approx(1.0 / 24.0)
+    assert comp.n_steps < 60_000  # > 20x compression vs 1,320,000 nominal 1/24-yr steps
     sched_bytes = sum(
         int(x.nbytes) for x in jax.tree_util.tree_leaves(comp) if hasattr(x, "nbytes")
     )
-    assert sched_bytes < 50 * 1024 * 1024  # < 5 MB vs > 15 GB uncompressed
+    assert sched_bytes < 5 * 1024 * 1024  # < 5 MB vs > 15 GB uncompressed
 
     val_grad_fn = jax.jit(
         jax.value_and_grad(
@@ -1099,13 +1267,52 @@ def test_intcal20_55kyr_gapped_schedule_memory_and_value_and_grad() -> None:
             )
         )
     )
-    ll_val, grad_val = val_grad_fn(jnp.array([math.log(0.25), math.log(8.0)], dtype=jnp.float64))
+    p0 = jnp.array([math.log(0.25), math.log(8.0)], dtype=jnp.float64)
+    ll_val, grad_val = val_grad_fn(p0)
+    _, peak_py_low = tracemalloc.get_traced_memory()
+    del val_grad_fn
+    jax.clear_caches()
+    gc.collect()
+
+    # Also verify kalman_gp_dataset_loglike at default dt=1/24 across [-53050, 1950] CE.
+    ds_55k = tt.Dataset(
+        [
+            tt.TreeRingSeries(
+                years=[-53045.0, -25000.0, 1950.0],
+                d14c=[12.0, -5.0, -14.0],
+                sigma_d14c=[2.0, 1.5, 1.0],
+                hemisphere="north",
+                year_convention="explicit_bounds",
+                t_starts=[-53050.0, -25005.0, 1949.0],
+                t_ends=[-53045.0, -25000.0, 1950.0],
+                name="NH_55k",
+            ),
+            tt.TreeRingSeries(
+                years=[774.0, 775.0],
+                d14c=[-12.5, 1.8],
+                sigma_d14c=[1.1, 1.1],
+                hemisphere="south",
+                seasonal_weights="november-february",
+                name="SH_55k",
+            ),
+        ]
+    )
+    mod_55k = tt.RadiocarbonModel(brehm, tt.SteadyProduction())
+    ds_ll_val, ds_grad_val = jax.jit(
+        jax.value_and_grad(
+            lambda p: kalman_gp_dataset_loglike(
+                mod_55k, ds_55k, tgq.Matern52(scale=jnp.exp(p[1]), sigma=jnp.exp(p[0]))
+            )
+        )
+    )(p0)
     _, peak_py_bytes = tracemalloc.get_traced_memory()
     tracemalloc.stop()
 
-    assert np.isfinite(float(ll_val))
+    assert np.isfinite(float(ll_val)) and np.isfinite(float(ds_ll_val))
     assert np.all(np.isfinite(np.asarray(grad_val)))
+    assert np.all(np.isfinite(np.asarray(ds_grad_val)))
     assert np.all(np.abs(np.asarray(grad_val)) > 1e-3)
+    assert np.all(np.abs(np.asarray(ds_grad_val)) > 1e-4)
     assert peak_py_bytes < 50 * 1024 * 1024
     jax.clear_caches()
     gc.collect()
