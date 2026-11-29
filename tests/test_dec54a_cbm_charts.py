@@ -1205,12 +1205,20 @@ def test_flag_descriptors_jit_to_balanced_guards_non_identity_prod_and_open_from
     with pytest.raises(ValueError, match="sinks"):
         CarbonBoxModel.from_boxes(masses_ok, fluxes_ok, sinks={"DeepOcean": 0.0}, chart="open")
 
-    # 5. Round-3 threads: Python float via zodiax .set("log_total_mass", 9.5) in _validate_topology & active_parameter_mask
-    cbm_bal_float = load_preset("Guttler15", chart="balanced").set("log_total_mass", 9.5)
+    # 5. Round-3 & Round-4 threads: .set("log_total_mass", 9.5) coerces Python float to float64 Array,
+    # while raw Python float via eqx.tree_at stays guarded in _validate_topology & active_parameter_mask.
+    cbm_bal_base = load_preset("Guttler15", chart="balanced")
+    cbm_bal_float = cbm_bal_base.set("log_total_mass", 9.5)
+    assert isinstance(cbm_bal_float.log_total_mass, jax.Array)
+    assert cbm_bal_float.log_total_mass.dtype == jnp.float64
     assert isinstance(cbm_bal_float.to_balanced().chart, BalancedChart)
     assert isinstance(cbm_bal_float.with_chart(cbm_bal_float.chart).chart, BalancedChart)
-    assert cbm_bal_float.active_parameter_mask().shape == (24,)
-    assert bool(np.all(cbm_bal_float.active_parameter_mask()))
+    assert cbm_bal_float.active_parameter_mask().shape == (25,)
+    assert list(cbm_bal_float.active_parameter_mask()) == [True] * 24 + [False]
+
+    cbm_raw_float = eqx.tree_at(lambda c: c.chart.log_total_mass, cbm_bal_base, 9.5)
+    assert cbm_raw_float.active_parameter_mask().shape == (24,)
+    assert bool(np.all(cbm_raw_float.active_parameter_mask()))
 
     solver = ExactLinearSolver()
     t_s = jnp.arange(770.0, 776.0, dtype=jnp.float64) + 0.3
@@ -1219,18 +1227,20 @@ def test_flag_descriptors_jit_to_balanced_guards_non_identity_prod_and_open_from
         lambda c: solver.predict_d14c(
             c, SteadyProduction(1.76) + MiyakeSpike(774.5, 0.3, 6.2), t_s, t_e, box_indices=1
         ),
-        cbm_bal_float,
+        cbm_raw_float,
         jnp.full(t_s.shape, 1.5, dtype=jnp.float64),
         prior_cbm_sd=0.35,
     )
     assert spec_float.active_mask.shape == (24,)
 
-    # 0-edge 1-box BalancedChart with Python float log_total_mass returns empty mask cleanly
+    # 0-edge 1-box BalancedChart with raw Python float log_total_mass returns empty mask cleanly
     topo_1box = Topology(("Troposphere",), (), (), prod_box_indices=(0,), trop_box_indices=(0,))
-    cbm_1box = CarbonBoxModel(topo_1box, BalancedChart(topo_1box, [], 6.2)).set(
-        "log_total_mass", 6.5
+    cbm_1box_raw = eqx.tree_at(
+        lambda c: c.chart.log_total_mass,
+        CarbonBoxModel(topo_1box, BalancedChart(topo_1box, [], 6.2)),
+        6.5,
     )
-    assert cbm_1box.with_chart(cbm_1box.chart).active_parameter_mask().shape == (0,)
+    assert cbm_1box_raw.with_chart(cbm_1box_raw.chart).active_parameter_mask().shape == (0,)
     assert SubspaceCBM.from_fisher.__annotations__["base_cbm"] == "CarbonBoxModel"
 
 
@@ -1808,4 +1818,142 @@ def test_effective_chart_scipy_expm_oracle_subseasonal_spike_recovery() -> None:
     # Calling param_specs() on the fitted MAP CBM keeps nominal prior means (never double-uses data)
     for sb, sa in zip(cbm_init.param_specs(rate_sd=0.6, tau_sd=0.8), fit_res.model.cbm.param_specs(rate_sd=0.6, tau_sd=0.8)):
         np.testing.assert_allclose(sb.prior_mean, sa.prior_mean, rtol=0.0, atol=0.0)
+
+
+def test_carbon_round4_review_regressions() -> None:
+    """Regression coverage for all Round-4 Carbon review findings on Decision 5.4."""
+    import inspect
+    from types import SimpleNamespace
+    from ticktack.data import TreeRingSeries
+    from ticktack.fields import build_linearized_dct_operator
+    from ticktack.presets import get_preset_spec
+
+    # 1. Topology exact box-name matching & Topology.from_spec forwarding trop_box_indices
+    topo_ocean = Topology(
+        ("Stratosphere", "Troposphere", "Tropical Surface Ocean", "Stratified Ocean"),
+        edges_src=(0, 1, 1, 2, 2, 3),
+        edges_dst=(1, 0, 2, 1, 3, 2),
+    )
+    assert topo_ocean.trop_box_indices == (1,)
+    assert topo_ocean.prod_box_indices == (0, 1)
+
+    custom_spec = SimpleNamespace(
+        box_names=("Upper Air", "Surface Air"),
+        hemispheres=("none", "none"),
+        edges=((0, 1, 40.0), (1, 0, 40.0)),
+        prod_coefficients=(0.7, 0.3),
+        trop_box_indices=(1,),
+    )
+    assert Topology.from_spec(custom_spec).trop_box_indices == (1,)
+
+    # 2. Abstract CBMChart docstring omits Parameters section (no __init__) and keeps Attributes
+    assert "Parameters" not in (CBMChart.__doc__ or "")
+    assert "Attributes" in (CBMChart.__doc__ or "")
+    assert "Parameters" in (get_preset_spec.__doc__ or "")
+    assert "Parameters" in (load_preset.__doc__ or "")
+
+    # 3. param_specs(prefix="") and param_specs(prefix="cbm.") across all 5 active charts
+    topo_sym = _sym_3box_topo()
+    active_cbms = [
+        load_preset("Guttler15", chart="balanced"),
+        CarbonBoxModel(
+            topo_sym, ReversibleChart(topo_sym, np.log([90.0, 510.0, 3200.0]), np.log([45.0, 60.0]))
+        ),
+        load_preset("Miyake17", chart="open"),
+        CarbonBoxModel.effective(K=3, deep_sink_rate=0.015),
+        load_preset("Guttler15", chart="balanced").to_subspace(n_modes=2),
+    ]
+    for acbm in active_cbms:
+        sp_empty = acbm.param_specs(prefix="", prior_sd=0.35)
+        sp_dot = acbm.param_specs(prefix="cbm.", prior_sd=0.35)
+        assert len(sp_empty) >= 1
+        assert all(not s.path.startswith(".") and ".." not in s.path for s in sp_empty)
+        assert all(s.path.startswith("cbm.") and ".." not in s.path for s in sp_dot)
+        ps_standalone = ParameterSpace(acbm, list(sp_empty))
+        u0 = ps_standalone.unconstrain(acbm)
+        np.testing.assert_allclose(ps_standalone.unconstrain(ps_standalone.constrain(u0)), u0, atol=1e-13)
+
+    # 4 & 5. EffectiveChart <= 8 params, .with_calibration(), and scalar/bool/positivity validation
+    eff_sig_params = [p for p in inspect.signature(EffectiveChart.__init__).parameters if p != "self"]
+    assert len(eff_sig_params) <= 8
+    eff_cal = CarbonBoxModel.effective(K=3).with_calibration(target_r_ref=1.24, q_std=1.82)
+    assert float(eqx.filter_jit(lambda m: m.reference_specific_activity(q_std=1.82))(eff_cal)) == pytest.approx(
+        1.24, rel=1e-12
+    )
+    with pytest.raises(TypeError, match="EffectiveChart"):
+        active_cbms[0].with_calibration(target_r_ref=1.24)
+    for bad_call in [
+        lambda: EffectiveChart(K=True),  # type: ignore[arg-type]
+        lambda: EffectiveChart(K=3, eta_strat=True),  # type: ignore[arg-type]
+        lambda: EffectiveChart(K=3, deep_sink_rate=True),  # type: ignore[arg-type]
+        lambda: EffectiveChart(K=3, deep_sink_rate=-0.05),
+        lambda: EffectiveChart(K=3, deep_sink_rate=float("nan")),
+        lambda: EffectiveChart(K=3).with_calibration(target_r_ref=0.0),
+        lambda: EffectiveChart(K=3).with_calibration(q_std=0.0),
+        lambda: EffectiveChart(K=3).with_calibration(alpha_unit=-1.0),
+        lambda: EffectiveChart(K=3).with_calibration(target_r_ref=float("nan")),
+        lambda: EffectiveChart(K=3).with_calibration(q_std=True),  # type: ignore[arg-type]
+        lambda: CarbonBoxModel.effective(K=3, target_r_ref=0.0),
+        lambda: EffectiveCBM(K=3, q_std=0.0),
+        lambda: CarbonBoxModel(topo_sym, BalancedChart(topo_sym, [0.0] * 4, 6.0), decay_rate=True),  # type: ignore[arg-type]
+        lambda: EffectiveCBM(K=3).param_specs(prior_sd=True),  # type: ignore[arg-type]
+        lambda: CarbonBoxModel.one_box(mass=True),  # type: ignore[arg-type]
+        lambda: CarbonBoxModel.one_box(sink_rate=True),  # type: ignore[arg-type]
+    ]:
+        with pytest.raises((TypeError, ValueError)):
+            bad_call()
+
+    # 6. Zodiax .set() with Python float / list preserves float64 JAX arrays, masks, and gradients
+    eff_set = CarbonBoxModel.effective(K=3).set("log_k_strat_to_trop", -0.55)
+    assert isinstance(eff_set.log_k_strat_to_trop, jax.Array)
+    assert eff_set.log_k_strat_to_trop.dtype == jnp.float64
+    assert eff_set.active_parameter_mask().shape == (4,)
+    g_eff = eqx.filter_grad(lambda m: jnp.sum(m.steady_state_d14c() ** 2))(eff_set)
+    assert isinstance(g_eff.log_k_strat_to_trop, jax.Array) and float(jnp.abs(g_eff.log_k_strat_to_trop)) > 0.0
+
+    sub_set = active_cbms[-1].set("alpha", [0.15, -0.10])
+    assert isinstance(sub_set.alpha, jax.Array) and sub_set.alpha.dtype == jnp.float64
+    g_sub = eqx.filter_grad(lambda m: jnp.sum(m.steady_state_d14c() ** 2))(sub_set)
+    assert g_sub.alpha.shape == (2,) and float(jnp.linalg.norm(g_sub.alpha)) > 0.0
+    with pytest.raises(ValueError, match="alpha shape"):
+        active_cbms[-1].set("alpha", [1.0, 2.0, 3.0])
+    with pytest.raises(ValueError, match="Boolean"):
+        CarbonBoxModel.effective(K=3).set("log_k_strat_to_trop", True)
+
+    # 7. BalancedChart.to_subspace() returns SubspaceCBM compatible with build_linearized_dct_operator
+    b_g15 = load_preset("Guttler15", chart="balanced")
+    assert isinstance(b_g15.to_subspace(n_modes=2), SubspaceCBM)
+    series_sub = TreeRingSeries(
+        years=np.arange(772, 779, dtype=np.float64),
+        d14c=np.zeros(7),
+        sigma_d14c=np.full(7, 1.3),
+        hemisphere="north",
+    )
+    op = build_linearized_dct_operator(
+        b_g15.to_subspace(n_modes=2), series_sub, pad_years=2.0, dt_target=1.0
+    )
+    assert op.n_modes == 2
+
+    # 8. CarbonBoxModel.from_flux_matrix & FixedCBM.from_flux_matrix validate 2D (n, n), finite, >= 0
+    names_3 = ["Stratosphere", "Troposphere", "Ocean"]
+    masses_3 = [90.0, 510.0, 3200.0]
+    for bad_f in [
+        np.ones(9),
+        np.zeros((2, 2)),
+        np.array([[0.0, float("nan"), 0.0], [45.0, 0.0, 60.0], [0.0, 60.0, 0.0]]),
+        np.array([[0.0, float("inf"), 0.0], [45.0, 0.0, 60.0], [0.0, 60.0, 0.0]]),
+        np.array([[0.0, -45.0, 0.0], [45.0, 0.0, 60.0], [0.0, 60.0, 0.0]]),
+    ]:
+        with pytest.raises(ValueError, match="flux_matrix"):
+            CarbonBoxModel.from_flux_matrix(names_3, masses_3, bad_f)
+        with pytest.raises(ValueError, match="flux_matrix"):
+            FixedCBM.from_flux_matrix(names_3, masses_3, bad_f)
+
+    # 10 & 11. Explicit *CBM signatures and rejection of simultaneous prod_weights + prod_fractions
+    for cbm_cls in (FixedCBM, BalancedCBM, ReversibleCBM, OpenCBM, EffectiveCBM, SubspaceCBM):
+        kinds = {p.kind for p in inspect.signature(cbm_cls.__init__).parameters.values()}
+        assert inspect.Parameter.VAR_KEYWORD not in kinds
+    with pytest.raises(ValueError, match="prod_weights or prod_fractions"):
+        BalancedCBM(topo_sym, [0.0] * 4, 6.0, prod_weights=[0.7, 0.3], prod_fractions=[0.7, 0.3])
+
 
