@@ -774,6 +774,19 @@ class Dataset(zdx.Base):
         Series with fewer sub-windows than ``M_max`` repeat their final
         sub-window bounds on trailing columns with zero quadrature weight so
         heterogeneous series can be evaluated in a single vectorized pass.
+
+        Returns
+        -------
+        all_ts : jax.Array
+            Shape ``(N_tot, M_max)`` ``float64`` sub-window start times in
+            continuous astronomical CE years.
+        all_te : jax.Array
+            Shape ``(N_tot, M_max)`` ``float64`` sub-window end times in
+            continuous astronomical CE years.
+        all_w : jax.Array
+            Shape ``(N_tot, M_max)`` ``float64`` dimensionless seasonal
+            quadrature weights summing to ``1.0`` per row, with ``0.0`` on
+            trailing padded columns.
         """
         if not self.series:
             empty = jnp.zeros((0, 0), dtype=jnp.float64)
@@ -784,10 +797,19 @@ class Dataset(zdx.Base):
             n_s, m_s = s.sub_t_starts.shape
             w_s = jnp.broadcast_to(jnp.asarray(s.seasonal_weights.weights, dtype=jnp.float64), (n_s, m_s))
             pad_k = m_max - m_s
-            ts_parts.append(jnp.pad(s.sub_t_starts, ((0, 0), (0, pad_k)), mode="edge") if pad_k else s.sub_t_starts)
-            te_parts.append(jnp.pad(s.sub_t_ends, ((0, 0), (0, pad_k)), mode="edge") if pad_k else s.sub_t_ends)
-            w_parts.append(jnp.pad(w_s, ((0, 0), (0, pad_k))) if pad_k else w_s)
-        return jnp.concatenate(ts_parts, axis=0), jnp.concatenate(te_parts, axis=0), jnp.concatenate(w_parts, axis=0)
+            if pad_k:
+                ts_parts.append(jnp.pad(s.sub_t_starts, ((0, 0), (0, pad_k)), mode="edge"))
+                te_parts.append(jnp.pad(s.sub_t_ends, ((0, 0), (0, pad_k)), mode="edge"))
+                w_parts.append(jnp.pad(w_s, ((0, 0), (0, pad_k))))
+            else:
+                ts_parts.append(s.sub_t_starts)
+                te_parts.append(s.sub_t_ends)
+                w_parts.append(w_s)
+        return (
+            jnp.concatenate(ts_parts, axis=0),
+            jnp.concatenate(te_parts, axis=0),
+            jnp.concatenate(w_parts, axis=0),
+        )
 
     @property
     def n_series(self) -> int:

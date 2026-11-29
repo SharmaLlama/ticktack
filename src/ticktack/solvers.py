@@ -1181,8 +1181,7 @@ class ExactLinearSolver(AbstractSolver):
             # Check if tg is concrete and uniform and covers [t_min_req, t_max_req]
             try:
                 tg_np = np.asarray(tg, dtype=np.float64)
-                tmin_f = float(np.asarray(t_min_req))
-                tmax_f = float(np.asarray(t_max_req))
+                tmin_f, tmax_f = req_bounds
                 diffs = np.diff(tg_np)
                 dt0 = float(diffs[0])
                 if (
@@ -1197,13 +1196,14 @@ class ExactLinearSolver(AbstractSolver):
                         else term.values - jnp.asarray(q_std, dtype=jnp.float64)
                     )
                     return tg[0], jnp.asarray(dt0, dtype=jnp.float64), dq_vals
+                start_f, end_f = min(tmin_f, float(tg_np[0])), max(tmax_f, float(tg_np[-1]))
             except (
                 jax.errors.TracerArrayConversionError,
                 jax.errors.ConcretizationTypeError,
-            ):
-                pass
-            tg_c = np.asarray(term.t_grid, dtype=np.float64)
-            start_f, end_f = min(req_bounds[0], float(tg_c[0])), max(req_bounds[1], float(tg_c[-1]))
+            ) as exc:
+                raise ValueError(
+                    "FOH grid propagation under JIT requires concrete GriddedProduction.t_grid."
+                ) from exc
         elif isinstance(term, (LogGPProduction, GPProduction)) and term.domain is not None:
             start_f = float(term.domain[0])
             end_f = float(term.domain[1])

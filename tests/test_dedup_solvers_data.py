@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import ast
+import math
 from pathlib import Path
 import sys
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from numpy.polynomial.legendre import leggauss
 import pytest
+from scipy.integrate import solve_ivp
 import tinygp.kernels as tk
 
 jax.config.update("jax_enable_x64", True)
@@ -19,6 +22,7 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 import ticktack as tt
+from ticktack.constants import ALPHA_ATOMS_CM2_S_TO_KG_YR, DEFAULT_Q_STD
 from ticktack.data import Dataset, SeasonalWeights, TreeRingSeries
 from ticktack.model import RadiocarbonModel
 from ticktack.production import (
@@ -38,12 +42,10 @@ from ticktack.solvers import (
     ModaxSolver,
     _AdaptiveODESolver,
     _collect_initial_time_and_events,
-    _gl16_reduce_windows,
-    _gl16_window_nodes,
 )
 
 
-def _heterogeneous_dataset() -> Dataset:
+def _heterogeneous_dataset(base_years: np.ndarray | None = None) -> Dataset:
     """Build a 3-series Dataset with heterogeneous M_sub = (1, 3, 2) and overlapping windows."""
     sw_nh1 = SeasonalWeights.from_string("april-september")
     sw_sh3 = SeasonalWeights(
@@ -58,7 +60,11 @@ def _heterogeneous_dataset() -> Dataset:
         weights=[0.35, 0.65],
         label="nh_2bin",
     )
-    years = np.array([773.0, 774.0, 775.0, 776.0, 777.0])
+    years = (
+        np.array([773.0, 774.0, 775.0, 776.0, 777.0])
+        if base_years is None
+        else np.asarray(base_years, dtype=np.float64)
+    )
     s1 = TreeRingSeries(
         years, np.zeros_like(years), np.full_like(years, 2.0),
         hemisphere="north", seasonal_weights=sw_nh1, name="nh_1",
@@ -163,22 +169,37 @@ def test_adaptive_ode_solver_hierarchy_and_relative_to_validation() -> None:
 
 
 @pytest.mark.parametrize("relative_to", ["standard", "ambient"])
-def test_suess_dilution_diffrax_modax_and_independent_quadrature(relative_to: str) -> None:
+def test_suess_dilution_diffrax_modax_and_scipy_oracle(relative_to: str) -> None:
     cbm = tt.load_preset("Brehm21")
     m0 = cbm.reservoir_masses()
-    A0 = cbm.matrix_A()
+    K0 = cbm.rate_matrix_K()
+    decay_rate = float(cbm.decay_rate)
+    decay_eye = decay_rate * jnp.eye(cbm.n_boxes, dtype=jnp.float64)
     trop_idx = int(cbm.topology.trop_box_indices[0])
 
     def masses_at(t: jax.Array) -> jax.Array:
         frac = 1.0 + 0.08 * jax.nn.sigmoid((t - 1900.0) / 12.0)
         return m0.at[trop_idx].set(m0[trop_idx] * frac)
 
+    # Scale only conservative transport K0 by M0 / M(t); radioactive decay -lambda*I is invariant
     def matrix_A_at(t: jax.Array) -> jax.Array:
-        return A0 * (m0 / masses_at(t))[None, :]
+        return K0 * (m0 / masses_at(t))[None, :] - decay_eye
 
+    # Verify conservation: 1^T A(t) == -lambda * 1^T
+    np.testing.assert_allclose(
+        jnp.sum(matrix_A_at(jnp.asarray(1908.0)), axis=0),
+        -decay_rate * jnp.ones(cbm.n_boxes, dtype=jnp.float64),
+        rtol=0.0,
+        atol=1e-14,
+    )
+
+    t_spike, dur_spike, fluence_spike, p_exp = 1905.3, 0.4, 5.0, 16.0
     prod = ProductionSum(
         steady=SteadyProduction(),
-        spike=MiyakeSpike(t_start=1905.3, duration=0.4, fluence=5.0, profile="supergaussian"),
+        spike=MiyakeSpike(
+            t_start=t_spike, duration=dur_spike, fluence=fluence_spike,
+            profile="supergaussian", exponent=p_exp,
+        ),
     )
     dfx = DiffraxSolver(
         "Tsit5", rtol=1e-11, atol=1e-11, masses_fn=masses_at, matrix_A_fn=matrix_A_at
@@ -197,8 +218,8 @@ def test_suess_dilution_diffrax_modax_and_independent_quadrature(relative_to: st
     sub_w = jnp.array([0.3, 0.7])
     delta_global = -12.4
     delta_lab = 1.75
-
     t0_init = 1880.0
+
     pred_dfx = dfx.predict_d14c(
         cbm, prod, t_starts, t_ends,
         sub_weights=sub_w, box_indices=trop_idx,
@@ -212,22 +233,96 @@ def test_suess_dilution_diffrax_modax_and_independent_quadrature(relative_to: st
         relative_to=relative_to, t0=t0_init,  # type: ignore[arg-type]
     )
 
-    # Independent GL16 quadrature reference computed directly from instantaneous formula
-    a_flat, b_flat = t_starts.reshape(-1), t_ends.reshape(-1)
-    q_nodes = _gl16_window_nodes(a_flat, b_flat)
-    dy_q = dfx.solve_delta_trajectory(cbm, prod, q_nodes, t0=t0_init)
-    m_q = jax.vmap(masses_at)(q_nodes)
-    y_ss = cbm.steady_state_c14()
-    r_ref = cbm.reference_specific_activity()
+    # Independent external SciPy DOP853 total-inventory ODE oracle + raw 32-pt Gauss-Legendre
+    m0_np = np.asarray(m0, dtype=np.float64)
+    K0_np = np.asarray(K0, dtype=np.float64)
+    b_np = np.asarray(cbm.production_vector(), dtype=np.float64)
+    A0_np = K0_np - decay_rate * np.eye(cbm.n_boxes, dtype=np.float64)
+    y_ss_np = np.linalg.solve(-A0_np, ALPHA_ATOMS_CM2_S_TO_KG_YR * DEFAULT_Q_STD * b_np)
+    trop_indices_np = np.asarray(cbm.topology.trop_box_indices, dtype=np.int64)
+    r_ref_np = float(np.sum(y_ss_np[trop_indices_np]) / np.sum(m0_np[trop_indices_np]))
+
+    ln2 = math.log(2.0)
+    sg_norm = (ln2 ** (1.0 / p_exp)) / math.gamma(1.0 + 1.0 / p_exp)
+
+    def masses_np(t_val: float) -> np.ndarray:
+        m = m0_np.copy()
+        sig = 1.0 / (1.0 + math.exp(-(t_val - 1900.0) / 12.0))
+        m[trop_idx] *= 1.0 + 0.08 * sig
+        return m
+
+    def rhs_total(t_val: float, y_tot: np.ndarray) -> np.ndarray:
+        m_t = masses_np(t_val)
+        A_t = K0_np * (m0_np / m_t)[None, :] - decay_rate * np.eye(cbm.n_boxes)
+        x = 2.0 * (t_val - t_spike) / dur_spike - 1.0
+        arg = ln2 * (x ** 16)
+        dq_t = (fluence_spike / dur_spike) * sg_norm * math.exp(-arg) if arg < 700.0 else 0.0
+        return A_t @ y_tot + ALPHA_ATOMS_CM2_S_TO_KG_YR * (DEFAULT_Q_STD + dq_t) * b_np
+
+    sol = solve_ivp(
+        rhs_total,
+        (t0_init, 1913.0),
+        y_ss_np,
+        method="DOP853",
+        rtol=1e-12,
+        atol=1e-12,
+        max_step=0.05,
+        dense_output=True,
+    )
+    assert sol.success
+    gl_x, gl_w = leggauss(32)
+    xi_32, w_32 = 0.5 * (gl_x + 1.0), 0.5 * gl_w
     scale_amb = 1.0 + delta_global / 1000.0
     exc = scale_amb if relative_to == "ambient" else 1.0
-    inst_ref = 1000.0 * (((y_ss * scale_amb + exc * dy_q) / m_q) / r_ref - 1.0)
-    w_2d = jnp.broadcast_to(sub_w, t_starts.shape)
-    ref_win = _gl16_reduce_windows(inst_ref, a_flat.shape[0], w_2d)[:, trop_idx] + delta_lab
+
+    ref_win = np.zeros(t_starts.shape[0], dtype=np.float64)
+    ts_np, te_np, sw_np = np.asarray(t_starts), np.asarray(t_ends), np.asarray(sub_w)
+    for row in range(ts_np.shape[0]):
+        win_val = 0.0
+        for col in range(ts_np.shape[1]):
+            a_c, b_c = float(ts_np[row, col]), float(te_np[row, col])
+            nodes = a_c + (b_c - a_c) * xi_32
+            y_nodes = sol.sol(nodes).T  # (32, n_boxes)
+            m_nodes = np.stack([masses_np(float(tv)) for tv in nodes], axis=0)
+            y_eff = y_ss_np[None, :] * scale_amb + exc * (y_nodes - y_ss_np[None, :])
+            inst = 1000.0 * (((y_eff[:, trop_idx] / m_nodes[:, trop_idx]) / r_ref_np) - 1.0)
+            win_val += float(sw_np[col]) * float(np.dot(w_32, inst))
+        ref_win[row] = win_val + delta_lab
 
     np.testing.assert_allclose(pred_dfx, ref_win, rtol=0.0, atol=1e-6)
-    np.testing.assert_allclose(pred_mdx, ref_win, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(pred_mdx, ref_win, rtol=0.0, atol=1e-6)
     np.testing.assert_allclose(pred_dfx, pred_mdx, rtol=0.0, atol=1e-6)
+
+    # Guard against uniq_cache bypassing Suess dilution in RadiocarbonModel.predict_d14c
+    if relative_to == "standard":
+        ds_suess = _heterogeneous_dataset(np.array([1904.0, 1905.0, 1906.0]))
+        assert ds_suess._uniq_subwindows is not None
+        # Ramp starts after the dataset's earliest observation so dataset and per-series share t0
+        def late_masses(t: jax.Array) -> jax.Array:
+            ramp = jnp.maximum(t - 1905.0, 0.0)
+            return m0.at[trop_idx].set(m0[trop_idx] * (1.0 + 0.04 * ramp))
+
+        def late_A(t: jax.Array) -> jax.Array:
+            return K0 * (m0 / late_masses(t))[None, :] - decay_eye
+
+        dfx_late = DiffraxSolver(
+            "Tsit5", rtol=1e-10, atol=1e-10, masses_fn=late_masses, matrix_A_fn=late_A
+        )
+        model_suess = RadiocarbonModel(cbm, prod, dfx_late)
+        offsets = jnp.array([1.1, -0.5, 0.3], dtype=jnp.float64)
+        pred_ds = model_suess.predict_d14c(ds_suess, offsets=offsets, delta_global=delta_global)
+        ref_ds = jnp.concatenate(
+            [
+                model_suess.predict_d14c(s, offsets=offsets[i : i + 1], delta_global=delta_global)
+                for i, s in enumerate(ds_suess.series)
+            ],
+            axis=0,
+        )
+        np.testing.assert_allclose(pred_ds, ref_ds, rtol=0.0, atol=1e-6)
+        # Confirm Suess dilution is actually active (far from static-mass prediction)
+        model_static = RadiocarbonModel(cbm, prod, ExactLinearSolver())
+        pred_static = model_static.predict_d14c(ds_suess, offsets=offsets, delta_global=delta_global)
+        assert float(jnp.max(jnp.abs(pred_ds - pred_static))) > 20.0
 
 
 def test_foh_grid_builder_and_event_collection_branches() -> None:
@@ -256,24 +351,55 @@ def test_foh_grid_builder_and_event_collection_branches() -> None:
     with pytest.raises(ValueError, match="FOH grid propagation under JIT"):
         jax.jit(lambda ts: solver.solve_delta_trajectory(cbm, gridded_nu, ts))(t_eval)
 
+    # Traced GriddedProduction.t_grid (e.g. eager jax.grad w.r.t. t_grid) at concrete t_eval
+    with pytest.raises(ValueError, match="concrete GriddedProduction.t_grid"):
+        jax.grad(
+            lambda tg: jnp.sum(
+                solver.solve_delta_trajectory(
+                    cbm, GriddedProduction(tg, v_nonunif, is_delta=True), t_eval
+                )
+            )
+        )(t_nonunif)
+
     # Event collection across boxcar, gamma (k=2 and k=3), supergaussian, switched trend, gridded
-    terms = (
-        MiyakeSpike(t_start=774.2, duration=0.2, fluence=5.0, profile="boxcar"),
-        MiyakeSpike(t_start=774.4, duration=0.2, fluence=5.0, profile="gamma", gamma_shape=2.0),
-        MiyakeSpike(t_start=774.6, duration=0.2, fluence=5.0, profile="gamma", gamma_shape=3.0),
-        MiyakeSpike(t_start=774.8, duration=0.2, fluence=5.0, profile="supergaussian"),
-        LinearTrend(slope=0.01, t_ref=773.5, switched_on=True),
-        gridded_nu,
-        GPProduction(kernel, n_modes=4, coefficients=jnp.zeros(4), domain=(769.0, 781.0)),
-    )
+    box_spike = MiyakeSpike(t_start=774.2, duration=0.25, fluence=5.0, profile="boxcar")
+    g2_spike = MiyakeSpike(t_start=774.4, duration=0.2, fluence=5.0, profile="gamma", gamma_shape=2.0)
+    g3_spike = MiyakeSpike(t_start=774.6, duration=0.2, fluence=5.0, profile="gamma", gamma_shape=3.0)
+    sg_spike = MiyakeSpike(t_start=774.8, duration=0.2, fluence=5.0, profile="supergaussian")
+    trend = LinearTrend(slope=0.01, t_ref=773.5, switched_on=True)
+    gp_dom = GPProduction(kernel, n_modes=4, coefficients=jnp.zeros(4), domain=(769.0, 781.0))
+    terms = (box_spike, g2_spike, g3_spike, sg_spike, trend, gridded_nu, gp_dom)
+
     t0, step_ts, jump_ts = _collect_initial_time_and_events(
         terms, jnp.asarray(772.0), jnp.asarray(779.0), None
     )
-    assert float(t0) <= 769.0
-    assert step_ts is not None and step_ts.size > 0
-    assert jump_ts is not None and jump_ts.size > 0
-    assert jnp.all((step_ts > t0) & (step_ts < 779.0))
-    assert jnp.all((jump_ts > t0) & (jump_ts < 779.0))
+    assert float(t0) == pytest.approx(769.0, abs=1e-14)
+    assert step_ts is not None
+    assert jump_ts is not None
+
+    # Exact expected jump knots: boxcar edges, gamma(k=2) onset, and gridded_nu knots in (769, 779)
+    raw_jumps = np.concatenate([
+        np.array([774.2, 774.2 + 0.25, 774.4], dtype=np.float64),
+        np.asarray(t_nonunif, dtype=np.float64),
+    ])
+    expected_jumps = np.unique(raw_jumps[(raw_jumps > 769.0) & (raw_jumps < 779.0)])
+    np.testing.assert_allclose(jump_ts, expected_jumps, rtol=0.0, atol=1e-14)
+
+    # Exact expected step knots: gamma(k=2) interior panels, gamma(k=3) onset + interior panels,
+    # supergaussian panel knots, and switched LinearTrend t_ref in (769, 779)
+    g2_panels = np.asarray(g2_spike.unit_support_panels(), dtype=np.float64)
+    g3_panels = np.asarray(g3_spike.unit_support_panels(), dtype=np.float64)
+    sg_panels = np.asarray(sg_spike.unit_support_panels(), dtype=np.float64)
+    sg_knots = np.concatenate([sg_panels[:, 0], sg_panels[-1:, 1]])
+    raw_steps = np.concatenate([
+        774.4 + 0.2 * g2_panels[:-1, 1],
+        np.array([774.6], dtype=np.float64),
+        774.6 + 0.2 * g3_panels[:-1, 1],
+        774.8 + 0.2 * sg_knots,
+        np.array([773.5], dtype=np.float64),
+    ])
+    expected_steps = np.unique(raw_steps[(raw_steps > 769.0) & (raw_steps < 779.0)])
+    np.testing.assert_allclose(step_ts, expected_steps, rtol=0.0, atol=1e-14)
 
 
 def test_no_any_annotations_or_provenance_notes_in_tightened_modules() -> None:

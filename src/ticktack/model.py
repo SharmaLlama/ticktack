@@ -248,7 +248,11 @@ class RadiocarbonModel(zdx.Base):
             else:
                 delta_lab_flat = 0.0
 
-            uniq_cache = getattr(dataset, "_uniq_subwindows", None)
+            is_nonautonomous = (
+                getattr(self.solver, "has_time_varying_masses", False)
+                or _cbm_has_nonautonomous_masses(self.cbm)
+            )
+            uniq_cache = None if is_nonautonomous else getattr(dataset, "_uniq_subwindows", None)
             if uniq_cache is not None:
                 uniq_a, uniq_b, inv_idx, m_c = uniq_cache
                 dy_uniq = self.solver.solve_delta_binned(
