@@ -1,9 +1,8 @@
 """Information Field Theory (IFT) production fields, MacKay evidence, and GP kernel selection.
 
-Adapts the reflecting-boundary cosine (DCT-II) field architecture and empirical-Bayes
-diagnostics of ``virgil`` (:mod:`virgil.fields`, :mod:`virgil.imaging`, and
-``docs/gp_and_ift.md``; Enßlin et al. 2009; Arras et al. 2022; Edenhofer et al. 2024;
-MacKay 1992) to 1D cosmic-ray ``14C`` production histories in ``ticktack 2.0``:
+Implements a reflecting-boundary cosine (DCT-II) signal-field architecture and
+empirical-Bayes diagnostics (Enßlin et al. 2009; Arras et al. 2022; Edenhofer et al. 2024;
+MacKay 1992) for 1D cosmic-ray ``14C`` production histories in ``ticktack 2.0``:
 
 * **1D DCT-II spectra & composable spectral kernels**:
   :func:`dct_laplacian_eigenvalues`, :func:`field_spectrum`, :class:`SpectralKernel`,
@@ -28,8 +27,11 @@ from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import math
 import operator
-from typing import Any, ClassVar, Literal, NamedTuple, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Self
 import warnings
+
+if TYPE_CHECKING:
+    from tinygp import kernels as tgk
 
 import equinox as eqx
 import jax
@@ -260,7 +262,7 @@ def field_spectrum(
 ) -> jax.Array:
     r"""Prior variances ``S_j`` of a 1D DCT-II signal field's cosine modes.
 
-    Direct 1D counterpart of ``virgil.fields.field_spectrum``:
+    Evaluates the reflecting-boundary Matérn-family mode spectrum
 
     .. math::
 
@@ -748,34 +750,6 @@ class CorrelatedFieldSpectrum(SpectralKernel):
 # =============================================================================
 
 
-def _validate_field_init(
-    cls_name: str,
-    latent: ArrayLike,
-    t_start: float,
-    t_end: float,
-    *,
-    sigma: ArrayLike,
-    length_yr: ArrayLike,
-    kernel: SpectralKernel | None,
-    template: ArrayLike | None,
-) -> tuple[jax.Array, float, float, jax.Array | None]:
-    """Validate common signal-field constructor arguments and return normalized values."""
-    z = jnp.asarray(latent, dtype=jnp.float64)
-    if z.ndim != 1 or z.shape[0] < 2:
-        raise ValueError(f"{cls_name} latent must be 1D with length >= 2, got shape {z.shape}.")
-    t0, t1 = float(t_start), float(t_end)
-    if not (math.isfinite(t0) and math.isfinite(t1) and t1 > t0):
-        raise ValueError(f"Expected finite t_end > t_start, got [{t_start}, {t_end}].")
-    _check_positive_concrete("sigma", sigma, allow_zero=True)
-    _check_positive_concrete("length_yr", length_yr)
-    if kernel is not None and not isinstance(kernel, SpectralKernel):
-        raise TypeError(f"kernel must be a SpectralKernel or None, got {type(kernel)!r}.")
-    tmpl = None if template is None else jnp.asarray(template, dtype=jnp.float64)
-    if tmpl is not None and tmpl.shape != z.shape:
-        raise ValueError(f"template shape {tmpl.shape} must match latent shape {z.shape}.")
-    return z, t0, t1, tmpl
-
-
 class _FieldBase(ProductionTerm):
     """Shared base class for standardized DCT-II IFT signal fields."""
 
@@ -788,6 +762,45 @@ class _FieldBase(ProductionTerm):
     t_start: float = eqx.field(static=True)
     t_end: float = eqx.field(static=True)
     zero_mode: bool = eqx.field(static=True)
+
+    def _init_base_fields(
+        self,
+        *,
+        latent: ArrayLike,
+        t_bounds: tuple[float, float],
+        sigma: ArrayLike,
+        length_yr: ArrayLike,
+        order: ArrayLike,
+        kernel: SpectralKernel | None,
+        zero_mode: bool,
+        template: ArrayLike | None,
+    ) -> None:
+        """Validate and assign common signal-field attributes during subclass ``__init__``."""
+        z = jnp.asarray(latent, dtype=jnp.float64)
+        if z.ndim != 1 or z.shape[0] < 2:
+            raise ValueError(
+                f"{type(self).__name__} latent must be 1D with length >= 2, got shape {z.shape}."
+            )
+        t_start, t_end = t_bounds
+        t0, t1 = float(t_start), float(t_end)
+        if not (math.isfinite(t0) and math.isfinite(t1) and t1 > t0):
+            raise ValueError(f"Expected finite t_end > t_start, got [{t_start}, {t_end}].")
+        _check_positive_concrete("sigma", sigma, allow_zero=True)
+        _check_positive_concrete("length_yr", length_yr)
+        if kernel is not None and not isinstance(kernel, SpectralKernel):
+            raise TypeError(f"kernel must be a SpectralKernel or None, got {type(kernel)!r}.")
+        tmpl = None if template is None else jnp.asarray(template, dtype=jnp.float64)
+        if tmpl is not None and tmpl.shape != z.shape:
+            raise ValueError(f"template shape {tmpl.shape} must match latent shape {z.shape}.")
+        self.latent = z
+        self.t_start = t0
+        self.t_end = t1
+        self.sigma = jnp.asarray(sigma, dtype=jnp.float64).reshape(())
+        self.length_yr = jnp.asarray(length_yr, dtype=jnp.float64).reshape(())
+        self.order = jnp.asarray(order, dtype=jnp.float64).reshape(())
+        self.kernel = kernel
+        self.zero_mode = bool(zero_mode)
+        self.template = tmpl
 
     @classmethod
     def zeros(
@@ -1091,25 +1104,16 @@ class GaussianField(_FieldBase):
         zero_mode: bool = False,
         template: ArrayLike | None = None,
     ) -> None:
-        z, t0, t1, tmpl = _validate_field_init(
-            type(self).__name__,
-            latent,
-            t_start,
-            t_end,
+        self._init_base_fields(
+            latent=latent,
+            t_bounds=(t_start, t_end),
             sigma=sigma,
             length_yr=length_yr,
+            order=order,
             kernel=kernel,
+            zero_mode=zero_mode,
             template=template,
         )
-        self.latent = z
-        self.t_start = t0
-        self.t_end = t1
-        self.sigma = jnp.asarray(sigma, dtype=jnp.float64).reshape(())
-        self.length_yr = jnp.asarray(length_yr, dtype=jnp.float64).reshape(())
-        self.order = jnp.asarray(order, dtype=jnp.float64).reshape(())
-        self.kernel = kernel
-        self.zero_mode = bool(zero_mode)
-        self.template = tmpl
 
     @property
     def is_linear_marginalizable(self) -> bool:
@@ -1268,7 +1272,7 @@ class GaussianField(_FieldBase):
 class LogGaussianField(_FieldBase):
     r"""Strictly positive IFT log-Gaussian production field ``Q(t) > 0``.
 
-    Direct 1D counterpart of ``virgil``'s positive ``Image(GaussianField(...))``:
+    Exponentiates a standardized DCT-II Gaussian log-field ``eta(t_g)``:
 
     .. math::
 
@@ -1301,33 +1305,24 @@ class LogGaussianField(_FieldBase):
         zero_mode: bool = True,
         ito_corrected: bool = True,
     ) -> None:
-        z, t0, t1, tmpl = _validate_field_init(
-            type(self).__name__,
-            latent,
-            t_start,
-            t_end,
+        self._init_base_fields(
+            latent=latent,
+            t_bounds=(t_start, t_end),
             sigma=sigma,
             length_yr=length_yr,
+            order=order,
             kernel=kernel,
+            zero_mode=zero_mode,
             template=template,
         )
         _check_positive_concrete("q_mean", q_mean)
         _check_positive_concrete("mean_floor", mean_floor)
-        if tmpl is not None:
-            t_np = _concrete(tmpl)
+        if self.template is not None:
+            t_np = _concrete(self.template)
             if t_np is not None and not (np.all(np.isfinite(t_np)) and np.max(t_np) > 0.0):
                 raise ValueError("template must be finite with a strictly positive peak.")
-        self.latent = z
-        self.t_start = t0
-        self.t_end = t1
-        self.sigma = jnp.asarray(sigma, dtype=jnp.float64).reshape(())
-        self.length_yr = jnp.asarray(length_yr, dtype=jnp.float64).reshape(())
-        self.order = jnp.asarray(order, dtype=jnp.float64).reshape(())
         self.q_mean = jnp.asarray(q_mean, dtype=jnp.float64).reshape(())
-        self.kernel = kernel
-        self.template = tmpl
         self.mean_floor = float(mean_floor)
-        self.zero_mode = bool(zero_mode)
         self.ito_corrected = bool(ito_corrected)
 
     def _default_slug_name(self) -> str:
@@ -3415,6 +3410,239 @@ def _wiener_solve_from_svd(
     return z_hat, s_vals, vt_svd, chi2_eff
 
 
+class _FieldNuisanceConfig(NamedTuple):
+    """Offset-whitening and pre-history initial-state options for IFT field solves."""
+
+    offset_mode: Literal["hierarchical", "flat_per_series", "none"] | None = None
+    global_offset_prior_sd: float = 200.0
+    lab_offset_prior_sd: float = 1.5
+    prehistory_kernel: SpectralKernel | tgk.Kernel | None = None
+    prehistory_root_y0: jax.Array | None = None
+    include_field_initial_cov: bool | None = None
+    allowed_offset_modes: tuple[str, ...] = ("hierarchical", "none")
+
+
+class _PreparedFieldFit(NamedTuple):
+    """Resolved model, field, DCT operator, and QR-whitened nuisance state."""
+
+    model: RadiocarbonModel
+    ds: Dataset
+    field: _FieldBase
+    field_path: str
+    extras: tuple[tuple[str, ProductionTerm], ...]
+    op: DCTResponseOperator
+    offset_mode: Literal["hierarchical", "flat_per_series", "none"]
+    prehistory_root_y0: jax.Array | None
+    x_nuis: jax.Array
+    mu_nuis: jax.Array
+    root_nuis: jax.Array
+    u_nuis: jax.Array
+
+    @property
+    def solver(self) -> ExactLinearSolver:
+        """Exact linear solver used to evaluate non-field production terms."""
+        return (
+            self.model.solver
+            if isinstance(self.model.solver, ExactLinearSolver)
+            else ExactLinearSolver()
+        )
+
+    @property
+    def inv_sig(self) -> jax.Array:
+        """Inverse per-observation noise standard deviations ``1 / sigma``."""
+        return 1.0 / self.ds.sigma_flat
+
+    @property
+    def log_norm_d(self) -> jax.Array:
+        """Gaussian data normalization constant ``0.5 * N * ln(2*pi) + sum(ln sigma)``."""
+        return 0.5 * self.ds.n_obs * math.log(2.0 * math.pi) + jnp.sum(
+            jnp.log(self.ds.sigma_flat)
+        )
+
+    @property
+    def nuis_shift(self) -> jax.Array | float:
+        """Prior-mean nuisance contribution ``X_nuis @ mu_nuis`` (or ``0.0`` if empty)."""
+        return self.x_nuis @ self.mu_nuis if self.x_nuis.shape[1] else 0.0
+
+
+def _validate_offset_mode(
+    offset_mode: str | None,
+    allowed: tuple[str, ...] = ("hierarchical", "none"),
+) -> Literal["hierarchical", "flat_per_series", "none"]:
+    """Validate ``offset_mode`` against the caller's ``allowed`` modes."""
+    if offset_mode not in allowed:
+        raise ValueError(
+            f"offset_mode must be {', '.join(repr(m) for m in allowed)}, got {offset_mode!r}."
+        )
+    return offset_mode  # type: ignore[return-value]
+
+
+def _build_field_fit_workspace(
+    model: RadiocarbonModel,
+    ds: Dataset,
+    nuisance: _FieldNuisanceConfig,
+    *,
+    operator: DCTResponseOperator | None = None,
+) -> _PreparedFieldFit:
+    """Build operator and QR-whitened nuisance state for a validated ``RadiocarbonModel``."""
+    if not isinstance(model, RadiocarbonModel):
+        raise TypeError(f"Expected RadiocarbonModel, got {type(model)!r}.")
+    eff_mode = _validate_offset_mode(nuisance.offset_mode, nuisance.allowed_offset_modes)
+    eff_inc_init = (
+        True
+        if nuisance.include_field_initial_cov is None
+        else bool(nuisance.include_field_initial_cov)
+    )
+    field, field_path, extras = _extract_field_and_extras(model.production)
+    op, _ = _ensure_matching_operator(
+        operator,
+        model.cbm,
+        ds,
+        field,
+        q_std=model.q_std,
+        alpha_unit=model.alpha_unit,
+    )
+    eff_root_y0 = _resolve_effective_prehistory_root_y0(
+        model.cbm,
+        model.alpha_unit,
+        field,
+        prehistory_root_y0=nuisance.prehistory_root_y0,
+        prehistory_kernel=nuisance.prehistory_kernel,
+        include_field_initial_cov=eff_inc_init,
+    )
+    whiten_mode: Literal["hierarchical", "none"] = (
+        "hierarchical" if eff_mode == "hierarchical" else "none"
+    )
+    x_nuis, mu_nuis, root_nuis, u_nuis = _build_offset_whitening(
+        ds,
+        op.box_activity_ratios,
+        offset_mode=whiten_mode,
+        global_offset_prior_sd=nuisance.global_offset_prior_sd,
+        lab_offset_prior_sd=nuisance.lab_offset_prior_sd,
+        prehistory_root_y0=eff_root_y0,
+        init_state_basis=op.init_state_basis,
+    )
+    return _PreparedFieldFit(
+        model=model,
+        ds=ds,
+        field=field,
+        field_path=field_path,
+        extras=extras,
+        op=op,
+        offset_mode=eff_mode,
+        prehistory_root_y0=eff_root_y0,
+        x_nuis=x_nuis,
+        mu_nuis=mu_nuis,
+        root_nuis=root_nuis,
+        u_nuis=u_nuis,
+    )
+
+
+def _prepare_whitened_field(
+    model_or_result: RadiocarbonModel | IFTFieldFitResult,
+    dataset: Dataset | TreeRingSeries | None,
+    nuisance: _FieldNuisanceConfig,
+    *,
+    operator: DCTResponseOperator | None = None,
+) -> _PreparedFieldFit:
+    """Resolve ``RadiocarbonModel`` or ``IFTFieldFitResult`` into a whitened workspace without fitting."""
+    if not isinstance(model_or_result, (IFTFieldFitResult, RadiocarbonModel)):
+        raise TypeError(
+            f"Expected RadiocarbonModel or IFTFieldFitResult, got {type(model_or_result)!r}."
+        )
+    if dataset is None:
+        raise ValueError("dataset must be provided.")
+    ds = _as_dataset(dataset)
+
+    if isinstance(model_or_result, IFTFieldFitResult):
+        fit_res = model_or_result
+        eff_inc_init = (
+            fit_res.include_field_initial_cov
+            if nuisance.include_field_initial_cov is None
+            else bool(nuisance.include_field_initial_cov)
+        )
+        # Pre-history precedence: explicit root_y0 > explicit prehistory_kernel >
+        # inherited fit-result pre-history (cleared when include_field_initial_cov is False) >
+        # field stationary spectrum.
+        inherit_pre = nuisance.include_field_initial_cov is None or eff_inc_init
+        inh_root = fit_res.prehistory_root_y0 if inherit_pre else None
+        inh_kern = fit_res.prehistory_kernel if inherit_pre else None
+        root_arg = (
+            nuisance.prehistory_root_y0
+            if nuisance.prehistory_root_y0 is not None
+            else (None if nuisance.prehistory_kernel is not None else inh_root)
+        )
+        eff_mode_res: Literal["hierarchical", "flat_per_series", "none"] = (
+            fit_res.offset_mode  # type: ignore[assignment]
+            if nuisance.offset_mode is None
+            else nuisance.offset_mode
+        )
+        resolved = nuisance._replace(
+            offset_mode=eff_mode_res,
+            global_offset_prior_sd=fit_res.global_offset_prior_sd,
+            lab_offset_prior_sd=fit_res.lab_offset_prior_sd,
+            prehistory_kernel=(
+                inh_kern if nuisance.prehistory_kernel is None else nuisance.prehistory_kernel
+            ),
+            prehistory_root_y0=root_arg,
+            include_field_initial_cov=eff_inc_init,
+        )
+        eff_op = fit_res.operator if operator is None else operator
+        return _build_field_fit_workspace(fit_res.model, ds, resolved, operator=eff_op)
+
+    eff_mode = "hierarchical" if nuisance.offset_mode is None else nuisance.offset_mode
+    eff_inc_init = (
+        True
+        if nuisance.include_field_initial_cov is None
+        else bool(nuisance.include_field_initial_cov)
+    )
+    resolved = nuisance._replace(offset_mode=eff_mode, include_field_initial_cov=eff_inc_init)
+    return _build_field_fit_workspace(model_or_result, ds, resolved, operator=operator)
+
+
+def _prepare_fitted_field(
+    model_or_result: RadiocarbonModel | IFTFieldFitResult,
+    dataset: Dataset | TreeRingSeries | None,
+    nuisance: _FieldNuisanceConfig,
+) -> _PreparedFieldFit:
+    """Fit ``RadiocarbonModel`` if needed, then build a whitened diagnostic workspace."""
+    if not isinstance(model_or_result, (IFTFieldFitResult, RadiocarbonModel)):
+        raise TypeError(
+            f"Expected RadiocarbonModel or IFTFieldFitResult, got {type(model_or_result)!r}."
+        )
+    if dataset is None:
+        raise ValueError("dataset must be provided.")
+    if isinstance(model_or_result, IFTFieldFitResult):
+        return _prepare_whitened_field(model_or_result, dataset, nuisance)
+
+    ds = _as_dataset(dataset)
+    eff_mode = "hierarchical" if nuisance.offset_mode is None else nuisance.offset_mode
+    _validate_offset_mode(eff_mode, nuisance.allowed_offset_modes)
+    eff_inc_init = (
+        True
+        if nuisance.include_field_initial_cov is None
+        else bool(nuisance.include_field_initial_cov)
+    )
+    fit_mode: Literal["hierarchical", "none"] = "none" if eff_mode == "none" else "hierarchical"
+    fit_res = fit_ift_field(
+        model_or_result,
+        ds,
+        offset_mode=fit_mode,
+        global_offset_prior_sd=nuisance.global_offset_prior_sd,
+        lab_offset_prior_sd=nuisance.lab_offset_prior_sd,
+        prehistory_kernel=nuisance.prehistory_kernel,
+        prehistory_root_y0=nuisance.prehistory_root_y0,
+        include_field_initial_cov=eff_inc_init,
+    )
+    resolved = nuisance._replace(
+        offset_mode=eff_mode,
+        prehistory_kernel=None,
+        prehistory_root_y0=fit_res.prehistory_root_y0,
+        include_field_initial_cov=eff_inc_init,
+    )
+    return _build_field_fit_workspace(fit_res.model, ds, resolved, operator=fit_res.operator)
+
+
 def fit_ift_field(
     model: RadiocarbonModel,
     dataset: Dataset | TreeRingSeries,
@@ -3443,45 +3671,27 @@ def fit_ift_field(
       closed-form SVD Wiener filter in a single pass (``n_steps = 1``).
     * For nonlinear :class:`LogGaussianField` (or joint ``MiyakeSpike`` optimization when
       ``optimize_spike=True``), runs ``optimistix.LevenbergMarquardt`` on the full vector
-      residual ``[r_eff(z), z]``, typically converging to ``1e-8`` in 10–25 steps.
+      residual ``[r_eff(z), z]``, stopping once step and residual tolerances reach ``tol``
+      (up to ``max_steps`` iterations).
     """
-    ds = _as_dataset(dataset)
-    field, field_path, extras = _extract_field_and_extras(model.production)
-    op, _ = _ensure_matching_operator(
-        operator,
-        model.cbm,
-        ds,
-        field,
-        q_std=model.q_std,
-        alpha_unit=model.alpha_unit,
+    prep = _build_field_fit_workspace(
+        model,
+        _as_dataset(dataset),
+        _FieldNuisanceConfig(
+            offset_mode=offset_mode,
+            global_offset_prior_sd=global_offset_prior_sd,
+            lab_offset_prior_sd=lab_offset_prior_sd,
+            prehistory_kernel=prehistory_kernel,
+            prehistory_root_y0=prehistory_root_y0,
+            include_field_initial_cov=include_field_initial_cov,
+        ),
+        operator=operator,
     )
-    eff_root_y0 = _resolve_effective_prehistory_root_y0(
-        model.cbm,
-        model.alpha_unit,
-        field,
-        prehistory_root_y0=prehistory_root_y0,
-        prehistory_kernel=prehistory_kernel,
-        include_field_initial_cov=include_field_initial_cov,
-    )
-    x_nuis, mu_nuis, root_nuis, u_nuis = _build_offset_whitening(
-        ds,
-        op.box_activity_ratios,
-        offset_mode=offset_mode,
-        global_offset_prior_sd=global_offset_prior_sd,
-        lab_offset_prior_sd=lab_offset_prior_sd,
-        prehistory_root_y0=eff_root_y0,
-        init_state_basis=op.init_state_basis,
-    )
-
-    solver = (
-        model.solver
-        if isinstance(model.solver, ExactLinearSolver)
-        else ExactLinearSolver()
-    )
-    inv_sig = 1.0 / ds.sigma_flat
-    d_obs = ds.d14c_flat
-    n_obs = ds.n_obs
-    log_norm_d = 0.5 * n_obs * math.log(2.0 * math.pi) + jnp.sum(jnp.log(ds.sigma_flat))
+    ds = prep.ds
+    field, field_path, extras = prep.field, prep.field_path, prep.extras
+    op, eff_root_y0, solver = prep.op, prep.prehistory_root_y0, prep.solver
+    x_nuis, mu_nuis, root_nuis, u_nuis = prep.x_nuis, prep.mu_nuis, prep.root_nuis, prep.u_nuis
+    inv_sig, d_obs, log_norm_d = prep.inv_sig, ds.d14c_flat, prep.log_norm_d
 
     spike_entries = [
         (p, t) for p, t in extras if optimize_spike and isinstance(t, MiyakeSpike)
@@ -4015,7 +4225,7 @@ def log_evidence(
     prehistory_kernel: Any | None = None,
     include_field_initial_cov: bool | None = None,
 ) -> jax.Array:
-    r"""MacKay / ``virgil`` log-evidence ``ln Z`` of a :class:`GaussianField` or :class:`LogGaussianField`.
+    r"""MacKay marginal log-evidence ``ln Z`` of a :class:`GaussianField` or :class:`LogGaussianField`.
 
     Evaluates
 
@@ -4030,98 +4240,35 @@ def log_evidence(
     which is **exact** for linear :class:`GaussianField` models (independent of initial
     ``latent`` values) and equals the Laplace approximation around the MAP ``model`` for
     nonlinear :class:`LogGaussianField` models. Optional ``extra_priors`` ``{path: dist}``
-    enter via their ``log_prob`` and Schur-complement curvature block, mirroring
-    ``virgil.imaging.log_evidence``.
+    enter via their ``log_prob`` and Schur-complement curvature block.
     """
-    if isinstance(model_or_result, IFTFieldFitResult):
-        if (
-            dataset is None
-            and not extra_priors
-            and offset_mode is None
-            and prehistory_kernel is None
-            and include_field_initial_cov is None
-        ):
-            return model_or_result.log_evidence
-        model = model_or_result.model
-        eff_offset_mode: Literal["hierarchical", "none"] = (
-            model_or_result.offset_mode  # type: ignore[assignment]
-            if offset_mode is None
-            else offset_mode
-        )
-        eff_op = model_or_result.operator if operator is None else operator
-        global_offset_prior_sd = model_or_result.global_offset_prior_sd
-        lab_offset_prior_sd = model_or_result.lab_offset_prior_sd
-        eff_inc_init = (
-            model_or_result.include_field_initial_cov
-            if include_field_initial_cov is None
-            else bool(include_field_initial_cov)
-        )
-        inherited_root_y0 = (
-            None if include_field_initial_cov is False else model_or_result.prehistory_root_y0
-        )
-        inherited_pre_kern = (
-            None if include_field_initial_cov is False else model_or_result.prehistory_kernel
-        )
-    elif isinstance(model_or_result, RadiocarbonModel):
-        model = model_or_result
-        eff_offset_mode = "hierarchical" if offset_mode is None else offset_mode
-        eff_op = operator
-        eff_inc_init = True if include_field_initial_cov is None else bool(include_field_initial_cov)
-        inherited_root_y0 = None
-        inherited_pre_kern = None
-    else:
-        raise TypeError(
-            f"Expected RadiocarbonModel or IFTFieldFitResult, got {type(model_or_result)!r}."
-        )
+    if (
+        isinstance(model_or_result, IFTFieldFitResult)
+        and dataset is None
+        and not extra_priors
+        and offset_mode is None
+        and prehistory_kernel is None
+        and include_field_initial_cov is None
+    ):
+        return model_or_result.log_evidence
 
-    if dataset is None:
-        raise ValueError("dataset must be provided when evaluating log_evidence from a model.")
-    ds = _as_dataset(dataset)
-    field, field_path, extras = _extract_field_and_extras(model.production)
-    op, _ = _ensure_matching_operator(
-        eff_op,
-        model.cbm,
-        ds,
-        field,
-        q_std=model.q_std,
-        alpha_unit=model.alpha_unit,
+    prep = _prepare_whitened_field(
+        model_or_result,
+        dataset,
+        _FieldNuisanceConfig(
+            offset_mode=offset_mode,
+            global_offset_prior_sd=global_offset_prior_sd,
+            lab_offset_prior_sd=lab_offset_prior_sd,
+            prehistory_kernel=prehistory_kernel,
+            include_field_initial_cov=include_field_initial_cov,
+        ),
+        operator=operator,
     )
-    if prehistory_kernel is not None:
-        eff_root_y0 = _resolve_prehistory_root_y0(
-            model.cbm,
-            model.alpha_unit,
-            prehistory_kernel,
-            omega_bounds=_field_omega_bounds(field.n_grid, field.dt),
-        )
-    elif inherited_root_y0 is not None:
-        eff_root_y0 = inherited_root_y0
-    else:
-        eff_root_y0 = _resolve_effective_prehistory_root_y0(
-            model.cbm,
-            model.alpha_unit,
-            field,
-            prehistory_kernel=inherited_pre_kern,
-            include_field_initial_cov=eff_inc_init,
-        )
-    x_nuis, mu_nuis, _, u_nuis = _build_offset_whitening(
-        ds,
-        op.box_activity_ratios,
-        offset_mode=eff_offset_mode,
-        global_offset_prior_sd=global_offset_prior_sd,
-        lab_offset_prior_sd=lab_offset_prior_sd,
-        prehistory_root_y0=eff_root_y0,
-        init_state_basis=op.init_state_basis,
-    )
-
-    solver = (
-        model.solver
-        if isinstance(model.solver, ExactLinearSolver)
-        else ExactLinearSolver()
-    )
-    inv_sig = 1.0 / ds.sigma_flat
-    d_obs = ds.d14c_flat
-    log_norm_d = 0.5 * ds.n_obs * math.log(2.0 * math.pi) + jnp.sum(jnp.log(ds.sigma_flat))
-    nuis_shift = x_nuis @ mu_nuis if x_nuis.shape[1] else 0.0
+    model = prep.model
+    ds = prep.ds
+    field, field_path, extras = prep.field, prep.field_path, prep.extras
+    op, solver, u_nuis, inv_sig = prep.op, prep.solver, prep.u_nuis, prep.inv_sig
+    d_obs, log_norm_d, nuis_shift = ds.d14c_flat, prep.log_norm_d, prep.nuis_shift
 
     extra_paths = tuple(
         p for p in (extra_priors or ()) if p != f"{field_path}.latent"
@@ -4328,8 +4475,7 @@ def laplace_samples(
 ) -> dict[str, jax.Array]:
     r"""Draw ``z^{(m)} = z_hat + (I + J^T J)^{-1/2} eps^{(m)}`` via economy SVD.
 
-    Direct radiocarbon counterpart of ``virgil.imaging.laplace_samples``: decomposes
-    posterior fluctuations into data-informed singular directions
+    Decomposes posterior fluctuations into data-informed singular directions
     ``V diag((1 + s^2)^{-1/2}) eps_1`` and prior-dominated null-space directions
     ``(I - V V^T) eps_2`` without ever forming an ``N x N`` covariance matrix.
 
@@ -4347,96 +4493,36 @@ def laplace_samples(
         raise ValueError(f"n_samples must be >= 1, got {n_samples}.")
     key = jax.random.PRNGKey(0) if rng_key is None else rng_key
 
-    if isinstance(model_or_result, IFTFieldFitResult):
-        if dataset is None:
-            raise ValueError(
-                "dataset is required by laplace_samples to evaluate measurement noise weights."
-            )
-        ds = _as_dataset(dataset)
-        fit_res = model_or_result
-        model = fit_res.model
-        field, _, extras = _extract_field_and_extras(model.production)
-        op, _ = _ensure_matching_operator(
-            fit_res.operator,
-            model.cbm,
-            ds,
-            field,
-            q_std=model.q_std,
-            alpha_unit=model.alpha_unit,
-        )
-        eff_offset_mode: Literal["hierarchical", "none"] = (
-            fit_res.offset_mode  # type: ignore[assignment]
-            if offset_mode is None
-            else offset_mode
-        )
-        global_offset_prior_sd = fit_res.global_offset_prior_sd
-        lab_offset_prior_sd = fit_res.lab_offset_prior_sd
-        eff_inc_init = (
-            fit_res.include_field_initial_cov
-            if include_field_initial_cov is None
-            else bool(include_field_initial_cov)
-        )
-        if prehistory_kernel is not None:
-            eff_root_y0 = _resolve_prehistory_root_y0(
-                model.cbm,
-                model.alpha_unit,
-                prehistory_kernel,
-                omega_bounds=_field_omega_bounds(field.n_grid, field.dt),
-            )
-        elif include_field_initial_cov is False:
-            eff_root_y0 = None
-        elif fit_res.prehistory_root_y0 is not None:
-            eff_root_y0 = fit_res.prehistory_root_y0
-        else:
-            eff_root_y0 = _resolve_effective_prehistory_root_y0(
-                model.cbm,
-                model.alpha_unit,
-                field,
-                prehistory_kernel=fit_res.prehistory_kernel,
-                include_field_initial_cov=eff_inc_init,
-            )
-    elif isinstance(model_or_result, RadiocarbonModel):
-        if dataset is None:
-            raise ValueError("dataset must be provided when sampling from a RadiocarbonModel.")
-        ds = _as_dataset(dataset)
-        eff_offset_mode = "hierarchical" if offset_mode is None else offset_mode
-        eff_inc_init = True if include_field_initial_cov is None else bool(include_field_initial_cov)
-        fit_res = fit_ift_field(
-            model_or_result,
-            ds,
-            offset_mode=eff_offset_mode,
+    prep = _prepare_fitted_field(
+        model_or_result,
+        dataset,
+        _FieldNuisanceConfig(
+            offset_mode=offset_mode,
             global_offset_prior_sd=global_offset_prior_sd,
             lab_offset_prior_sd=lab_offset_prior_sd,
             prehistory_kernel=prehistory_kernel,
-            include_field_initial_cov=eff_inc_init,
-        )
-        model = fit_res.model
-        op = fit_res.operator
-        eff_root_y0 = fit_res.prehistory_root_y0
-        field, _, extras = _extract_field_and_extras(model.production)
-    else:
-        raise TypeError(
-            f"Expected RadiocarbonModel or IFTFieldFitResult, got {type(model_or_result)!r}."
-        )
-
-    x_nuis, mu_nuis, root_nuis, u_nuis = _build_offset_whitening(
-        ds,
-        op.box_activity_ratios,
-        offset_mode=eff_offset_mode,
-        global_offset_prior_sd=global_offset_prior_sd,
-        lab_offset_prior_sd=lab_offset_prior_sd,
-        prehistory_root_y0=eff_root_y0,
-        init_state_basis=op.init_state_basis,
+            include_field_initial_cov=include_field_initial_cov,
+        ),
     )
-    solver = (
-        model.solver
-        if isinstance(model.solver, ExactLinearSolver)
-        else ExactLinearSolver()
+    model = prep.model
+    ds = prep.ds
+    field, extras, op, solver = prep.field, prep.extras, prep.op, prep.solver
+    eff_offset_mode, eff_root_y0 = prep.offset_mode, prep.prehistory_root_y0
+    eff_lab_sd = (
+        model_or_result.lab_offset_prior_sd
+        if isinstance(model_or_result, IFTFieldFitResult)
+        else lab_offset_prior_sd
+    )
+    x_nuis, mu_nuis, root_nuis, u_nuis, inv_sig = (
+        prep.x_nuis,
+        prep.mu_nuis,
+        prep.root_nuis,
+        prep.u_nuis,
+        prep.inv_sig,
     )
     extra_exc = _eval_extra_terms_d14c(
         model.cbm, solver, ds, extras, model.q_std, model.alpha_unit, op.steady_unit_response
     )
-    inv_sig = 1.0 / ds.sigma_flat
     z_hat = field.latent
     n_z = field.n_grid
 
@@ -4476,7 +4562,7 @@ def laplace_samples(
         d14c_pred_draws = pred_no_off_draws + w_nuis_draws @ x_nuis.T
         out["d14c_pred"] = d14c_pred_draws
 
-        has_lab = eff_offset_mode == "hierarchical" and lab_offset_prior_sd > 0.0 and ds.n_series > 0
+        has_lab = eff_offset_mode == "hierarchical" and eff_lab_sd > 0.0 and ds.n_series > 0
         n_off = (1 + (ds.n_series if has_lab else 0)) if eff_offset_mode == "hierarchical" else 0
         if eff_root_y0 is not None and k_nuis > n_off:
             init_draws = w_std_draws[:, n_off:] @ eff_root_y0.T
@@ -4507,10 +4593,13 @@ def error_scale(
 ) -> float | dict[str, float]:
     r"""Re-estimate noise error-bar scaling ``s`` via MacKay's (1992) evidence fixed point.
 
-    Radiocarbon port of ``virgil.imaging.error_scale`` solving the empirical-Bayes
-    stationary condition ``s^2 = chi^2(s) / (N_eff - gamma(s))`` under the exact
-    marginal Gaussian covariance of field modes and hierarchical baseline offsets
-    (or explicit unpenalized ``"flat_per_series"`` projection if requested).
+    Solves the empirical-Bayes stationary condition ``s^2 = chi^2(s) / (N_eff - gamma(s))``
+    under the marginal Gaussian covariance of field modes and hierarchical baseline
+    offsets (or explicit unpenalized ``"flat_per_series"`` projection if requested).
+    For linear :class:`GaussianField` models the marginal covariance is exact and the
+    scalar fixed point is solved numerically to ``rtol``; for nonlinear
+    :class:`LogGaussianField` models the covariance uses the Gauss–Newton tangent
+    linearization around the MAP estimate ``z_hat``.
 
     * ``by_series=False`` (default): returns a single global ``float`` ``s``
       (``s < 1`` means quoted error bars are conservative/overstated; after rescaling
@@ -4518,106 +4607,28 @@ def error_scale(
     * ``by_series=True``: returns ``dict[series.name, s_b]`` via monotone block
       fixed-point iteration ``beta_b <- N_{b,eff} / (chi_b^2(beta) + gamma_b(beta)/beta_b)``.
     """
-    if dataset is None:
-        raise ValueError("dataset must be provided to error_scale.")
-    ds = _as_dataset(dataset)
-
-    if isinstance(model_or_result, IFTFieldFitResult):
-        fit_res = model_or_result
-        model = fit_res.model
-        field, _, extras = _extract_field_and_extras(model.production)
-        op, _ = _ensure_matching_operator(
-            fit_res.operator,
-            model.cbm,
-            ds,
-            field,
-            q_std=model.q_std,
-            alpha_unit=model.alpha_unit,
-        )
-        eff_offset_mode = fit_res.offset_mode if offset_mode is None else offset_mode
-        global_offset_prior_sd = fit_res.global_offset_prior_sd
-        lab_offset_prior_sd = fit_res.lab_offset_prior_sd
-        eff_inc_init = (
-            fit_res.include_field_initial_cov
-            if include_field_initial_cov is None
-            else bool(include_field_initial_cov)
-        )
-        if prehistory_kernel is not None:
-            eff_root_y0 = _resolve_prehistory_root_y0(
-                model.cbm,
-                model.alpha_unit,
-                prehistory_kernel,
-                omega_bounds=_field_omega_bounds(field.n_grid, field.dt),
-            )
-        elif include_field_initial_cov is False:
-            eff_root_y0 = None
-        elif fit_res.prehistory_root_y0 is not None:
-            eff_root_y0 = fit_res.prehistory_root_y0
-        else:
-            eff_root_y0 = _resolve_effective_prehistory_root_y0(
-                model.cbm,
-                model.alpha_unit,
-                field,
-                prehistory_kernel=fit_res.prehistory_kernel,
-                include_field_initial_cov=eff_inc_init,
-            )
-    elif isinstance(model_or_result, RadiocarbonModel):
-        eff_offset_mode = "hierarchical" if offset_mode is None else offset_mode
-        eff_inc_init = True if include_field_initial_cov is None else bool(include_field_initial_cov)
-        fit_mode: Literal["hierarchical", "none"] = (
-            "none" if eff_offset_mode == "none" else "hierarchical"
-        )
-        fit_res = fit_ift_field(
-            model_or_result,
-            ds,
-            offset_mode=fit_mode,
+    prep = _prepare_fitted_field(
+        model_or_result,
+        dataset,
+        _FieldNuisanceConfig(
+            offset_mode=offset_mode,
             global_offset_prior_sd=global_offset_prior_sd,
             lab_offset_prior_sd=lab_offset_prior_sd,
             prehistory_kernel=prehistory_kernel,
-            include_field_initial_cov=eff_inc_init,
-        )
-        model = fit_res.model
-        op = fit_res.operator
-        eff_root_y0 = fit_res.prehistory_root_y0
-        field, _, extras = _extract_field_and_extras(model.production)
-    else:
-        raise TypeError(
-            f"Expected RadiocarbonModel or IFTFieldFitResult, got {type(model_or_result)!r}."
-        )
-
-    if eff_offset_mode not in ("hierarchical", "flat_per_series", "none"):
-        raise ValueError(
-            "offset_mode must be 'hierarchical', 'flat_per_series', or 'none', "
-            f"got {eff_offset_mode!r}."
-        )
-
-    whiten_mode: Literal["hierarchical", "none"] = (
-        "hierarchical" if eff_offset_mode == "hierarchical" else "none"
+            include_field_initial_cov=include_field_initial_cov,
+            allowed_offset_modes=("hierarchical", "flat_per_series", "none"),
+        ),
     )
-    x_nuis, mu_nuis, _, u_nuis = _build_offset_whitening(
-        ds,
-        op.box_activity_ratios,
-        offset_mode=whiten_mode,
-        global_offset_prior_sd=global_offset_prior_sd,
-        lab_offset_prior_sd=lab_offset_prior_sd,
-        prehistory_root_y0=eff_root_y0,
-        init_state_basis=op.init_state_basis,
-    )
-    nuis_shift = (
-        np.asarray(x_nuis @ mu_nuis, dtype=np.float64) if x_nuis.shape[1] > 0 else 0.0
-    )
-
-    solver = (
-        model.solver
-        if isinstance(model.solver, ExactLinearSolver)
-        else ExactLinearSolver()
-    )
+    model = prep.model
+    ds = prep.ds
+    field, extras, op, solver = prep.field, prep.extras, prep.op, prep.solver
+    eff_offset_mode, u_nuis = prep.offset_mode, prep.u_nuis
     extra_exc = _eval_extra_terms_d14c(
         model.cbm, solver, ds, extras, model.q_std, model.alpha_unit, op.steady_unit_response
     )
-    inv_sig = np.asarray(1.0 / ds.sigma_flat, dtype=np.float64)
+    inv_sig = np.asarray(prep.inv_sig, dtype=np.float64)
     d_obs = np.asarray(ds.d14c_flat, dtype=np.float64)
-    base_pred = np.asarray(op.ss_d14c + extra_exc, dtype=np.float64) + nuis_shift
+    base_pred = np.asarray(op.ss_d14c + extra_exc + prep.nuis_shift, dtype=np.float64)
     x_raw, j_raw = field._linearized_error_scale_inputs(
         op, d_obs, base_pred, inv_sig, q_std=model.q_std
     )
@@ -4659,8 +4670,10 @@ def error_scale(
         if total_sq <= 0.0:
             raise ValueError("error_scale: exact zero residual vector; noise scale undefined.")
 
-        # Solve f(beta) = sum_k [beta * proj_sq_k / (1 + beta * lam_k)^2 + beta * lam_k / (1 + beta * lam_k)]
-        #                 + beta * perp_sq - n_eff = 0 via safeguarded log-beta Newton/bisection.
+        # Reparameterize in ln(beta) = -2 ln(s) so beta > 0 automatically and
+        # f(ln beta) = beta * chi^2(beta) + gamma(beta) - N_eff is smooth with
+        # f(-inf) = -N_eff < 0 and f(+inf) = +inf; safeguarded Newton-bisection
+        # therefore converges globally even when d(f)/d(ln beta) flattens locally.
         def _f_and_df_log_beta(lb: float) -> tuple[float, float]:
             b = math.exp(lb)
             denom = 1.0 + b * lam
@@ -4841,6 +4854,244 @@ class EvidenceGridResult(zdx.Base):
     best_fit: IFTFieldFitResult
 
 
+class _GPSetupConfig(NamedTuple):
+    """Grid, extra-production, offset, and pre-history setup options for GP sweeps."""
+
+    field_kind: Literal["gaussian", "log_gaussian"] = "gaussian"
+    extra_production: ProductionTerm | None = None
+    optimize_spike: bool = False
+    spike_priors: Mapping[str, dist.Distribution | Sequence[float]] | None = None
+    spike_log_fluence_prior: tuple[float, float] = DEFAULT_SPIKE_LOG_FLUENCE_PRIOR
+    cbm_prior_sd: float = 1.0
+    prehistory_kernel: SpectralKernel | tgk.Kernel | None = None
+    include_field_initial_cov: bool = True
+    multi_start: int = 3
+    n_grid: int = 128
+    pad_years: float = 15.0
+    offset_mode: Literal["hierarchical", "none"] = "hierarchical"
+    q_std: float = DEFAULT_Q_STD
+
+
+class _KernelCandidate(NamedTuple):
+    """Compiled spectral kernel builder, hyperprior, initial vector, and cache tag."""
+
+    label: str
+    cache_tag: str
+    build_kernel_fn: Callable[[jax.Array], SpectralKernel]
+    prior_fn: Callable[[jax.Array], jax.Array]
+    phi0: jax.Array
+
+
+class _WhitenedGPBlocks(NamedTuple):
+    """QR-whitened data residual, DCT/grid blocks, and optional dynamic pre-history."""
+
+    x_nuis: jax.Array
+    mu_nuis: jax.Array
+    root_nuis: jax.Array
+    u_nuis: jax.Array
+    log_norm_d: jax.Array
+    half_logdet_nuis: jax.Array
+    x_eff_base: jax.Array
+    w_dct_eff: jax.Array
+    w_grid_eff: jax.Array
+    init_eff: jax.Array | None
+    unit_spike_eff: jax.Array | None
+    pre_resolvents: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None
+
+
+class _PreparedGPSetup(NamedTuple):
+    """Precomputed DCT operator, extra-production state, and whitened GP blocks."""
+
+    cbm: CarbonBoxModel
+    ds: Dataset
+    op: DCTResponseOperator
+    root_y0: jax.Array | None
+    dynamic_prehistory: bool
+    updated_extra: ProductionTerm | None
+    fixed_exc: jax.Array
+    unit_sp_raw: jax.Array | None
+    spike_fluence_init: float
+    spike_log_fluence_prior: tuple[float, float]
+    whitened: _WhitenedGPBlocks
+
+
+def _validate_field_kind(field_kind: str) -> Literal["gaussian", "log_gaussian"]:
+    """Validate ``field_kind`` once at public GP sweep entry points."""
+    if field_kind not in ("gaussian", "log_gaussian"):
+        raise ValueError(
+            f"field_kind must be 'gaussian' or 'log_gaussian', got {field_kind!r}."
+        )
+    return field_kind  # type: ignore[return-value]
+
+
+def _resolve_spike_log_fluence_prior(
+    spike_priors: Mapping[str, Any] | None,
+    spike_log_fluence_prior: tuple[float, float],
+    t_start: float,
+    t_end: float,
+) -> tuple[float, float]:
+    """Resolve effective ``(mean, sd)`` for spike ``log_fluence`` prior."""
+    if (
+        spike_priors is not None
+        and spike_log_fluence_prior == DEFAULT_SPIKE_LOG_FLUENCE_PRIOR
+        and ("fluence" in spike_priors or "log_fluence" in spike_priors)
+    ):
+        sp_means, sp_sds = _parse_spike_priors(spike_priors, t_start, t_end)
+        return float(sp_means[2]), float(sp_sds[2])
+    return float(spike_log_fluence_prior[0]), float(spike_log_fluence_prior[1])
+
+
+def _whiten_gp_operator_blocks(
+    cbm: CarbonBoxModel,
+    ds: Dataset,
+    op: DCTResponseOperator,
+    cfg: _GPSetupConfig,
+    fixed_exc: jax.Array,
+    *,
+    root_y0: jax.Array | None,
+    unit_sp: jax.Array | None = None,
+) -> _WhitenedGPBlocks:
+    """QR-whiten residual, DCT/grid blocks, and optional dynamic pre-history basis."""
+    dynamic_prehistory = (cfg.prehistory_kernel is None) and bool(cfg.include_field_initial_cov)
+    x_nuis, mu_nuis, root_nuis, u_nuis = _build_offset_whitening(
+        ds,
+        op.box_activity_ratios,
+        offset_mode=cfg.offset_mode,
+        global_offset_prior_sd=200.0,
+        lab_offset_prior_sd=1.5,
+        prehistory_root_y0=root_y0,
+        init_state_basis=op.init_state_basis,
+    )
+    inv_sig = 1.0 / ds.sigma_flat
+    log_norm_d = 0.5 * ds.n_obs * math.log(2.0 * math.pi) + jnp.sum(jnp.log(ds.sigma_flat))
+    nuis_shift = x_nuis @ mu_nuis if x_nuis.shape[1] else 0.0
+    x_raw_base = inv_sig * (ds.d14c_flat - op.ss_d14c - fixed_exc - nuis_shift)
+    n_g = op.n_grid
+    n_b = op.init_state_basis.shape[1]
+    need_w_grid = cfg.field_kind == "log_gaussian"
+
+    # Append op.init_state_basis (and any unit-spike column) before QR whitening
+    # against u_nuis: because whiten_qr acts linearly column-by-column, whitening
+    # the (n_obs, n_boxes) initial-state basis once lets every trial kernel form
+    # init_eff @ r_y0 in whitened space so the Woodbury/Gram matrix stays
+    # (n_grid + n_boxes)-dimensional without re-running QR per hyperparameter step.
+    blocks = [inv_sig[:, None] * op.w_dct]
+    if need_w_grid:
+        blocks.append(inv_sig[:, None] * op.w_grid)
+    if dynamic_prehistory:
+        blocks.append(inv_sig[:, None] * op.init_state_basis)
+    if unit_sp is not None:
+        blocks.append((inv_sig * unit_sp)[:, None])
+    x_eff_base, aug_eff, half_logdet_nuis = _whiten_vec_and_mat_qr(
+        x_raw_base,
+        jnp.concatenate(blocks, axis=1),
+        u_nuis,
+    )
+    w_dct_eff = aug_eff[:, :n_g]
+    cursor = n_g
+    if need_w_grid:
+        w_grid_eff = aug_eff[:, cursor : cursor + n_g]
+        cursor += n_g
+    else:
+        w_grid_eff = jnp.zeros((ds.n_obs, 0), dtype=jnp.float64)
+    init_eff: jax.Array | None = None
+    pre_resolvents: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None
+    if dynamic_prehistory:
+        init_eff = aug_eff[:, cursor : cursor + n_b]
+        cursor += n_b
+        omega_bounds = _field_omega_bounds(n_g, op.dt)
+        om_q, dw_q = _spectral_quad_grid(ell_char=0.5, n_quad=128, omega_bounds=omega_bounds)
+        u_r, v_r = _solve_complex_resolvents(
+            cbm.matrix_A(),
+            ALPHA_ATOMS_CM2_S_TO_KG_YR * cbm.production_vector(),
+            om_q,
+        )
+        pre_resolvents = (om_q, dw_q, u_r, v_r)
+    unit_sp_eff = aug_eff[:, cursor] if unit_sp is not None else None
+    return _WhitenedGPBlocks(
+        x_nuis=x_nuis,
+        mu_nuis=mu_nuis,
+        root_nuis=root_nuis,
+        u_nuis=u_nuis,
+        log_norm_d=log_norm_d,
+        half_logdet_nuis=half_logdet_nuis,
+        x_eff_base=x_eff_base,
+        w_dct_eff=w_dct_eff,
+        w_grid_eff=w_grid_eff,
+        init_eff=init_eff,
+        unit_spike_eff=unit_sp_eff,
+        pre_resolvents=pre_resolvents,
+    )
+
+
+def _prepare_gp_kernel_setup(
+    cbm: CarbonBoxModel,
+    ds: Dataset,
+    cfg: _GPSetupConfig,
+) -> _PreparedGPSetup:
+    """Build operator, extra-production response, QR-whitened blocks, and pre-history resolvents."""
+    op = build_dct_response_operator(
+        cbm,
+        ds,
+        n_grid=cfg.n_grid,
+        pad_years=cfg.pad_years,
+        q_std=cfg.q_std,
+    )
+    root_y0 = _resolve_prehistory_root_y0(
+        cbm,
+        ALPHA_ATOMS_CM2_S_TO_KG_YR,
+        cfg.prehistory_kernel,
+        omega_bounds=_field_omega_bounds(op.n_grid, op.dt),
+    )
+    dynamic_prehistory = (cfg.prehistory_kernel is None) and bool(cfg.include_field_initial_cov)
+    eff_fluence_prior = _resolve_spike_log_fluence_prior(
+        cfg.spike_priors,
+        cfg.spike_log_fluence_prior,
+        op.t_start,
+        op.t_end,
+    )
+    if cfg.extra_production is not None:
+        upd_extra, fixed_exc, unit_sp, sp_fl = _preoptimize_extra_production(
+            cbm,
+            ds,
+            cfg.extra_production,
+            op,
+            cfg.offset_mode,
+            cfg.q_std,
+            optimize_spike=cfg.optimize_spike,
+            spike_priors=cfg.spike_priors,
+            prehistory_root_y0=root_y0,
+            include_field_initial_cov=cfg.include_field_initial_cov,
+        )
+    else:
+        upd_extra = None
+        fixed_exc = jnp.zeros((ds.n_obs,), dtype=jnp.float64)
+        unit_sp = None
+        sp_fl = 0.0
+    whitened = _whiten_gp_operator_blocks(
+        cbm,
+        ds,
+        op,
+        cfg,
+        fixed_exc,
+        root_y0=root_y0,
+        unit_sp=unit_sp,
+    )
+    return _PreparedGPSetup(
+        cbm=cbm,
+        ds=ds,
+        op=op,
+        root_y0=root_y0,
+        dynamic_prehistory=dynamic_prehistory,
+        updated_extra=upd_extra,
+        fixed_exc=fixed_exc,
+        unit_sp_raw=unit_sp,
+        spike_fluence_init=sp_fl,
+        spike_log_fluence_prior=eff_fluence_prior,
+        whitened=whitened,
+    )
+
+
 def evidence_grid(
     cbm: CarbonBoxModel,
     dataset: Dataset | TreeRingSeries,
@@ -4858,10 +5109,10 @@ def evidence_grid(
     prehistory_kernel: Any | None = None,
     include_field_initial_cov: bool = True,
 ) -> EvidenceGridResult:
-    """Evaluate the 2D ``(sigma, length_yr)`` log-evidence surface (mirroring ``virgil``).
+    """Evaluate the 2D ``(sigma, length_yr)`` marginal log-evidence surface.
 
     Precomputes :class:`DCTResponseOperator` once and sweeps all ``(len(sigmas), len(lengths_yr))``
-    grid points via ``jax.vmap`` in milliseconds for ``field_kind="gaussian"`` (or warm-started
+    grid points via ``jax.vmap`` for ``field_kind="gaussian"`` (or warm-started
     Levenberg–Marquardt fits for ``field_kind="log_gaussian"``).
     """
     ds = _as_dataset(dataset)
@@ -4871,103 +5122,66 @@ def evidence_grid(
         raise ValueError("sigmas and lengths_yr must be non-empty 1D sequences.")
     _check_positive_concrete("sigmas", sig_arr)
     _check_positive_concrete("lengths_yr", len_arr)
+    field_kind = _validate_field_kind(field_kind)
 
-    op = build_dct_response_operator(
-        cbm, ds, n_grid=n_grid, pad_years=pad_years, q_std=q_std
-    )
+    op = build_dct_response_operator(cbm, ds, n_grid=n_grid, pad_years=pad_years, q_std=q_std)
+    omega_bounds_grid = _field_omega_bounds(op.n_grid, op.dt)
     root_y0 = _resolve_prehistory_root_y0(
-        cbm,
-        ALPHA_ATOMS_CM2_S_TO_KG_YR,
-        prehistory_kernel,
-        omega_bounds=_field_omega_bounds(op.n_grid, op.dt),
+        cbm, ALPHA_ATOMS_CM2_S_TO_KG_YR, prehistory_kernel, omega_bounds=omega_bounds_grid
     )
-    dynamic_prehistory = (prehistory_kernel is None) and bool(include_field_initial_cov)
     solver = ExactLinearSolver()
-    extras = (
-        tuple(
-            (f"production.{n}", p)
-            for n, p in zip(extra_production.names, extra_production.parts)
-        )
-        if isinstance(extra_production, ProductionSum)
-        else ((("production.extra", extra_production),) if extra_production is not None else ())
-    )
-    extra_exc = _eval_extra_terms_d14c(
-        cbm, solver, ds, extras, q_std, ALPHA_ATOMS_CM2_S_TO_KG_YR, op.steady_unit_response
-    )
-    x_nuis, mu_nuis, _, u_nuis = _build_offset_whitening(
-        ds,
-        op.box_activity_ratios,
-        offset_mode=offset_mode,
-        global_offset_prior_sd=200.0,
-        lab_offset_prior_sd=1.5,
-        prehistory_root_y0=root_y0,
-        init_state_basis=op.init_state_basis,
-    )
-    inv_sig = 1.0 / ds.sigma_flat
-    log_norm_d = 0.5 * ds.n_obs * math.log(2.0 * math.pi) + jnp.sum(jnp.log(ds.sigma_flat))
-    nuis_shift = x_nuis @ mu_nuis if x_nuis.shape[1] else 0.0
 
     if field_kind == "gaussian":
         zm = False if zero_mode is None else bool(zero_mode)
-        x_raw = inv_sig * (ds.d14c_flat - op.ss_d14c - extra_exc - nuis_shift)
-        w_dct_scaled = inv_sig[:, None] * op.w_dct
-        if dynamic_prehistory:
-            init_scaled = inv_sig[:, None] * op.init_state_basis
-            x_eff, aug_eff, half_logdet_nuis = _whiten_vec_and_mat_qr(
-                x_raw, jnp.concatenate([w_dct_scaled, init_scaled], axis=1), u_nuis
+        dynamic_prehistory = (prehistory_kernel is None) and bool(include_field_initial_cov)
+        if extra_production is None:
+            fixed_exc = jnp.zeros((ds.n_obs,), dtype=jnp.float64)
+        else:
+            extras = (
+                tuple(
+                    (f"production.{n}", p)
+                    for n, p in zip(extra_production.names, extra_production.parts)
+                )
+                if isinstance(extra_production, ProductionSum)
+                else (("production.extra", extra_production),)
             )
-            w_dct_eff = aug_eff[:, : op.n_grid]
-            init_eff = aug_eff[:, op.n_grid :]
-            omega_bounds_grid = _field_omega_bounds(op.n_grid, op.dt)
-            omegas_q, dw_q = _spectral_quad_grid(
-                0.5, n_quad=128, omega_bounds=omega_bounds_grid
+            fixed_exc = _eval_extra_terms_d14c(
+                cbm, solver, ds, extras, q_std, ALPHA_ATOMS_CM2_S_TO_KG_YR, op.steady_unit_response
             )
-            u_res, v_res = _solve_complex_resolvents(
-                cbm.matrix_A(),
-                ALPHA_ATOMS_CM2_S_TO_KG_YR * cbm.production_vector(),
-                omegas_q,
-            )
+        cfg = _GPSetupConfig(
+            field_kind="gaussian",
+            prehistory_kernel=prehistory_kernel,
+            include_field_initial_cov=include_field_initial_cov,
+            offset_mode=offset_mode,
+            q_std=q_std,
+        )
+        whitened = _whiten_gp_operator_blocks(cbm, ds, op, cfg, fixed_exc, root_y0=root_y0)
 
-            @jax.jit
-            def _eval_grid_linear_dyn(s_vec: jax.Array, l_vec: jax.Array) -> jax.Array:
-                def _one(s_val: jax.Array, l_val: jax.Array) -> jax.Array:
-                    spec = field_spectrum(op.n_grid, op.dt, s_val, l_val, order, zero_mode=zm)
-                    kern_ij = MaternSpectrum(sigma=s_val, length_yr=l_val, order=order, zero_mode=zm)
+        @jax.jit
+        def _eval_grid_linear(s_vec: jax.Array, l_vec: jax.Array) -> jax.Array:
+            def _one(s_val: jax.Array, l_val: jax.Array) -> jax.Array:
+                spec = field_spectrum(op.n_grid, op.dt, s_val, l_val, order, zero_mode=zm)
+                j_eff = whitened.w_dct_eff * _safe_sqrt(spec)[None, :]
+                if dynamic_prehistory:
+                    assert whitened.init_eff is not None and whitened.pre_resolvents is not None
+                    omegas_q, dw_q, u_res, v_res = whitened.pre_resolvents
+                    kern_ij = MaternSpectrum(
+                        sigma=s_val, length_yr=l_val, order=order, zero_mode=zm
+                    )
                     qw = _spectral_kernel_quad_weights(
                         kern_ij, omegas_q, dw_q, omega_bounds=omega_bounds_grid
                     )
                     sig_y0 = (u_res * qw[None, :]) @ u_res.T + (v_res * qw[None, :]) @ v_res.T
                     r_y0 = _safe_psd_root(0.5 * (sig_y0 + sig_y0.T), jitter=1e-13)
-                    j_eff = jnp.concatenate(
-                        [w_dct_eff * _safe_sqrt(spec)[None, :], init_eff @ r_y0], axis=1
-                    )
-                    ln_z, _ = _exact_linear_evidence_core(
-                        x_eff, j_eff, log_norm_d, half_logdet_nuis
-                    )
-                    return ln_z
+                    j_eff = jnp.concatenate([j_eff, whitened.init_eff @ r_y0], axis=1)
+                return _exact_linear_evidence_core(
+                    whitened.x_eff_base, j_eff, whitened.log_norm_d, whitened.half_logdet_nuis
+                )[0]
 
-                return jax.vmap(lambda s_v: jax.vmap(lambda l_v: _one(s_v, l_v))(l_vec))(s_vec)
+            return jax.vmap(lambda s_v: jax.vmap(lambda l_v: _one(s_v, l_v))(l_vec))(s_vec)
 
-            grid_lnz = _eval_grid_linear_dyn(sig_arr, len_arr)
-        else:
-            x_eff, w_dct_eff, half_logdet_nuis = _whiten_vec_and_mat_qr(
-                x_raw, w_dct_scaled, u_nuis
-            )
-
-            @jax.jit
-            def _eval_grid_linear(s_vec: jax.Array, l_vec: jax.Array) -> jax.Array:
-                def _one(s_val: jax.Array, l_val: jax.Array) -> jax.Array:
-                    spec = field_spectrum(op.n_grid, op.dt, s_val, l_val, order, zero_mode=zm)
-                    j_eff = w_dct_eff * _safe_sqrt(spec)[None, :]
-                    ln_z, _ = _exact_linear_evidence_core(
-                        x_eff, j_eff, log_norm_d, half_logdet_nuis
-                    )
-                    return ln_z
-
-                return jax.vmap(lambda s_v: jax.vmap(lambda l_v: _one(s_v, l_v))(l_vec))(s_vec)
-
-            grid_lnz = _eval_grid_linear(sig_arr, len_arr)
-    elif field_kind == "log_gaussian":
+        grid_lnz = _eval_grid_linear(sig_arr, len_arr)
+    else:
         zm = True if zero_mode is None else bool(zero_mode)
         rows_out: list[jax.Array] = []
         z_warm = jnp.zeros((op.n_grid,), dtype=jnp.float64)
@@ -5000,10 +5214,6 @@ def evidence_grid(
                 row_vals.append(res_ij.log_evidence)
             rows_out.append(jnp.stack(row_vals, axis=0))
         grid_lnz = jnp.stack(rows_out, axis=0)
-    else:
-        raise ValueError(
-            f"field_kind must be 'gaussian' or 'log_gaussian', got {field_kind!r}."
-        )
 
     flat_idx = int(jnp.argmax(grid_lnz))
     i_best, j_best = divmod(flat_idx, int(len_arr.shape[0]))
@@ -6095,16 +6305,9 @@ def _init_cbm_kernel_starts(
     opt_full_spike = bool(has_spike and spec.optimize_spike)
 
     sp_means, sp_sds = _parse_spike_priors(spec.spike_priors, t0, t1)
-    eff_fl_mu, eff_fl_sd = (
-        float(spec.spike_log_fluence_prior[0]),
-        float(spec.spike_log_fluence_prior[1]),
+    eff_fl_mu, eff_fl_sd = _resolve_spike_log_fluence_prior(
+        spec.spike_priors, spec.spike_log_fluence_prior, t0, t1
     )
-    if (
-        spec.spike_priors is not None
-        and spec.spike_log_fluence_prior == DEFAULT_SPIKE_LOG_FLUENCE_PRIOR
-        and ("fluence" in spec.spike_priors or "log_fluence" in spec.spike_priors)
-    ):
-        eff_fl_mu, eff_fl_sd = float(sp_means[2]), float(sp_sds[2])
 
     a0 = jnp.asarray(
         spec.cbm.alpha if alpha_init is None else alpha_init, dtype=jnp.float64
@@ -6591,7 +6794,108 @@ def _optimize_single_kernel_with_cbm(
     )
 
 
-def optimize_gp_kernel(  # shape-exempt(carbon): public kernel optimizer adding optimize_cbm and cbm_prior_sd keyword options
+def _resolve_subspace_cbm(
+    cbm: CarbonBoxModel,
+    cfg: _GPSetupConfig,
+    *,
+    optimize_cbm: bool,
+) -> SubspaceCBM | None:
+    """Validate ``optimize_cbm`` options and return narrowed ``SubspaceCBM`` or ``None``."""
+    if not optimize_cbm:
+        return None
+    _check_positive_concrete("cbm_prior_sd", cfg.cbm_prior_sd)
+    if not isinstance(cbm, SubspaceCBM):
+        return None
+    if cfg.field_kind != "gaussian":
+        raise NotImplementedError(
+            "optimize_cbm=True is currently supported for field_kind='gaussian'."
+        )
+    return cbm
+
+
+def _build_cbm_opt_spec(
+    cbm: SubspaceCBM,
+    ds: Dataset,
+    cfg: _GPSetupConfig,
+    candidate: _KernelCandidate,
+    rng_key: jax.Array,
+) -> tuple[_CBMKernelOptSpec, LinearizedDCTOperator]:
+    """Build linearized DCT operator and problem spec for joint CBM + kernel optimization."""
+    lin_op0 = build_linearized_dct_operator(
+        cbm,
+        ds,
+        pad_years=cfg.pad_years,
+        n_grid=cfg.n_grid,
+        q_std=cfg.q_std,
+    )
+    spec = _CBMKernelOptSpec(
+        label=candidate.label,
+        build_kernel_fn=candidate.build_kernel_fn,
+        prior_fn=candidate.prior_fn,
+        phi0=candidate.phi0,
+        cbm=cbm,
+        ds=ds,
+        extra_production=cfg.extra_production,
+        optimize_spike=cfg.optimize_spike,
+        spike_priors=cfg.spike_priors,
+        spike_log_fluence_prior=cfg.spike_log_fluence_prior,
+        cbm_prior_sd=float(cfg.cbm_prior_sd),
+        offset_mode=cfg.offset_mode,
+        multi_start=cfg.multi_start,
+        q_std=cfg.q_std,
+        rng_key=rng_key,
+        prehistory_kernel=cfg.prehistory_kernel,
+        include_field_initial_cov=bool(cfg.include_field_initial_cov),
+    )
+    return spec, lin_op0
+
+
+def _run_precomputed_kernel_opt(
+    setup: _PreparedGPSetup,
+    cfg: _GPSetupConfig,
+    candidate: _KernelCandidate,
+    rng_key: jax.Array,
+) -> OptimizedKernelResult:
+    """Delegate a prepared GP setup and compiled kernel candidate to the precomputed optimizer."""
+    w = setup.whitened
+    return _optimize_single_kernel_precomputed(
+        label=candidate.label,
+        cache_tag=candidate.cache_tag,
+        build_kernel_fn=candidate.build_kernel_fn,
+        prior_fn=candidate.prior_fn,
+        phi0=candidate.phi0,
+        cbm=setup.cbm,
+        ds=setup.ds,
+        op=setup.op,
+        x_eff_base=w.x_eff_base,
+        w_dct_eff=w.w_dct_eff,
+        w_grid_eff=w.w_grid_eff,
+        unit_spike_eff=w.unit_spike_eff,
+        fixed_exc=setup.fixed_exc,
+        unit_sp_raw=setup.unit_sp_raw,
+        x_nuis=w.x_nuis,
+        mu_nuis=w.mu_nuis,
+        root_nuis=w.root_nuis,
+        u_nuis=w.u_nuis,
+        spike_fluence_init=setup.spike_fluence_init,
+        spike_log_fluence_prior=setup.spike_log_fluence_prior,
+        updated_extra=setup.updated_extra,
+        log_norm_d=w.log_norm_d,
+        half_logdet_nuis=w.half_logdet_nuis,
+        field_kind=cfg.field_kind,
+        offset_mode=cfg.offset_mode,
+        multi_start=cfg.multi_start,
+        q_std=cfg.q_std,
+        rng_key=rng_key,
+        prehistory_root_y0=setup.root_y0,
+        prehistory_kernel=cfg.prehistory_kernel,
+        include_field_initial_cov=cfg.include_field_initial_cov,
+        init_eff=w.init_eff,
+        pre_resolvents=w.pre_resolvents,
+    )
+
+
+def optimize_gp_kernel(
     cbm: CarbonBoxModel,
     dataset: Dataset | TreeRingSeries,
     kernel: str | SpectralKernel = "matern32",
@@ -6632,168 +6936,45 @@ def optimize_gp_kernel(  # shape-exempt(carbon): public kernel optimizer adding 
     """
     ds = _as_dataset(dataset)
     key = jax.random.PRNGKey(0) if rng_key is None else rng_key
-    zm = field_kind == "log_gaussian"
+    zm = _validate_field_kind(field_kind) == "log_gaussian"
     build_fn, prior_fn, _, phi0, cache_tag = _kernel_builders_from_spec(
         kernel, zero_mode=zm, hyperprior_override=hyperprior
     )
     label = kernel if isinstance(kernel, str) else type(kernel).__name__
-
-    if optimize_cbm:
-        _check_positive_concrete("cbm_prior_sd", cbm_prior_sd)
-        if not isinstance(cbm, SubspaceCBM):
-            warnings.warn(
-                "optimize_cbm=True requires a SubspaceCBM; proceeding with fixed CBM.",
-                UserWarning,
-                stacklevel=2,
-            )
-        else:
-            if field_kind != "gaussian":
-                raise NotImplementedError(
-                    "optimize_cbm=True is currently supported for field_kind='gaussian'."
-                )
-            lin_op0 = build_linearized_dct_operator(
-                cbm, ds, pad_years=pad_years, n_grid=n_grid, q_std=q_std
-            )
-            spec_opt = _CBMKernelOptSpec(
-                label=label,
-                build_kernel_fn=build_fn,
-                prior_fn=prior_fn,
-                phi0=phi0,
-                cbm=cbm,
-                ds=ds,
-                extra_production=extra_production,
-                optimize_spike=optimize_spike,
-                spike_priors=spike_priors,
-                spike_log_fluence_prior=spike_log_fluence_prior,
-                cbm_prior_sd=float(cbm_prior_sd),
-                offset_mode=offset_mode,
-                multi_start=multi_start,
-                q_std=q_std,
-                rng_key=key,
-                prehistory_kernel=prehistory_kernel,
-                include_field_initial_cov=bool(include_field_initial_cov),
-            )
-            return _optimize_single_kernel_with_cbm(spec_opt, lin_op0)
-
-    op = build_dct_response_operator(
-        cbm, ds, n_grid=n_grid, pad_years=pad_years, q_std=q_std
-    )
-    root_y0 = _resolve_prehistory_root_y0(
-        cbm,
-        ALPHA_ATOMS_CM2_S_TO_KG_YR,
-        prehistory_kernel,
-        omega_bounds=_field_omega_bounds(op.n_grid, op.dt),
-    )
-    dynamic_prehistory = (prehistory_kernel is None) and bool(include_field_initial_cov)
-    eff_fluence_prior = spike_log_fluence_prior
-    if (
-        spike_priors is not None
-        and spike_log_fluence_prior == DEFAULT_SPIKE_LOG_FLUENCE_PRIOR
-        and ("fluence" in spike_priors or "log_fluence" in spike_priors)
-    ):
-        sp_m, sp_s = _parse_spike_priors(spike_priors, op.t_start, op.t_end)
-        eff_fluence_prior = (float(sp_m[2]), float(sp_s[2]))
-
-    if extra_production is not None:
-        upd_extra, fixed_exc, unit_sp, sp_fl = _preoptimize_extra_production(
-            cbm,
-            ds,
-            extra_production,
-            op,
-            offset_mode,
-            q_std,
-            optimize_spike=optimize_spike,
-            spike_priors=spike_priors,
-            prehistory_root_y0=root_y0,
-            include_field_initial_cov=include_field_initial_cov,
-        )
-    else:
-        upd_extra = None
-        fixed_exc = jnp.zeros((ds.n_obs,), dtype=jnp.float64)
-        unit_sp = None
-        sp_fl = 0.0
-
-    x_nuis, mu_nuis, root_nuis, u_nuis = _build_offset_whitening(
-        ds,
-        op.box_activity_ratios,
-        offset_mode=offset_mode,
-        global_offset_prior_sd=200.0,
-        lab_offset_prior_sd=1.5,
-        prehistory_root_y0=root_y0,
-        init_state_basis=op.init_state_basis,
-    )
-    inv_sig = 1.0 / ds.sigma_flat
-    log_norm_d = 0.5 * ds.n_obs * math.log(2.0 * math.pi) + jnp.sum(jnp.log(ds.sigma_flat))
-    nuis_shift = x_nuis @ mu_nuis if x_nuis.shape[1] else 0.0
-    x_raw_base = inv_sig * (ds.d14c_flat - op.ss_d14c - fixed_exc - nuis_shift)
-    w_dct_scaled = inv_sig[:, None] * op.w_dct
-    w_grid_scaled = inv_sig[:, None] * op.w_grid
-    n_g = op.n_grid
-    n_b = op.init_state_basis.shape[1]
-
-    blocks_to_whiten = [w_dct_scaled, w_grid_scaled]
-    if dynamic_prehistory:
-        blocks_to_whiten.append(inv_sig[:, None] * op.init_state_basis)
-    if unit_sp is not None:
-        blocks_to_whiten.append((inv_sig * unit_sp)[:, None])
-    aug_mat = jnp.concatenate(blocks_to_whiten, axis=1)
-    x_eff_base, aug_eff, half_logdet_nuis = _whiten_vec_and_mat_qr(
-        x_raw_base, aug_mat, u_nuis
-    )
-    w_dct_eff = aug_eff[:, :n_g]
-    w_grid_eff = aug_eff[:, n_g : 2 * n_g]
-    cursor_eff = 2 * n_g
-    init_eff: jax.Array | None = None
-    pre_resolvents: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None
-    if dynamic_prehistory:
-        init_eff = aug_eff[:, cursor_eff : cursor_eff + n_b]
-        cursor_eff += n_b
-        om_q, dw_q = _spectral_quad_grid(
-            0.5, n_quad=128, omega_bounds=_field_omega_bounds(n_g, op.dt)
-        )
-        u_r, v_r = _solve_complex_resolvents(
-            cbm.matrix_A(),
-            ALPHA_ATOMS_CM2_S_TO_KG_YR * cbm.production_vector(),
-            om_q,
-        )
-        pre_resolvents = (om_q, dw_q, u_r, v_r)
-    unit_sp_eff: jax.Array | None = aug_eff[:, cursor_eff] if unit_sp is not None else None
-
-    return _optimize_single_kernel_precomputed(
+    candidate = _KernelCandidate(
         label=label,
         cache_tag=cache_tag,
         build_kernel_fn=build_fn,
         prior_fn=prior_fn,
         phi0=phi0,
-        cbm=cbm,
-        ds=ds,
-        op=op,
-        x_eff_base=x_eff_base,
-        w_dct_eff=w_dct_eff,
-        w_grid_eff=w_grid_eff,
-        unit_spike_eff=unit_sp_eff,
-        fixed_exc=fixed_exc,
-        unit_sp_raw=unit_sp,
-        x_nuis=x_nuis,
-        mu_nuis=mu_nuis,
-        root_nuis=root_nuis,
-        u_nuis=u_nuis,
-        spike_fluence_init=sp_fl,
-        spike_log_fluence_prior=eff_fluence_prior,
-        updated_extra=upd_extra,
-        log_norm_d=log_norm_d,
-        half_logdet_nuis=half_logdet_nuis,
-        field_kind=field_kind,
-        offset_mode=offset_mode,
-        multi_start=multi_start,
-        q_std=q_std,
-        rng_key=key,
-        prehistory_root_y0=root_y0,
-        prehistory_kernel=prehistory_kernel,
-        include_field_initial_cov=include_field_initial_cov,
-        init_eff=init_eff,
-        pre_resolvents=pre_resolvents,
     )
+    cfg = _GPSetupConfig(
+        field_kind=field_kind,
+        extra_production=extra_production,
+        optimize_spike=optimize_spike,
+        spike_priors=spike_priors,
+        spike_log_fluence_prior=spike_log_fluence_prior,
+        cbm_prior_sd=cbm_prior_sd,
+        prehistory_kernel=prehistory_kernel,
+        include_field_initial_cov=bool(include_field_initial_cov),
+        multi_start=multi_start,
+        n_grid=n_grid,
+        pad_years=pad_years,
+        offset_mode=offset_mode,
+        q_std=q_std,
+    )
+    sub_cbm = _resolve_subspace_cbm(cbm, cfg, optimize_cbm=optimize_cbm)
+    if sub_cbm is not None:
+        spec_opt, lin_op0 = _build_cbm_opt_spec(sub_cbm, ds, cfg, candidate, key)
+        return _optimize_single_kernel_with_cbm(spec_opt, lin_op0)
+    if optimize_cbm:
+        warnings.warn(
+            "optimize_cbm=True requires a SubspaceCBM; proceeding with fixed CBM.",
+            UserWarning,
+            stacklevel=2,
+        )
+    setup = _prepare_gp_kernel_setup(cbm, ds, cfg)
+    return _run_precomputed_kernel_opt(setup, cfg, candidate, key)
 
 
 class KernelSelectionResult(zdx.Base):
@@ -6910,7 +7091,7 @@ def _select_gp_kernels_with_cbm(
     return results, lin_op_shared.t_grid, subkeys[-1]
 
 
-def select_gp_kernel(  # shape-exempt(carbon): public kernel selector adding optimize_cbm and cbm_prior_sd keyword options
+def select_gp_kernel(
     cbm: CarbonBoxModel,
     dataset: Dataset | TreeRingSeries,
     candidates: Sequence[str | SpectralKernel] | Mapping[str, str | SpectralKernel] | None = None,
@@ -6939,7 +7120,7 @@ def select_gp_kernel(  # shape-exempt(carbon): public kernel selector adding opt
     By default compares all eight canonical IFT / GP spectral families:
     ``("matern12", "matern32", "matern52", "squared_exp", "continuous_matern",
     "sho_solar", "matern32_plus_solar", "correlated_field")``, sharing a single precomputed
-    :class:`DCTResponseOperator` so all eight models optimize in well under ``1 s``.
+    :class:`DCTResponseOperator` across all candidate models without recomputing response matrices.
     When ``optimize_spike=True`` and ``extra_production`` contains a :class:`MiyakeSpike`,
     first profiles ``(t_start, duration, fluence)`` on top of a marginalized reference
     :class:`GaussianField` using ``spike_priors`` before ranking all candidate kernels.
@@ -6950,7 +7131,7 @@ def select_gp_kernel(  # shape-exempt(carbon): public kernel selector adding opt
     """
     ds = _as_dataset(dataset)
     key = jax.random.PRNGKey(0) if rng_key is None else rng_key
-    zm = field_kind == "log_gaussian"
+    zm = _validate_field_kind(field_kind) == "log_gaussian"
 
     if candidates is None:
         cand_items: list[tuple[str, str | SpectralKernel]] = [
@@ -6965,142 +7146,49 @@ def select_gp_kernel(  # shape-exempt(carbon): public kernel selector adding opt
     if not cand_items:
         raise ValueError("candidates must contain at least one kernel.")
 
-    use_cbm_opt = False
-    if optimize_cbm:
-        _check_positive_concrete("cbm_prior_sd", cbm_prior_sd)
-        if not isinstance(cbm, SubspaceCBM):
+    cfg = _GPSetupConfig(
+        field_kind=field_kind,
+        extra_production=extra_production,
+        optimize_spike=optimize_spike,
+        spike_priors=spike_priors,
+        spike_log_fluence_prior=spike_log_fluence_prior,
+        cbm_prior_sd=cbm_prior_sd,
+        prehistory_kernel=prehistory_kernel,
+        include_field_initial_cov=bool(include_field_initial_cov),
+        multi_start=multi_start,
+        n_grid=n_grid,
+        pad_years=pad_years,
+        offset_mode=offset_mode,
+        q_std=q_std,
+    )
+    sub_cbm = _resolve_subspace_cbm(cbm, cfg, optimize_cbm=optimize_cbm)
+    if sub_cbm is not None:
+        ref_build, ref_prior, _, ref_phi0, ref_tag = _kernel_builders_from_spec(
+            "matern32", zero_mode=False
+        )
+        ref_candidate = _KernelCandidate(
+            label="_ref_matern32",
+            cache_tag=ref_tag,
+            build_kernel_fn=ref_build,
+            prior_fn=ref_prior,
+            phi0=ref_phi0,
+        )
+        base_spec, lin_op0 = _build_cbm_opt_spec(sub_cbm, ds, cfg, ref_candidate, key)
+        results, t_grid_out, sample_key = _select_gp_kernels_with_cbm(
+            cand_items, base_spec, lin_op0, hyperprior, hyperpriors
+        )
+    else:
+        if optimize_cbm:
             warnings.warn(
                 "optimize_cbm=True requires a SubspaceCBM; proceeding with fixed CBM.",
                 UserWarning,
                 stacklevel=2,
             )
-        else:
-            if field_kind != "gaussian":
-                raise NotImplementedError(
-                    "optimize_cbm=True is currently supported for field_kind='gaussian'."
-                )
-            use_cbm_opt = True
-
-    results: list[OptimizedKernelResult] = []
-
-    if use_cbm_opt:
-        assert isinstance(cbm, SubspaceCBM)
-        lin_op0 = build_linearized_dct_operator(
-            cbm, ds, pad_years=pad_years, n_grid=n_grid, q_std=q_std
-        )
-        ref_build, ref_prior, _, ref_phi0, _ = _kernel_builders_from_spec(
-            "matern32", zero_mode=False
-        )
-        base_spec = _CBMKernelOptSpec(
-            label="_ref_matern32",
-            build_kernel_fn=ref_build,
-            prior_fn=ref_prior,
-            phi0=ref_phi0,
-            cbm=cbm,
-            ds=ds,
-            extra_production=extra_production,
-            optimize_spike=optimize_spike,
-            spike_priors=spike_priors,
-            spike_log_fluence_prior=spike_log_fluence_prior,
-            cbm_prior_sd=float(cbm_prior_sd),
-            offset_mode=offset_mode,
-            multi_start=multi_start,
-            q_std=q_std,
-            rng_key=key,
-            prehistory_kernel=prehistory_kernel,
-            include_field_initial_cov=bool(include_field_initial_cov),
-        )
-        results, t_grid_out, sample_key = _select_gp_kernels_with_cbm(
-            cand_items, base_spec, lin_op0, hyperprior, hyperpriors
-        )
-    else:
         subkeys = jax.random.split(key, len(cand_items) + 1)
         sample_key = subkeys[-1]
-        op = build_dct_response_operator(
-            cbm, ds, n_grid=n_grid, pad_years=pad_years, q_std=q_std
-        )
-        t_grid_out = op.t_grid
-        root_y0 = _resolve_prehistory_root_y0(
-            cbm,
-            ALPHA_ATOMS_CM2_S_TO_KG_YR,
-            prehistory_kernel,
-            omega_bounds=_field_omega_bounds(op.n_grid, op.dt),
-        )
-        dynamic_prehistory = (prehistory_kernel is None) and bool(include_field_initial_cov)
-        eff_fluence_prior = spike_log_fluence_prior
-        if (
-            spike_priors is not None
-            and spike_log_fluence_prior == DEFAULT_SPIKE_LOG_FLUENCE_PRIOR
-            and ("fluence" in spike_priors or "log_fluence" in spike_priors)
-        ):
-            sp_m, sp_s = _parse_spike_priors(spike_priors, op.t_start, op.t_end)
-            eff_fluence_prior = (float(sp_m[2]), float(sp_s[2]))
-
-        if extra_production is not None:
-            upd_extra, fixed_exc, unit_sp, sp_fl = _preoptimize_extra_production(
-                cbm,
-                ds,
-                extra_production,
-                op,
-                offset_mode,
-                q_std,
-                optimize_spike=optimize_spike,
-                spike_priors=spike_priors,
-                prehistory_root_y0=root_y0,
-                include_field_initial_cov=include_field_initial_cov,
-            )
-        else:
-            upd_extra = None
-            fixed_exc = jnp.zeros((ds.n_obs,), dtype=jnp.float64)
-            unit_sp = None
-            sp_fl = 0.0
-
-        x_nuis, mu_nuis, root_nuis, u_nuis = _build_offset_whitening(
-            ds,
-            op.box_activity_ratios,
-            offset_mode=offset_mode,
-            global_offset_prior_sd=200.0,
-            lab_offset_prior_sd=1.5,
-            prehistory_root_y0=root_y0,
-            init_state_basis=op.init_state_basis,
-        )
-        inv_sig = 1.0 / ds.sigma_flat
-        log_norm_d = 0.5 * ds.n_obs * math.log(2.0 * math.pi) + jnp.sum(jnp.log(ds.sigma_flat))
-        nuis_shift = x_nuis @ mu_nuis if x_nuis.shape[1] else 0.0
-        x_raw_base = inv_sig * (ds.d14c_flat - op.ss_d14c - fixed_exc - nuis_shift)
-        w_dct_scaled = inv_sig[:, None] * op.w_dct
-        w_grid_scaled = inv_sig[:, None] * op.w_grid
-        n_g = op.n_grid
-        n_b = op.init_state_basis.shape[1]
-
-        blocks_to_whiten = [w_dct_scaled, w_grid_scaled]
-        if dynamic_prehistory:
-            blocks_to_whiten.append(inv_sig[:, None] * op.init_state_basis)
-        if unit_sp is not None:
-            blocks_to_whiten.append((inv_sig * unit_sp)[:, None])
-        aug_mat = jnp.concatenate(blocks_to_whiten, axis=1)
-        x_eff_base, aug_eff, half_logdet_nuis = _whiten_vec_and_mat_qr(
-            x_raw_base, aug_mat, u_nuis
-        )
-        w_dct_eff = aug_eff[:, :n_g]
-        w_grid_eff = aug_eff[:, n_g : 2 * n_g]
-        cursor_eff = 2 * n_g
-        init_eff: jax.Array | None = None
-        pre_resolvents: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None
-        if dynamic_prehistory:
-            init_eff = aug_eff[:, cursor_eff : cursor_eff + n_b]
-            cursor_eff += n_b
-            om_q, dw_q = _spectral_quad_grid(
-                0.5, n_quad=128, omega_bounds=_field_omega_bounds(n_g, op.dt)
-            )
-            u_r, v_r = _solve_complex_resolvents(
-                cbm.matrix_A(),
-                ALPHA_ATOMS_CM2_S_TO_KG_YR * cbm.production_vector(),
-                om_q,
-            )
-            pre_resolvents = (om_q, dw_q, u_r, v_r)
-        unit_sp_eff: jax.Array | None = aug_eff[:, cursor_eff] if unit_sp is not None else None
-
+        setup = _prepare_gp_kernel_setup(cbm, ds, cfg)
+        t_grid_out = setup.op.t_grid
+        results = []
         for idx, (label, spec_item) in enumerate(cand_items):
             hp_override = (
                 hyperpriors[label]
@@ -7115,43 +7203,14 @@ def select_gp_kernel(  # shape-exempt(carbon): public kernel selector adding opt
                 raise TypeError(
                     f"Candidate {label!r} must be a str or SpectralKernel, got {type(spec_item)!r}."
                 ) from exc
-
-            res_k = _optimize_single_kernel_precomputed(
+            cand = _KernelCandidate(
                 label=label,
                 cache_tag=cache_tag,
                 build_kernel_fn=build_fn,
                 prior_fn=prior_fn,
                 phi0=phi0,
-                cbm=cbm,
-                ds=ds,
-                op=op,
-                x_eff_base=x_eff_base,
-                w_dct_eff=w_dct_eff,
-                w_grid_eff=w_grid_eff,
-                unit_spike_eff=unit_sp_eff,
-                fixed_exc=fixed_exc,
-                unit_sp_raw=unit_sp,
-                x_nuis=x_nuis,
-                mu_nuis=mu_nuis,
-                root_nuis=root_nuis,
-                u_nuis=u_nuis,
-                spike_fluence_init=sp_fl,
-                spike_log_fluence_prior=eff_fluence_prior,
-                updated_extra=upd_extra,
-                log_norm_d=log_norm_d,
-                half_logdet_nuis=half_logdet_nuis,
-                field_kind=field_kind,
-                offset_mode=offset_mode,
-                multi_start=multi_start,
-                q_std=q_std,
-                rng_key=subkeys[idx],
-                prehistory_root_y0=root_y0,
-                prehistory_kernel=prehistory_kernel,
-                include_field_initial_cov=include_field_initial_cov,
-                init_eff=init_eff,
-                pre_resolvents=pre_resolvents,
             )
-            results.append(res_k)
+            results.append(_run_precomputed_kernel_opt(setup, cfg, cand, subkeys[idx]))
 
     ranked = tuple(
         sorted(
