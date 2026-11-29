@@ -178,19 +178,36 @@ def test_precondition_nuts_mass_matrix_asymmetric_dense_and_diag() -> None:
     """_precondition_nuts_mass_matrix rescales cov_u to z-space and clips eigenspectrum."""
     cov_u = jnp.array([[0.36, -0.18], [-0.18, 25.0]], dtype=jnp.float64)
     prior_sds = jnp.array([0.5, 2.0], dtype=jnp.float64)
+    expected_z = np.array([[1.44, -0.18], [-0.18, 6.25]], dtype=np.float64)
 
     l_z, inv_dense = tts._precondition_nuts_mass_matrix(cov_u, prior_sds, dense_mass=True)
     assert l_z is not None and inv_dense is not None
     mat = np.asarray(inv_dense[("z",)])
+    assert np.allclose(mat, expected_z, rtol=1e-12, atol=1e-12)
     assert np.allclose(mat, np.asarray(l_z @ l_z.T), rtol=1e-12, atol=1e-12)
-    evals = np.linalg.eigvalsh(mat)
-    assert np.all(evals >= 1e-6 - 1e-12)
-    assert np.all(evals <= 10.0 + 1e-12)
 
     # Diagonal mode returns 1D diagonal of the exact same regularized z-space covariance
     _, inv_diag = tts._precondition_nuts_mass_matrix(cov_u, prior_sds, dense_mass=False)
     assert inv_diag is not None
-    assert np.allclose(np.asarray(inv_diag[("z",)]), np.diag(mat), rtol=1e-12, atol=1e-12)
+    assert np.allclose(np.asarray(inv_diag[("z",)]), np.diag(expected_z), rtol=1e-12, atol=1e-12)
+
+    # Matrix whose z-space eigenvalues (1e-9, 50.0) cross both 1e-6 and 10.0 clip bounds
+    c, s = math.cos(0.6), math.sin(0.6)
+    q_rot = np.array([[c, -s], [s, c]], dtype=np.float64)
+    cov_z_extreme = q_rot @ np.diag([1e-9, 50.0]) @ q_rot.T
+    cov_u_extreme = jnp.asarray(
+        cov_z_extreme * np.outer(np.asarray(prior_sds), np.asarray(prior_sds)),
+        dtype=jnp.float64,
+    )
+    l_z_clip, inv_clip = tts._precondition_nuts_mass_matrix(
+        cov_u_extreme, prior_sds, dense_mass=True
+    )
+    assert l_z_clip is not None and inv_clip is not None
+    expected_clip = q_rot @ np.diag([1e-6, 10.0]) @ q_rot.T
+    mat_clip = np.asarray(inv_clip[("z",)])
+    assert np.allclose(mat_clip, expected_clip, rtol=1e-10, atol=1e-12)
+    assert np.allclose(np.linalg.eigvalsh(mat_clip), [1e-6, 10.0], rtol=1e-10, atol=1e-12)
+    assert np.allclose(mat_clip, np.asarray(l_z_clip @ l_z_clip.T), rtol=1e-10, atol=1e-12)
 
 
 def test_resolve_nuts_center_and_cov_handles_nonfinite_and_laplace_errors(
@@ -227,7 +244,7 @@ def test_resolve_nuts_center_and_cov_handles_nonfinite_and_laplace_errors(
 
 
 def test_sample_nuts_decomposed_end_to_end() -> None:
-    """Decomposed sample_nuts runs cleanly with linear + fine-grid reconstruction."""
+    """Decomposed sample_nuts matches exact log_likelihood and recovers synthetic parameters."""
     model, ds, pspace, cfg = _make_compact_spike_problem()
     t_fine = np.linspace(772.0, 780.0, 9)
     idata = tts.sample_nuts(
@@ -235,22 +252,34 @@ def test_sample_nuts_decomposed_end_to_end() -> None:
         ds,
         pspace,
         cfg,
-        num_warmup=12,
-        num_samples=16,
+        num_warmup=24,
+        num_samples=32,
         num_chains=2,
         reconstruct_linear=True,
         t_fine=t_fine,
         rng_key=jax.random.PRNGKey(7),
     )
-    assert "production__spike__t_start" in idata.posterior
-    assert "production__spike__fluence" in idata.posterior
-    assert "offset_global" in idata.posterior
-    assert "offset_lab" in idata.posterior
-    assert idata.posterior["offset_global"].shape == (2, 16)
-    assert idata.posterior_predictive["q_fine"].shape == (2, 16, 9)
-    assert idata.posterior_predictive["d14c_fine"].shape == (2, 16, 9)
+    t_draws = idata.posterior["production__spike__t_start"].values
+    f_draws = idata.posterior["production__spike__fluence"].values
+    off_draws = idata.posterior["offset_global"].values
+    assert off_draws.shape == (2, 32)
+    assert idata.posterior_predictive["q_fine"].shape == (2, 32, 9)
+    assert idata.posterior_predictive["d14c_fine"].shape == (2, 32, 9)
     assert np.all(np.isfinite(idata.sample_stats["lp"].values))
-    assert np.all(np.isfinite(idata.log_likelihood["obs"].values))
+
+    # Pointwise check: stored log_likelihood["obs"] matches direct marginal_log_likelihood at draw (0, 0)
+    m0 = model.set("production.spike.t_start", float(t_draws[0, 0])).set(
+        "production.spike.fluence", float(f_draws[0, 0])
+    )
+    ll_ref = float(marginal_log_likelihood(m0, ds, cfg))
+    assert np.isclose(float(idata.log_likelihood["obs"].values[0, 0, 0]), ll_ref, rtol=1e-11, atol=1e-11)
+
+    # Posterior means recover synthetic truth (t_start=774.4, fluence=7.3, offset_global=12.5)
+    assert abs(float(np.mean(t_draws)) - 774.4) < 0.8
+    assert abs(float(np.mean(f_draws)) - 7.3) < 2.5
+    assert abs(float(np.mean(off_draws)) - 12.5) < 4.0
+    assert float(np.max(idata.posterior_predictive["q_fine"].values)) > float(model.q_std)
+    assert float(np.mean(idata.posterior_predictive["d14c_fine"].values)) > 5.0
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +334,7 @@ def test_select_next_smc_beta_and_lee_whiteley_variance() -> None:
 
 
 def test_sample_smc_decomposed_zero_dim_and_modes() -> None:
-    """Decomposed sample_smc preserves d=0 fast path and all three proposal modes."""
+    """Decomposed sample_smc matches d=0 likelihood and 2D Gauss-Hermite log-evidence across modes."""
     model, ds, pspace, cfg = _make_compact_spike_problem()
     pspace0 = ParameterSpace(model, [])
     smc0 = tts.sample_smc(model, ds, pspace0, cfg, num_particles=12, rng_key=jax.random.PRNGKey(3))
@@ -313,22 +342,39 @@ def test_sample_smc_decomposed_zero_dim_and_modes() -> None:
     assert np.isclose(float(smc0.log_evidence), lk_ref, rtol=0.0, atol=1e-12)
     assert float(smc0.log_evidence_err) == 0.0
 
-    for mode in ("laplace_tempered", "prior", "ensemble"):
+    # Independent 2D Gauss-Hermite quadrature reference for ln Z = ln E_{z ~ N(0, I_2)}[L(mu + sd * z)]
+    gh_x, gh_w = np.polynomial.hermite.hermgauss(15)
+    z_1d = math.sqrt(2.0) * gh_x
+    log_w_1d = np.log(gh_w) - 0.5 * math.log(math.pi)
+    z0, z1 = np.meshgrid(z_1d, z_1d, indexing="ij")
+    lw_grid = (log_w_1d[:, None] + log_w_1d[None, :]).reshape(-1)
+    z_grid = np.stack([z0.reshape(-1), z1.reshape(-1)], axis=-1)
+    u_grid = (
+        np.asarray(pspace.prior_means)[None, :]
+        + np.asarray(pspace.prior_sds)[None, :] * z_grid
+    )
+    fast_spec = ttl._make_fast_unconstrained_loglike(model, ds, pspace, cfg, None)
+    ll_grid = np.asarray(tts._vmap_fast_lk_jit(fast_spec, jnp.asarray(u_grid, dtype=jnp.float64)))
+    terms = lw_grid + ll_grid
+    t_max = float(np.max(terms))
+    ln_z_quad = t_max + math.log(float(np.sum(np.exp(terms - t_max))))
+
+    for mode, n_part in (("laplace_tempered", 128), ("prior", 96), ("ensemble", 96)):
         res = tts.sample_smc(
             model,
             ds,
             pspace,
             cfg,
-            num_particles=24,
-            num_mcmc_steps=2,
+            num_particles=n_part,
+            num_mcmc_steps=4,
             proposal_mode=mode,
             rng_key=jax.random.PRNGKey(11),
         )
-        assert np.isfinite(float(res.log_evidence))
         assert float(res.log_evidence_err) >= 0.0
+        assert abs(float(res.log_evidence) - ln_z_quad) <= 4.0 * float(res.log_evidence_err) + 0.15
         assert float(res.tempering_betas[0]) == 0.0
         assert float(res.tempering_betas[-1]) == 1.0
-        assert res.particles.shape == (24, 2)
+        assert res.particles.shape == (n_part, 2)
         assert np.isclose(float(jnp.sum(res.weights)), 1.0, atol=1e-12)
 
 
@@ -337,8 +383,10 @@ def test_sample_smc_decomposed_zero_dim_and_modes() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_is_subspace_cbm_decouples_from_hardcoded_subclass() -> None:
-    """_is_subspace_cbm and fit_subspace_cbm_gp's CBM guard accept SubspaceCBM and alpha-bearing is_subspace CBMs."""
+def test_is_subspace_cbm_delegates_to_fields_and_fails_fast_before_fit_map(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_is_subspace_cbm stays aligned with fields.build_linearized_dct_operator and delegates cleanly."""
     cbm = tt.load_preset("Miyake17", kind="balanced", miyake17_closure="closed_shallow")
     assert isinstance(cbm, BalancedCBM)
     assert not tts._is_subspace_cbm(cbm)
@@ -351,22 +399,8 @@ def test_is_subspace_cbm_decouples_from_hardcoded_subclass() -> None:
     )
     assert tts._is_subspace_cbm(sub)
 
-    class _NoAlphaSubspaceStub(BalancedCBM):
-        is_subspace: bool = True
-
-    bad_stub = _NoAlphaSubspaceStub(
-        cbm.topology,
-        log_rates_free=cbm.log_rates_free,
-        log_total_mass=cbm.log_total_mass,
-    )
-    assert not tts._is_subspace_cbm(bad_stub)
-
     class _ChartSubspaceStub(BalancedCBM):
         is_subspace: bool = True
-
-        @property
-        def alpha(self) -> jax.Array:
-            return jnp.zeros((2,), dtype=jnp.float64)
 
     stub = _ChartSubspaceStub(
         cbm.topology,
@@ -374,19 +408,40 @@ def test_is_subspace_cbm_decouples_from_hardcoded_subclass() -> None:
         log_total_mass=cbm.log_total_mass,
     )
     assert not isinstance(stub, SubspaceCBM)
-    assert tts._is_subspace_cbm(stub)
 
-    # fit_subspace_cbm_gp rejects plain BalancedCBM and alpha-less stubs at entry with TypeError
+    # Pre-fields-decoupling: with a real GaussianField present, fit_subspace_cbm_gp rejects
+    # both plain BalancedCBM and unsupported non-SubspaceCBM stubs at entry with 0 fit_map calls
     _, ds, _, cfg = _make_compact_spike_problem()
-    for rejected in (cbm, bad_stub):
-        rej_model = RadiocarbonModel(rejected, SteadyProduction())
+    gf = GaussianField(
+        jnp.zeros((24,), dtype=jnp.float64),
+        t_start=765.0,
+        t_end=786.0,
+        kernel=MaternSpectrum(sigma=0.25, length_yr=8.0),
+    )
+    fit_map_calls = 0
+
+    def _forbid_fit_map(*_args: object, **_kwargs: object) -> object:
+        nonlocal fit_map_calls
+        fit_map_calls += 1
+        raise AssertionError("fit_map must not run before CBM entry validation")
+
+    monkeypatch.setattr(tts, "fit_map", _forbid_fit_map)
+    for rejected in (cbm, stub):
+        rej_model = RadiocarbonModel(rejected, SteadyProduction() + gf)
         with pytest.raises(TypeError, match="SubspaceCBM"):
             tts.fit_subspace_cbm_gp(rej_model, ds, ParameterSpace(rej_model, []), cfg)
+    assert fit_map_calls == 0
 
-    # An alpha-bearing is_subspace=True CBM clears the CBM entry guard and reaches the GaussianField check
-    stub_model = RadiocarbonModel(stub, SteadyProduction())
-    with pytest.raises(ValueError, match="GaussianField"):
-        tts.fit_subspace_cbm_gp(stub_model, ds, ParameterSpace(stub_model, []), cfg)
+    # Once fields._is_subspace_cbm is available (PR #83), sampling._is_subspace_cbm delegates to it
+    monkeypatch.setattr(
+        tts._fields_mod,
+        "_is_subspace_cbm",
+        lambda c: isinstance(c, SubspaceCBM) or bool(getattr(c, "is_subspace", False)),
+        raising=False,
+    )
+    assert tts._is_subspace_cbm(stub)
+    assert tts._is_subspace_cbm(sub)
+    assert not tts._is_subspace_cbm(cbm)
 
 
 def test_rule10_docstrings_reml_fisher_and_function_shapes(

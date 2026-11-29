@@ -17,6 +17,7 @@ Implements three complementary posterior samplers:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import math
 import warnings
 from typing import Any, Literal, NamedTuple
@@ -38,6 +39,7 @@ if not hasattr(dist, "distribution"):
 from jax.typing import ArrayLike
 from numpyro.infer import MCMC, NUTS, SVI, Trace_ELBO, autoguide
 
+from . import fields as _fields_mod
 from ._utils import _safe_psd_root, _sigma_with_jitter
 from .cbm import CarbonBoxModel, SubspaceCBM
 from .data import Dataset
@@ -732,11 +734,11 @@ def _smc_mutate_particles_jit(
     chol_cov: jax.Array,
     beta_val: jax.Array,
     fast_lk_spec: FastLogLikeSpec,
-    parameter_space: ParameterSpace,
     num_mcmc_steps_eff: int,
-    rwm_scale: float,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    n_part = parts_in.shape[0]
+    n_part, d = parts_in.shape
+    parameter_space = fast_lk_spec.parameter_space
+    rwm_scale = float(2.38 / math.sqrt(max(d, 1)))
 
     def _one_mh_step(carry: Any, step_key: jax.Array) -> tuple[Any, jax.Array]:
         p_curr, lp_c, lk_c = carry
@@ -1028,9 +1030,8 @@ def _run_smc_tempering_loop(
 ) -> _SMCLoopResult:
     """Run adaptive ESS tempering bridges with multinomial resampling and MH rejuvenation."""
     particles, curr_lp, current_log_lks, h_lik_fixed, smc_key = init_state
-    parameter_space = fast_lk_spec.parameter_space
-    n_part, d = particles.shape
-    rwm_scale = float(2.38 / math.sqrt(max(d, 1)))
+    prior_sds = fast_lk_spec.parameter_space.prior_sds
+    n_part = particles.shape[0]
     beta = 0.0
     log_z = jnp.asarray(0.0, dtype=jnp.float64)
     betas: list[float] = [0.0]
@@ -1042,66 +1043,67 @@ def _run_smc_tempering_loop(
     try:
         from tqdm.auto import tqdm
 
-        pbar = tqdm(desc="SMC tempering", disable=not progress_bar)
+        pbar_cm: Any = tqdm(desc="SMC tempering", disable=not progress_bar)
     except ImportError:
-        pbar = None
+        pbar_cm = nullcontext(None)
 
-    while True:
-        beta_new = _select_next_smc_beta(
-            beta, np.asarray(current_log_lks, dtype=np.float64), float(target_ess) * n_part
-        )
-        log_inc = (beta_new - beta) * current_log_lks
-        log_w_lse = jax.scipy.special.logsumexp(log_inc)
-        w_norm = jnp.exp(log_inc - log_w_lse)
-        sum_w2 = float(jnp.sum(jnp.square(w_norm)))
-        ess_now = 1.0 / sum_w2
-        ess_list.append(ess_now)
-        log_z = log_z + (log_w_lse - math.log(n_part))
-        step_rel_vars.append(max(n_part * sum_w2 - 1.0, 0.0) / max(n_part - 1, 1))
-        betas.append(float(min(beta_new, 1.0)))
-        if pbar is not None:
-            pbar.update(1)
-            pbar.set_postfix(beta=f"{betas[-1]:.3f}", ESS=f"{ess_now:.0f}")
-
-        if beta_new >= 1.0:
-            lw_var, root_ess_val = _lee_whiteley_log_evidence_var(
-                eve, w_norm, len(ess_list), step_rel_vars
-            )
+    with pbar_cm as pbar:
+        while True:
+            lk_np = np.asarray(current_log_lks, dtype=np.float64)
+            beta_new = _select_next_smc_beta(beta, lk_np, float(target_ess) * n_part)
+            log_inc = (beta_new - beta) * current_log_lks
+            log_w_lse = jax.scipy.special.logsumexp(log_inc)
+            w_norm = jnp.exp(log_inc - log_w_lse)
+            sum_w2 = float(jnp.sum(jnp.square(w_norm)))
+            ess_now = 1.0 / sum_w2
+            ess_list.append(ess_now)
+            log_z = log_z + (log_w_lse - math.log(n_part))
+            step_rel_vars.append(max(n_part * sum_w2 - 1.0, 0.0) / max(n_part - 1, 1))
+            betas.append(float(min(beta_new, 1.0)))
             if pbar is not None:
-                pbar.close()
-            mean_acc = (
-                float(np.mean(acc_rates)) if acc_rates else (1.0 if num_mcmc_steps > 0 else 0.0)
-            )
-            return _SMCLoopResult(
-                particles=particles,
-                weights=w_norm,
-                log_evidence=log_z,
-                log_evidence_err=jnp.asarray(math.sqrt(max(lw_var, 0.0)), dtype=jnp.float64),
-                betas=betas,
-                ess_list=ess_list,
-                root_ess=root_ess_val,
-                mean_accept_prob=mean_acc,
-                smc_key=smc_key,
-            )
+                pbar.update(1)
+                pbar.set_postfix(beta=f"{betas[-1]:.3f}", ESS=f"{ess_now:.0f}")
 
-        # Multinomial resampling on intermediate bridges (mandatory for unbiased Lee-Whiteley)
-        smc_key, resample_key, mut_key = jax.random.split(smc_key, 3)
-        indices = bj_resample.multinomial(resample_key, w_norm, n_part)
-        particles = particles[indices]
-        curr_lp = curr_lp[indices]
-        current_log_lks = current_log_lks[indices]
-        eve = eve[indices]
-        if num_mcmc_steps > 0:
-            l_cov = _smc_proposal_chol(
-                particles, beta_new, proposal_mode, h_lik_fixed, parameter_space.prior_sds
-            )
-            particles, curr_lp, current_log_lks, stage_acc = _smc_mutate_particles_jit(
-                mut_key, particles, curr_lp, curr_lp * 0.0 + current_log_lks, l_cov,
-                jnp.asarray(beta_new, dtype=jnp.float64), fast_lk_spec,
-                parameter_space, max(num_mcmc_steps, 1), rwm_scale,
-            )
-            acc_rates.append(float(stage_acc))
-        beta = beta_new
+            if beta_new >= 1.0:
+                lw_var, root_ess_val = _lee_whiteley_log_evidence_var(
+                    eve, w_norm, len(ess_list), step_rel_vars
+                )
+                mean_acc = float(np.mean(acc_rates)) if acc_rates else (1.0 if num_mcmc_steps > 0 else 0.0)
+                return _SMCLoopResult(
+                    particles=particles,
+                    weights=w_norm,
+                    log_evidence=log_z,
+                    log_evidence_err=jnp.asarray(math.sqrt(max(lw_var, 0.0)), dtype=jnp.float64),
+                    betas=betas,
+                    ess_list=ess_list,
+                    root_ess=root_ess_val,
+                    mean_accept_prob=mean_acc,
+                    smc_key=smc_key,
+                )
+
+            # Multinomial resampling on intermediate bridges (mandatory for unbiased Lee-Whiteley)
+            smc_key, resample_key, mut_key = jax.random.split(smc_key, 3)
+            indices = bj_resample.multinomial(resample_key, w_norm, n_part)
+            particles = particles[indices]
+            curr_lp = curr_lp[indices]
+            current_log_lks = current_log_lks[indices]
+            eve = eve[indices]
+            if num_mcmc_steps > 0:
+                l_cov = _smc_proposal_chol(
+                    particles, beta_new, proposal_mode, h_lik_fixed, prior_sds
+                )
+                particles, curr_lp, current_log_lks, stage_acc = _smc_mutate_particles_jit(
+                    mut_key,
+                    particles,
+                    curr_lp,
+                    current_log_lks,
+                    l_cov,
+                    jnp.asarray(beta_new, dtype=jnp.float64),
+                    fast_lk_spec,
+                    max(num_mcmc_steps, 1),
+                )
+                acc_rates.append(float(stage_acc))
+            beta = beta_new
 
 
 # ---------------------------------------------------------------------------
@@ -1636,10 +1638,11 @@ def _reweight_smc_particles(
 
 
 def _is_subspace_cbm(cbm: CarbonBoxModel) -> bool:
-    """Return True for ``SubspaceCBM`` or a ``CarbonBoxModel`` carrying an ``alpha`` subspace chart."""
-    return isinstance(cbm, SubspaceCBM) or (
-        bool(getattr(cbm, "is_subspace", False)) and hasattr(cbm, "alpha")
-    )
+    """Delegate subspace-chart check to ``fields._is_subspace_cbm`` when available."""
+    checker = getattr(_fields_mod, "_is_subspace_cbm", None)
+    if callable(checker):
+        return bool(checker(cbm))
+    return isinstance(cbm, SubspaceCBM)
 
 
 def fit_subspace_cbm_gp(
