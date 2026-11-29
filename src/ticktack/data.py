@@ -183,7 +183,11 @@ def parse_growth_season_bounds(
     if m_start <= m_end:
         return (m_start / 12.0, (m_end + 1) / 12.0)
 
-    # Cross-New-Year Southern Hemisphere growth season (m_start > m_end).
+    # Cross-New-Year Southern Hemisphere growth season (m_start > m_end):
+    # Austral summer rings such as "october-march" span Oct of one year through
+    # Mar of the next, so nominal year Y maps to [Y + 0.75, Y + 1.25] under
+    # schulman_start (dated to start year) vs [Y - 0.25, Y + 0.25] under
+    # end_year (dated to completion year).
     if year_convention is None:
         raise ValueError(
             f"Cross-New-Year growth season {season!r} requires explicit "
@@ -746,20 +750,10 @@ class Dataset(zdx.Base):
         self.series = items
         self.name = str(name)
         try:
-            m_max = max(int(s.sub_t_starts.shape[1]) for s in items)
-            ts_parts = []
-            te_parts = []
-            for s in items:
-                ts_np = np.asarray(s.sub_t_starts, dtype=np.float64)
-                te_np = np.asarray(s.sub_t_ends, dtype=np.float64)
-                if ts_np.shape[1] < m_max:
-                    pad_k = m_max - ts_np.shape[1]
-                    ts_np = np.concatenate([ts_np, np.repeat(ts_np[:, -1:], pad_k, axis=1)], axis=1)
-                    te_np = np.concatenate([te_np, np.repeat(te_np[:, -1:], pad_k, axis=1)], axis=1)
-                ts_parts.append(ts_np)
-                te_parts.append(te_np)
-            all_ts_np = np.concatenate(ts_parts, axis=0).reshape(-1)
-            all_te_np = np.concatenate(te_parts, axis=0).reshape(-1)
+            all_ts, all_te = self._padded_bounds()
+            m_max = int(all_ts.shape[1])
+            all_ts_np = np.asarray(all_ts, dtype=np.float64).reshape(-1)
+            all_te_np = np.asarray(all_te, dtype=np.float64).reshape(-1)
             pairs = np.stack([all_ts_np, all_te_np], axis=1)
             uniq_pairs, inv_idx = np.unique(pairs, axis=0, return_inverse=True)
             if uniq_pairs.shape[0] < pairs.shape[0]:
@@ -771,8 +765,54 @@ class Dataset(zdx.Base):
                 )
             else:
                 self._uniq_subwindows = None
-        except Exception:
+        except (jax.errors.TracerArrayConversionError, jax.errors.ConcretizationTypeError):
             self._uniq_subwindows = None
+
+    def _padded_bounds(self) -> tuple[jax.Array, jax.Array]:
+        """Return ``(all_ts, all_te)`` edge-padded to ``(N_tot, M_max)`` without weights."""
+        if not self.series:
+            empty = jnp.zeros((0, 0), dtype=jnp.float64)
+            return empty, empty
+        m_max = max(int(s.sub_t_starts.shape[1]) for s in self.series)
+        ts_parts, te_parts = [], []
+        for s in self.series:
+            ts_s, te_s = s.sub_t_starts, s.sub_t_ends
+            pad_k = m_max - int(ts_s.shape[1])
+            ts_parts.append(jnp.pad(ts_s, ((0, 0), (0, pad_k)), mode="edge") if pad_k else ts_s)
+            te_parts.append(jnp.pad(te_s, ((0, 0), (0, pad_k)), mode="edge") if pad_k else te_s)
+        return jnp.concatenate(ts_parts, axis=0), jnp.concatenate(te_parts, axis=0)
+
+    def padded_subwindows(self) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Return ``(all_ts, all_te, all_w)`` padded to ``(N_tot, M_max)``.
+
+        Series with fewer sub-windows than ``M_max`` repeat their final
+        sub-window bounds on trailing columns with zero quadrature weight so
+        heterogeneous series can be evaluated in a single vectorized pass.
+
+        Returns
+        -------
+        all_ts : jax.Array
+            Shape ``(N_tot, M_max)`` ``float64`` sub-window start times in
+            continuous astronomical CE years.
+        all_te : jax.Array
+            Shape ``(N_tot, M_max)`` ``float64`` sub-window end times in
+            continuous astronomical CE years.
+        all_w : jax.Array
+            Shape ``(N_tot, M_max)`` ``float64`` dimensionless seasonal
+            quadrature weights summing to ``1.0`` per row, with ``0.0`` on
+            trailing padded columns.
+        """
+        all_ts, all_te = self._padded_bounds()
+        if not self.series:
+            return all_ts, all_te, all_ts
+        m_max = int(all_ts.shape[1])
+        w_parts = []
+        for s in self.series:
+            n_s, m_s = s.sub_t_starts.shape
+            w_s = jnp.broadcast_to(jnp.asarray(s.seasonal_weights.weights, dtype=jnp.float64), (n_s, m_s))
+            pad_k = m_max - m_s
+            w_parts.append(jnp.pad(w_s, ((0, 0), (0, pad_k))) if pad_k else w_s)
+        return all_ts, all_te, jnp.concatenate(w_parts, axis=0)
 
     @property
     def n_series(self) -> int:
