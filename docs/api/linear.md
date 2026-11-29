@@ -16,7 +16,7 @@ Continuous-time Joseph-form Kalman filter, gap-jump carry-only marginal likeliho
 
 ### Choosing carry-only likelihood vs dense smoothed posterior
 
-- **Carry-only likelihood (`kalman_gp_dataset_loglike`, `kalman_gp_loglike`)**: Propagates a fixed-size state carry across active observation clusters and jumps over unmeasured inter-observation gaps via PSD Van Loan + Smith-squaring propagators without allocating `(N_grid, d_state, d_state)` covariance arrays. Use this path for hyperparameter optimization, `jax.grad` / NUTS loops, and multi-millennial or 55,000 yr IntCal20-scale schedules.
+- **Carry-only likelihood (`kalman_gp_dataset_loglike`, `kalman_gp_loglike`)**: Propagates a fixed-size state carry across active observation clusters and jumps over unmeasured inter-observation gaps via PSD Van Loan + Smith-squaring propagators without allocating `(N_grid, d_state, d_state)` covariance arrays. Use this path for hyperparameter optimization, `jax.grad` / NUTS loops, and multi-millennial or 55,000 yr IntCal20-scale schedules. On the low-level array entry point `kalman_gp_loglike(A, b_rate, ...)`, pass the inventory-rate forcing `b_rate = alpha_unit * b` (`kg yr^-1` per unit `δq`).
 
 - **Dense smoothed posterior (`kalman_gp_dataset`, `kalman_gp_marginal`)**: Constructs a uniform `t_grid` spanning `[min(t_starts), max(t_ends)]` (at `dt=1/24` yr by default, or the rational-GCD block/epoch spacing when `dt=None`) and runs both the forward Joseph filter and the backward Bryson–Frazier RTS smoother to return smoothed `δq(t)` and reservoir `δy(t)` trajectories alongside marginalized baseline offsets. Use this path on bounded event or Holocene windows once hyperparameters are fixed.
 

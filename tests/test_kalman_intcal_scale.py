@@ -1276,10 +1276,14 @@ def test_gapped_kalman_gp_dataset_diagnostic_plot(tmp_path: Path) -> None:
     tg = np.asarray(res.t_grid, dtype=np.float64)
     q_mu = np.asarray(res.production_mean, dtype=np.float64)
     q_sd = np.sqrt(np.asarray(res.production_var, dtype=np.float64))
-    # Inside the 210-yr unmeasured gap (~890 CE), posterior SD relaxes toward stationary sigma_gp!
+    # Inside the 211-yr unmeasured gap (~890 CE, > 17 scale lengths from either cluster),
+    # smoothed posterior mean decays toward 0 and SD relaxes within ~8% of stationary sigma_gp=0.75!
     sd_cluster = float(np.mean(q_sd[(tg >= 770.0) & (tg <= 779.0)]))
-    sd_gap = float(np.mean(q_sd[(tg >= 880.0) & (tg <= 900.0)]))
-    assert sd_gap > 1.3 * sd_cluster and sd_gap <= 0.75 * 1.001
+    gap_mid = (tg >= 880.0) & (tg <= 900.0)
+    sd_gap = float(np.mean(q_sd[gap_mid]))
+    mu_gap = float(np.max(np.abs(q_mu[gap_mid])))
+    assert sd_gap > 1.3 * sd_cluster and abs(sd_gap - 0.75) / 0.75 < 0.08
+    assert mu_gap < 0.25
 
     # Compute multi-box smoothed Δ¹⁴C(t) curves and window-averaged posterior predictions
     y_ss = np.asarray(cbm.steady_state_c14(q_std=model.q_std, alpha_unit=model.alpha_unit))
@@ -1522,10 +1526,15 @@ def test_kalman_gp_loglike_fourth_order_fd_gradients_and_zero_boundary() -> None
     )
     np.testing.assert_allclose(ll_pt, ll_pt_ref, rtol=1e-12, atol=1e-12)
 
-    # 2D (N_d, 2) and 3D (N_d, M_sub, 2) window formats match (N_d, M_sub, 3).
+    # 2D (N_d, 2) and 3D (N_d, M_sub, 2) window formats match (N_d, M_sub, 3), including b_rate kwarg.
     win_2d = np.array([[0.0, 1.0], [50.0, 60.0]], dtype=np.float64)
     win_3d_eq = win_2d[:, None, :]
-    ll_2d = float(kalman_gp_loglike(a_mat, b_vec, tgq.Exp(scale=2.0, sigma=1.1), [1.0, -0.5], 0.8, win_2d))
+    ll_2d = float(
+        kalman_gp_loglike(
+            A=a_mat, b_rate=b_vec, kernel=tgq.Exp(scale=2.0, sigma=1.1),
+            resid=[1.0, -0.5], sigma=0.8, windows=win_2d,
+        )
+    )
     ll_3d = float(kalman_gp_loglike(a_mat, b_vec, tgq.Exp(scale=2.0, sigma=1.1), [1.0, -0.5], 0.8, win_3d_eq))
     np.testing.assert_allclose(ll_2d, ll_3d, rtol=1e-14, atol=1e-14)
     jax.clear_caches()
@@ -1547,6 +1556,12 @@ def test_kalman_gp_validation_errors() -> None:
         kalman_gp_loglike(a_mat, b_vec, kern, [0.1, 0.2], 1.0, np.array([[0.0, math.pi / 7.0], [1.0, 2.0]]))
     with pytest.raises(ValueError, match="LinearMarginal"):
         kalman_gp_loglike(a_mat, b_vec, kern, [0.1, 0.2], 1.0, win, nuisance="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="positive weight"):
+        _resolve_auto_step_dt((win[:, 0:1], win[:, 1:2], np.zeros((2, 1))))
+    with pytest.raises(ValueError, match="positive-weight"):
+        tt_kalman._assign_kalman_tracks(
+            (0.0, 20), win[:, 0:1], win[:, 1:2], np.array([[1.0], [0.0]]), 1.0
+        )
 
     model, dataset = _build_multiseries_radiocarbon_dataset()
     with pytest.raises(TypeError, match="RadiocarbonModel"):
