@@ -23,12 +23,16 @@ from ticktack.fields import (
     _FieldBase,
     _FieldNuisanceConfig,
     _GPSetupConfig,
-    _prepare_field_fit,
+    _prepare_fitted_field,
     _prepare_gp_kernel_setup,
+    _prepare_whitened_field,
+    _whiten_vec_and_mat_qr,
     build_dct_response_operator,
+    dct_knot_variance,
     error_scale,
     evidence_grid,
     fit_ift_field,
+    idct2,
     laplace_samples,
     log_evidence,
     optimize_gp_kernel,
@@ -422,7 +426,9 @@ def test_prepare_field_fit_error_guards() -> None:
     with pytest.raises(ValueError, match="offset_mode"):
         fit_ift_field(model, ds, offset_mode=None)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="RadiocarbonModel or IFTFieldFitResult"):
-        _prepare_field_fit("not_a_model", ds, _FieldNuisanceConfig())  # type: ignore[arg-type]
+        _prepare_whitened_field("not_a_model", ds, _FieldNuisanceConfig())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="RadiocarbonModel or IFTFieldFitResult"):
+        _prepare_fitted_field("not_a_model", ds, _FieldNuisanceConfig())  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="dataset must be provided"):
         log_evidence(model, None)
     with pytest.raises(ValueError, match="dataset must be provided"):
@@ -556,6 +562,181 @@ def test_optimize_and_select_gp_kernel_share_identical_setup_and_cbm_guards() ->
     assert opt_sub.alpha_opt is not None and sel_sub.best_result.alpha_opt is not None
     assert math.isfinite(float(opt_sub.log_hyper_evidence))
     assert math.isfinite(float(sel_sub.best_result.log_hyper_evidence))
+
+
+def test_log_gaussian_w_grid_whitening_matches_dense_oracle() -> None:
+    """Independent dense NumPy oracle for the log_gaussian w_grid whitening path."""
+    cbm, ds = _make_asymmetric_dataset()
+    q_std = 1.85
+    n_grid = 14
+    pad_years = 6.0
+    kern = MaternSpectrum(sigma=0.28, length_yr=4.5, order=2.0, zero_mode=True)
+    # Generic off-optimum asymmetric latent vector (non-zero gradient and curvature)
+    z_test = np.linspace(-0.35, 0.45, n_grid, dtype=np.float64) + 0.12 * np.sin(
+        np.arange(n_grid, dtype=np.float64)
+    )
+    z_jax = jnp.asarray(z_test, dtype=jnp.float64)
+
+    # Confirm Gaussian path skips w_grid whitening while log_gaussian populates it
+    setup_g = _prepare_gp_kernel_setup(
+        cbm,
+        ds,
+        _GPSetupConfig(
+            field_kind="gaussian",
+            include_field_initial_cov=True,
+            n_grid=n_grid,
+            pad_years=pad_years,
+            q_std=q_std,
+        ),
+    )
+    assert setup_g.whitened.w_grid_eff.shape == (ds.n_obs, 0)
+
+    for inc_init in (False, True):
+        cfg = _GPSetupConfig(
+            field_kind="log_gaussian",
+            include_field_initial_cov=inc_init,
+            n_grid=n_grid,
+            pad_years=pad_years,
+            offset_mode="hierarchical",
+            q_std=q_std,
+        )
+        setup = _prepare_gp_kernel_setup(cbm, ds, cfg)
+        w = setup.whitened
+        assert w.w_grid_eff.shape == (ds.n_obs, n_grid)
+        op = setup.op
+        spec = kern.spectrum(n_grid, op.dt)
+        amp = tt_fields._safe_sqrt(spec)
+        ito_shift = -0.5 * dct_knot_variance(spec)
+
+        # Whitened path (exact path exercised inside _optimize_single_kernel_precomputed)
+        if inc_init:
+            assert w.init_eff is not None and w.pre_resolvents is not None
+            om_q, dw_q, u_r, v_r = w.pre_resolvents
+            v_scale = tt_fields._log_gaussian_variance_scale(kern, q_std)
+            qw = tt_fields._spectral_kernel_quad_weights(
+                kern,
+                om_q,
+                dw_q,
+                variance_scale=v_scale,
+                omega_bounds=tt_fields._field_omega_bounds(n_grid, op.dt),
+            )
+            sig_y0 = (u_r * qw[None, :]) @ u_r.T + (v_r * qw[None, :]) @ v_r.T
+            r_y0 = tt_fields._safe_psd_root(0.5 * (sig_y0 + sig_y0.T), jitter=1e-13)
+            x_t, wg_eff, half_ld_init = _whiten_vec_and_mat_qr(
+                w.x_eff_base, w.w_grid_eff, w.init_eff @ r_y0
+            )
+            half_ld_tot = float(w.half_logdet_nuis + half_ld_init)
+        else:
+            x_t = w.x_eff_base
+            wg_eff = w.w_grid_eff
+            half_ld_tot = float(w.half_logdet_nuis)
+
+        def _ham_whitened(z_in: jax.Array) -> jax.Array:
+            q_vec = q_std * jnp.exp(idct2(amp * z_in) + ito_shift)
+            r_e = wg_eff @ (q_vec - q_std) - x_t
+            return 0.5 * (r_e @ r_e) + 0.5 * (z_in @ z_in)
+
+        h_wh = float(_ham_whitened(z_jax))
+        g_wh = np.asarray(jax.grad(_ham_whitened)(z_jax), dtype=np.float64)
+        hess_wh = np.asarray(jax.hessian(_ham_whitened)(z_jax), dtype=np.float64)
+
+        # Independent dense NumPy oracle from un-whitened op.w_grid and Sigma_nuis
+        sigma_np = np.asarray(ds.sigma_flat, dtype=np.float64)
+        cov_nuis = np.diag(sigma_np**2)
+        x_off, _, sd_off = hierarchical_offset_design(
+            ds.series_indices,
+            ds.n_series,
+            box_activity_ratios=op.box_activity_ratios,
+            global_prior_sd=200.0,
+            lab_prior_sd=1.5,
+        )
+        x_off_np = np.asarray(x_off, dtype=np.float64)
+        sd_off_np = np.asarray(sd_off, dtype=np.float64)
+        cov_nuis = cov_nuis + (x_off_np * (sd_off_np**2)[None, :]) @ x_off_np.T
+        if inc_init:
+            v_scale_np = float(tt_fields._log_gaussian_variance_scale(kern, q_std))
+            cov_y0, _ = stationary_cbm_spectral_cov(
+                cbm.matrix_A(),
+                cbm.production_vector(),
+                kern,
+                alpha_unit=ALPHA_ATOMS_CM2_S_TO_KG_YR,
+                variance_scale=v_scale_np,
+                omega_bounds=tt_fields._field_omega_bounds(n_grid, op.dt),
+            )
+            b_init = np.asarray(op.init_state_basis, dtype=np.float64)
+            cov_nuis = cov_nuis + b_init @ np.asarray(cov_y0, dtype=np.float64) @ b_init.T
+
+        sign_c, logdet_c = np.linalg.slogdet(cov_nuis)
+        assert sign_c > 0.0
+        half_ld_oracle = 0.5 * float(logdet_c) - float(np.sum(np.log(sigma_np)))
+        assert math.isclose(half_ld_tot, half_ld_oracle, rel_tol=1e-11, abs_tol=1e-11)
+
+        w_grid_np = np.asarray(op.w_grid, dtype=np.float64)
+        d_resid_base = np.asarray(ds.d14c_flat, dtype=np.float64) - np.asarray(
+            op.ss_d14c, dtype=np.float64
+        )
+        amp_np = np.asarray(amp, dtype=np.float64)
+        ito_np = np.asarray(ito_shift, dtype=np.float64)
+        c_ortho = np.asarray(tt_fields._dct2_ortho_matrix(n_grid), dtype=np.float64)
+
+        def _ham_oracle(z_vec: np.ndarray) -> float:
+            eta = c_ortho.T @ (amp_np * z_vec) + ito_np
+            q_vec = q_std * np.exp(eta)
+            r_vec = d_resid_base - w_grid_np @ (q_vec - q_std)
+            return 0.5 * float(r_vec @ np.linalg.solve(cov_nuis, r_vec)) + 0.5 * float(
+                z_vec @ z_vec
+            )
+
+        h_or = _ham_oracle(z_test)
+        assert math.isclose(h_wh, h_or, rel_tol=1e-11, abs_tol=1e-11)
+
+        # Independent exact analytical gradient and Hessian of dense NumPy oracle
+        b_mat = c_ortho.T * amp_np[None, :]
+        eta_0 = b_mat @ z_test + ito_np
+        q_0 = q_std * np.exp(eta_0)
+        r_0 = d_resid_base - w_grid_np @ (q_0 - q_std)
+        p_0 = np.linalg.solve(cov_nuis, r_0)
+        j_r = -(w_grid_np * q_0[None, :]) @ b_mat
+        g_oracle = j_r.T @ p_0 + z_test
+        u_vec = -(w_grid_np.T @ p_0)
+        hess_oracle = (
+            j_r.T @ np.linalg.solve(cov_nuis, j_r)
+            + (b_mat.T * (u_vec * q_0)[None, :]) @ b_mat
+            + np.eye(n_grid, dtype=np.float64)
+        )
+        np.testing.assert_allclose(g_wh, g_oracle, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(hess_wh, hess_oracle, rtol=1e-11, atol=1e-11)
+        _, ld_wh = np.linalg.slogdet(hess_wh)
+        _, ld_or = np.linalg.slogdet(hess_oracle)
+        assert math.isclose(float(ld_wh), float(ld_or), rel_tol=1e-11, abs_tol=1e-11)
+
+        # Cross-check analytical gradient against central finite differences on _ham_oracle
+        eps_g = 1e-6
+        g_fd = np.zeros(n_grid, dtype=np.float64)
+        for i in range(n_grid):
+            e_i = np.zeros(n_grid, dtype=np.float64)
+            e_i[i] = eps_g
+            g_fd[i] = (_ham_oracle(z_test + e_i) - _ham_oracle(z_test - e_i)) / (2.0 * eps_g)
+        np.testing.assert_allclose(g_wh, g_fd, rtol=1e-6, atol=1e-7)
+
+    # End-to-end log_gaussian optimize_gp_kernel uses the same w_grid_eff whitening cleanly
+    res_lg = optimize_gp_kernel(
+        cbm,
+        ds,
+        "matern32",
+        field_kind="log_gaussian",
+        multi_start=1,
+        n_grid=n_grid,
+        pad_years=pad_years,
+        q_std=q_std,
+    )
+    assert math.isfinite(float(res_lg.log_evidence))
+    assert math.isclose(
+        float(res_lg.log_evidence),
+        float(log_evidence(res_lg.fit.model, ds)),
+        rel_tol=1e-9,
+        abs_tol=1e-9,
+    )
 
 
 # =============================================================================
