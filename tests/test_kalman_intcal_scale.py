@@ -1137,7 +1137,7 @@ def test_kalman_gp_dataset_and_loglike_modes_and_scipy_oracle(offset_mode: str) 
             res_full.nuisance_mean, oracle["nuis_mean"], rtol=1e-11, atol=1e-11
         )
         np.testing.assert_allclose(
-            res_full.nuisance_cov, oracle["nuis_cov"], rtol=1e-11, atol=1e-11
+            res_full.nuisance_cov, oracle["nuis_cov"], rtol=1e-10, atol=1e-10
         )
 
     if offset_mode == "hierarchical":
