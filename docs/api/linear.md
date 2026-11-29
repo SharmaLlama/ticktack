@@ -46,6 +46,32 @@ ll_val, g_log_sigma = jax.value_and_grad(
     )
 )(jax.numpy.log(0.8))
 
+# Parallel O(log N) associative-scan marginal log-likelihood on explicit operators
+a_mat = cbm.matrix_A()
+b_rate = model.alpha_unit * cbm.production_vector()
+resid = dataset.d14c_flat - model.predict_d14c(dataset, concat=True)
+windows = jax.numpy.stack([series.t_starts, series.t_ends], axis=-1)
+obs_matrix = jax.nn.one_hot(
+    jax.numpy.full(series.n_obs, cbm.box_index("Troposphere", hemisphere="north")),
+    cbm.n_boxes,
+    dtype=jax.numpy.float64,
+)
+nuis = tt.linear.LinearMarginal(
+    design=jax.numpy.ones((series.n_obs, 1), dtype=jax.numpy.float64),
+    prior_mean=jax.numpy.zeros((1,), dtype=jax.numpy.float64),
+    prior_root=jax.numpy.array([[200.0]], dtype=jax.numpy.float64),
+)
+ll_assoc = ttk.kalman_gp_associative_loglike(
+    a_mat,
+    b_rate,
+    tgq.Matern52(scale=3.0, sigma=0.8),
+    resid,
+    dataset.sigma_flat,
+    windows,
+    obs_matrix=obs_matrix,
+    nuisance=nuis,
+)
+
 # Dense smoothed production & reservoir posterior on a bounded window
 posterior = ttk.kalman_gp_dataset(model, dataset, tgq.Matern52(scale=3.0, sigma=0.8))
 ```

@@ -388,9 +388,9 @@ def test_brehm21_channel_compression_dedup_and_three_way_oracle_parity() -> None
     assert float(ch.c_scales[7]) == 0.0
 
     # Signature deduplication strictly reduces track count:
-    # At [0.25, 1.0]: obs 0 & 1 (chan NH, identical footprint) share 1 track,
-    # obs 2 (chan SH), obs 3 (multi-year), and zero-row obs 7 (mapped to chan 0)
-    # take 3 tracks -> 4 tracks instead of 5; obs 5 & 6 also share 1 track at [18, 19].
+    # At [0.25, 1.0]: obs 0, 1, 7 (chan 0 = NH, identical footprint; obs 7 has scale 0) share 1 track,
+    # obs 2 (chan SH) and obs 3 (multi-year) take 2 tracks -> 3 tracks instead of 5;
+    # obs 5 & 6 also share 1 track at [18, 19].
     comp = _build_compressed_kalman_schedule(
         (fx["starts"], fx["ends"], fx["weights"]),
         ch,
@@ -414,9 +414,22 @@ def test_brehm21_channel_compression_dedup_and_three_way_oracle_parity() -> None
         obs_chan=ch.obs_chan,
     )
     assert raw_tracks.n_tracks == 5
-    assert comp.n_tracks == dedup_tracks.n_tracks == 4
+    assert comp.n_tracks == dedup_tracks.n_tracks == 3
     assert dedup_tracks.obs_track[0] == dedup_tracks.obs_track[1]
     assert dedup_tracks.obs_track[5] == dedup_tracks.obs_track[6]
+
+    # Verify scale-free channel deduplication (1e-200 without underflow, 1e-12 kept separate, 1e-16 merged)
+    c_tiny = np.array([[1e-200, 0.0, 0.0], [-2e-200, 0.0, 0.0], [0.0, 3e-200, 0.0]], dtype=np.float64)
+    ch_tiny = _compress_obs_channels(3, 3, obs_matrix=c_tiny)
+    assert ch_tiny.c_chan.shape == (2, 3)
+    np.testing.assert_allclose(np.asarray(ch_tiny.c_scales), [1e-200, -2e-200, 3e-200], rtol=1e-14)
+    c_near = np.array(
+        [[1.0, 0.0, 0.0], [1.0, 1e-16, 0.0], [1.0, 1e-12, 0.0]], dtype=np.float64
+    )
+    ch_near = _compress_obs_channels(3, 3, obs_matrix=c_near)
+    assert ch_near.obs_chan is not None
+    assert ch_near.obs_chan[0] == ch_near.obs_chan[1]
+    assert ch_near.obs_chan[2] != ch_near.obs_chan[0]
 
     nuis_lm = LinearMarginal(
         design=jnp.asarray(fx["nuis_x"]),
@@ -508,6 +521,18 @@ def test_auto_projection_when_r_ch_equals_n_boxes_and_traced_obs_matrix() -> Non
     phi_0, _ = _build_kalman_step_matrices(jnp.int32(0), sched, dyn_raw)
     assert phi_0.shape == (sched.n_tracks + 5, sched.n_tracks + 5)
 
+    # Guard: already-projected dynamics with mismatched channel direction or rank must raise ValueError
+    c_alt_same_rank = jnp.array([[0.0, 1.0, 0.0]], dtype=jnp.float64)
+    c_nh_only = jnp.array([[1.0, 0.0, 0.0]], dtype=jnp.float64)
+    dyn_nh = _van_loan_kalman_step_dynamics(
+        jnp.asarray(a_mat), jnp.asarray(b_rate), f_gp, q_sde, h_gp,
+        0.5, has_tracks=True, obs_channels=c_nh_only,
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        _project_dynamics_channels(dyn_nh, c_alt_same_rank)
+    with pytest.raises(ValueError, match="does not match"):
+        _project_dynamics_channels(dyn_nh, sched.c_chan)
+
     # Traced obs_matrix fallback inside jax.grad must produce exact finite gradients
     win_2d = np.column_stack([starts[:, 0], ends[:, 0]])
 
@@ -554,6 +579,20 @@ def test_kalman_gp_dataset_loglike_cbm_grad_keeps_channel_compression() -> None:
     val, grad = jax.value_and_grad(_loss)(cbm.log_rates_free)
     assert math.isfinite(float(val))
     assert np.all(np.isfinite(np.asarray(grad)))
+    # Verify exact AD vs 4th-order central FD along a non-zero directional perturbation of log_rates_free
+    rng_dir = np.random.default_rng(20261130)
+    v_dir = rng_dir.standard_normal(cbm.log_rates_free.shape)
+    v_dir = v_dir / np.linalg.norm(v_dir)
+    dir_ad = float(np.dot(np.asarray(grad), v_dir))
+    assert abs(dir_ad) > 1e-3
+    dir_fd = float(
+        _fourth_order_central_fd(
+            lambda eps: float(_loss(cbm.log_rates_free + eps[0] * jnp.asarray(v_dir))),
+            np.array([0.0], dtype=np.float64),
+            step=1e-3,
+        )[0]
+    )
+    np.testing.assert_allclose(dir_ad, dir_fd, rtol=1e-7, atol=1e-8)
 
 
 # =============================================================================
@@ -709,6 +748,16 @@ def test_ragged_unpadded_windows_parity_and_dataset_sub_weights() -> None:
 
     np.testing.assert_allclose(ll_rag_seq, ll_pad_seq, rtol=1e-13, atol=1e-13)
     np.testing.assert_allclose(ll_rag_ass, ll_pad_seq, rtol=1e-11, atol=1e-11)
+
+    # Documented 1D sequence inputs: [(3,), (3,)] and mixed [(2,), (3,)] must normalize cleanly
+    seq_1d_3 = [np.array([0.0, 1.0, 1.0]), np.array([1.0, 2.0, 1.0])]
+    seq_1d_mix = [np.array([0.0, 1.0]), np.array([1.0, 2.0, 1.0])]
+    arr_2d_ref = np.array([[0.0, 1.0], [1.0, 2.0]], dtype=np.float64)
+    ll_ref_2 = float(kalman_gp_loglike(fx["A"], fx["b_rate"], kern, resid[:2], sigma[:2], arr_2d_ref, obs_matrix=c_obs[:2]))
+    ll_1d_3 = float(kalman_gp_loglike(fx["A"], fx["b_rate"], kern, resid[:2], sigma[:2], seq_1d_3, obs_matrix=c_obs[:2]))
+    ll_1d_mix = float(kalman_gp_associative_loglike(fx["A"], fx["b_rate"], kern, resid[:2], sigma[:2], seq_1d_mix, obs_matrix=c_obs[:2]))
+    np.testing.assert_allclose(ll_1d_3, ll_ref_2, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(ll_1d_mix, ll_ref_2, rtol=1e-11, atol=1e-11)
 
     # Verify _dataset_ragged_windows reads per-row ``sub_weights`` when present without global padding
     s_mock_1 = SimpleNamespace(
