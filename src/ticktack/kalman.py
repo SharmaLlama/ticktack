@@ -4,10 +4,14 @@ Houses:
 
 1. **Exact continuous-time state-space GP marginalization and smoothing**
    ([`KalmanGPResult`][ticktack.kalman.KalmanGPResult],
-   [`kalman_gp_marginal`][ticktack.kalman.kalman_gp_marginal]) for Markov
-   ``tinygp.kernels.quasisep`` Gaussian processes coupled to autonomous carbon
-   box models across point, sub-annual seasonal, and IntCal20-style multi-year
-   block-averaged observations with analytical Woodbury nuisance marginalization.
+   [`kalman_gp_marginal`][ticktack.kalman.kalman_gp_marginal],
+   [`kalman_gp_loglike`][ticktack.kalman.kalman_gp_loglike],
+   [`kalman_gp_dataset`][ticktack.kalman.kalman_gp_dataset],
+   [`kalman_gp_dataset_loglike`][ticktack.kalman.kalman_gp_dataset_loglike]) for
+   Markov ``tinygp.kernels.quasisep`` Gaussian processes coupled to autonomous
+   carbon box models across point, sub-annual seasonal, and IntCal20-style
+   multi-year block-averaged observations with Lyapunov gap-jump propagation and
+   analytical Woodbury nuisance marginalization.
 2. **Block-arrow linear-Gaussian solvers**
    ([`ArrowProblem`][ticktack.kalman.ArrowProblem],
    [`arrow_problem`][ticktack.kalman.arrow_problem],
@@ -20,7 +24,7 @@ Houses:
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -30,9 +34,10 @@ import tinygp.kernels as tgk
 from jax.typing import ArrayLike
 
 from ._utils import _concrete
+from . import data as _data, model as _model, solvers as _solvers
 
 if TYPE_CHECKING:
-    from .linear import CausalGPProjection
+    from .linear import CausalGPProjection, LinearMarginal
 
 __all__ = [
     "ArrowProblem",
@@ -41,7 +46,8 @@ __all__ = [
     "arrow_at",
     "arrow_problem",
     "canonical_pod_modes",
-    "kalman_gp_marginal",
+    "kalman_gp_dataset", "kalman_gp_dataset_loglike",
+    "kalman_gp_loglike", "kalman_gp_marginal",
 ]
 
 
@@ -662,6 +668,9 @@ class _KalmanStepDynamics(NamedTuple):
     sig_s_xi : jax.Array
         Step integral–state cross-covariance ``Σ_{sξ}(Δt)`` of shape
         ``(n_boxes, d_xi)``.
+    f_joint : jax.Array
+        Continuous-time joint ``(CBM + GP)`` drift matrix ``F_joint`` of shape
+        ``(d_xi, d_xi)`` in ``yr^-1``.
     """
 
     phi_xi: jax.Array
@@ -669,6 +678,7 @@ class _KalmanStepDynamics(NamedTuple):
     phi_s_xi: jax.Array
     sig_ss: jax.Array
     sig_s_xi: jax.Array
+    f_joint: jax.Array
 
 
 class _KalmanNuisanceSpec(NamedTuple):
@@ -786,8 +796,9 @@ class _KalmanForwardPass(NamedTuple):
     mx_filt_all : jax.Array
         Filtered nuisance sensitivity matrices ``M_{x, k|k}`` of shape
         ``(N_grid, d_state, p_nuis)``.
-    phi_seq : jax.Array
-        Step transition matrices ``Φ_k`` of shape ``(N_steps, d_state, d_state)``.
+    dynamics : _KalmanStepDynamics
+        Time-invariant step transition and step-integral covariance blocks used
+        to reconstruct ``Φ_k`` on the fly during the backward RTS pass.
     sin_all : jax.Array
         Standardized scalar innovations of shape ``(N_grid, max_simul)``.
     sex_all : jax.Array
@@ -803,7 +814,7 @@ class _KalmanForwardPass(NamedTuple):
     m_filt_all: jax.Array
     p_filt_all: jax.Array
     mx_filt_all: jax.Array
-    phi_seq: jax.Array
+    dynamics: _KalmanStepDynamics
     sin_all: jax.Array
     sex_all: jax.Array
     kg_all: jax.Array
@@ -875,32 +886,25 @@ def _normalize_concrete_windows(
         )
     starts = np.asarray(c_s, dtype=np.float64)
     ends = np.asarray(c_e, dtype=np.float64)
-    if starts.ndim == 1 and ends.ndim == 1 and starts.shape == ends.shape:
-        starts = starts[:, None]
-        ends = ends[:, None]
+    if starts.ndim == 1 and starts.shape == ends.shape:
+        starts, ends = starts[:, None], ends[:, None]
     elif starts.ndim != 2 or ends.shape != starts.shape:
         raise ValueError(
             "t_starts and t_ends must be matching 1D (N_d,) or 2D (N_d, M_sub) arrays; "
             f"got {starts.shape} and {ends.shape}."
         )
     n_obs, m_sub = starts.shape
-    if n_obs < 1:
-        raise ValueError("At least one observation window is required.")
-    if m_sub < 1:
-        raise ValueError("Observation windows must have at least 1 sub-window column (m_sub >= 1).")
-    if not (np.all(np.isfinite(starts)) and np.all(np.isfinite(ends))):
-        raise ValueError("Observation window timestamps (t_starts, t_ends) must be finite.")
-    if np.any(ends < starts):
-        raise ValueError("Seasonal windows require t_ends >= t_starts.")
+    if min(n_obs, m_sub) < 1:
+        raise ValueError("At least one observation window with m_sub >= 1 is required.")
+    if not np.all(np.isfinite(starts) & np.isfinite(ends)) or np.any(ends < starts):
+        raise ValueError("Observation window timestamps must be finite with t_ends >= t_starts.")
 
     if sub_weights is None:
         weights = np.full((n_obs, m_sub), 1.0 / m_sub, dtype=np.float64)
     else:
         w_arr = np.asarray(c_w, dtype=np.float64)
-        if not np.all(np.isfinite(w_arr)):
-            raise ValueError("sub_weights must contain finite values.")
-        if np.any(w_arr < 0.0):
-            raise ValueError("sub_weights must be non-negative.")
+        if not np.all(np.isfinite(w_arr) & (w_arr >= 0.0)):
+            raise ValueError("sub_weights must contain finite non-negative values.")
         try:
             w_raw = np.broadcast_to(w_arr, (n_obs, m_sub))
         except ValueError as exc:
@@ -964,17 +968,15 @@ def _resolve_kalman_time_grid(
 
 
 def _assign_kalman_tracks(
-    t_grid_np: np.ndarray,
+    t_grid_np: np.ndarray | tuple[float, int],
     starts_np: np.ndarray,
     ends_np: np.ndarray,
     weights_np: np.ndarray,
     step_dt: float,
 ) -> _TrackAssignment:
     """Map active sub-windows to ``t_grid_np`` indices and greedily colour interval tracks."""
-    n_grid = t_grid_np.shape[0]
-    dt = float(step_dt)
-    t0 = float(t_grid_np[0])
-    n_obs, m_sub = starts_np.shape
+    t0, n_grid = t_grid_np if isinstance(t_grid_np, tuple) else (float(t_grid_np[0]), t_grid_np.shape[0])
+    dt, n_obs, m_sub = float(step_dt), starts_np.shape[0], starts_np.shape[1]
 
     def _to_idx(val: float) -> int:
         k_float = (val - t0) / dt
@@ -982,7 +984,7 @@ def _assign_kalman_tracks(
         if abs(k_float - k_int) > 1e-7 or k_int < 0 or k_int >= n_grid:
             raise ValueError(
                 f"Observation boundary {val} is not aligned to uniform t_grid "
-                f"(t0={t0}, dt={dt}, t_end={float(t_grid_np[-1])}). "
+                f"(t0={t0}, dt={dt}, t_end={t0 + (n_grid - 1) * dt}). "
                 "Adjust dt (or n_substeps_per_year so 1 / n_substeps_per_year divides "
                 "all ring/seasonal boundary fractions), round boundaries to integer "
                 "multiples of dt, or pass an explicit aligned t_grid covering [t_starts, t_ends]."
@@ -1025,13 +1027,7 @@ def _assign_kalman_tracks(
             obs_track[i] = len(track_free_step)
             track_free_step.append(int(obs_e_max[i]))
 
-    return _TrackAssignment(
-        obs_s_min=obs_s_min,
-        obs_e_max=obs_e_max,
-        obs_track=obs_track,
-        sub_bounds=sub_bounds,
-        n_tracks=len(track_free_step),
-    )
+    return _TrackAssignment(obs_s_min, obs_e_max, obs_track, sub_bounds, len(track_free_step))
 
 
 def _build_seasonal_kalman_schedule(
@@ -1140,46 +1136,28 @@ def _prepare_kalman_nuisance(
 
     nuis_x = jnp.asarray(nuisance_design, dtype=jnp.float64)
     if nuis_x.ndim != 2 or nuis_x.shape[0] != n_obs:
-        raise ValueError(
-            f"nuisance_design must be a 2D array of shape ({n_obs}, p_nuis); "
-            f"got shape {nuis_x.shape}."
-        )
+        raise ValueError(f"nuisance_design must be a 2D array of shape ({n_obs}, p_nuis); got {nuis_x.shape}.")
     p_nuis = nuis_x.shape[1]
     if (nuisance_prior_sd is None) == (nuisance_prior_root is None):
         raise ValueError("Specify exactly one of nuisance_prior_sd or nuisance_prior_root.")
 
     if nuisance_prior_sd is not None:
         sd_raw = jnp.asarray(nuisance_prior_sd, dtype=jnp.float64)
-        if sd_raw.ndim > 1:
-            raise ValueError(
-                f"nuisance_prior_sd must be a scalar or 1D array of length {p_nuis}; "
-                f"got shape {sd_raw.shape}."
-            )
-        sd_vec = jnp.broadcast_to(sd_raw, (p_nuis,))
-        c_sd = _concrete(sd_vec)
-        if c_sd is not None and not np.all(np.isfinite(c_sd) & (c_sd > 0.0)):
-            raise ValueError("nuisance_prior_sd must be finite and strictly positive.")
-        nuis_root = jnp.diag(sd_vec)
+        c_sd = _concrete(sd_raw)
+        if sd_raw.ndim > 1 or (c_sd is not None and not np.all(np.isfinite(c_sd) & (c_sd > 0.0))):
+            raise ValueError("nuisance_prior_sd must be finite and strictly positive (scalar or 1D).")
+        nuis_root = jnp.diag(jnp.broadcast_to(sd_raw, (p_nuis,)))
     else:
         nuis_root = jnp.asarray(nuisance_prior_root, dtype=jnp.float64)
-        if nuis_root.ndim != 2 or nuis_root.shape != (p_nuis, p_nuis):
-            raise ValueError(
-                f"nuisance_prior_root must have shape ({p_nuis}, {p_nuis}); got {nuis_root.shape}."
-            )
         c_root = _concrete(nuis_root)
-        if c_root is not None and not np.all(np.isfinite(c_root)):
-            raise ValueError("nuisance_prior_root must contain finite entries.")
+        if nuis_root.shape != (p_nuis, p_nuis) or (c_root is not None and not np.all(np.isfinite(c_root))):
+            raise ValueError(f"nuisance_prior_root must have shape ({p_nuis}, {p_nuis}) with finite entries; got {nuis_root.shape}.")
 
     pm_raw = jnp.asarray(nuisance_prior_mean, dtype=jnp.float64)
-    if pm_raw.ndim > 1:
-        raise ValueError(
-            f"nuisance_prior_mean must be a scalar or 1D array of length {p_nuis}; "
-            f"got shape {pm_raw.shape}."
-        )
+    c_pm = _concrete(pm_raw)
+    if pm_raw.ndim > 1 or (c_pm is not None and not np.all(np.isfinite(c_pm))):
+        raise ValueError(f"nuisance_prior_mean must be a finite scalar or 1D array of length {p_nuis}.")
     nuis_mean = jnp.broadcast_to(pm_raw, (p_nuis,))
-    c_pm = _concrete(nuis_mean)
-    if c_pm is not None and not np.all(np.isfinite(c_pm)):
-        raise ValueError("nuisance_prior_mean must be finite.")
 
     return _KalmanNuisanceSpec(
         p_nuis=p_nuis,
@@ -1201,73 +1179,33 @@ def _van_loan_kalman_step_dynamics(
     has_tracks: bool,
 ) -> _KalmanStepDynamics:
     """Compute exact continuous-time Van Loan step transition and step-integral covariances."""
-    n_boxes = a_mat.shape[0]
-    d_gp = f_gp.shape[0]
+    n_boxes, d_gp = a_mat.shape[0], f_gp.shape[0]
     d_xi = n_boxes + d_gp
-    f_joint = jnp.block(
-        [
-            [a_mat, jnp.outer(b_eff, h_gp)],
-            [jnp.zeros((d_gp, n_boxes), dtype=jnp.float64), f_gp],
-        ]
-    )
+    f_joint = jnp.block([[a_mat, jnp.outer(b_eff, h_gp)], [jnp.zeros((d_gp, n_boxes), jnp.float64), f_gp]])
     q_joint = jsl.block_diag(jnp.zeros((n_boxes, n_boxes), dtype=jnp.float64), q_sde)
 
     if not has_tracks:
-        m_step_vl = (
-            jnp.block(
-                [
-                    [f_joint, q_joint],
-                    [jnp.zeros((d_xi, d_xi), dtype=jnp.float64), -f_joint.T],
-                ]
-            )
-            * step_dt
-        )
-        e_step = jsl.expm(m_step_vl)
+        e_step = jsl.expm(jnp.block([[f_joint, q_joint], [jnp.zeros((d_xi, d_xi), jnp.float64), -f_joint.T]]) * step_dt)
         phi_xi = e_step[:d_xi, :d_xi]
         sig_raw = e_step[:d_xi, d_xi:] @ phi_xi.T
-        sig_xi = 0.5 * (sig_raw + sig_raw.T)
-        return _KalmanStepDynamics(
-            phi_xi=phi_xi,
-            sig_xi=sig_xi,
-            phi_s_xi=jnp.zeros((n_boxes, d_xi), dtype=jnp.float64),
-            sig_ss=jnp.zeros((n_boxes, n_boxes), dtype=jnp.float64),
-            sig_s_xi=jnp.zeros((n_boxes, d_xi), dtype=jnp.float64),
-        )
+        z_sx = jnp.zeros((n_boxes, d_xi), dtype=jnp.float64)
+        return _KalmanStepDynamics(phi_xi, 0.5 * (sig_raw + sig_raw.T), z_sx, jnp.zeros((n_boxes, n_boxes), jnp.float64), z_sx, f_joint)
 
+    # Augment ξ = [δy; x_GP] with ds/dt = [I_n, 0] ξ inside the (2 d_xi + 2 n_boxes)
+    # Van Loan Hamiltonian [[F_aug, Q_aug], [0, -F_aug^T]] Δt so a single matrix
+    # exponential yields exact double-integral step covariance Σ_{ss}(Δt) and
+    # integral–state cross-covariance Σ_{sξ}(Δt) = E[:d_aug, d_aug:] @ Φ_aug^T.
     d_aug = n_boxes + d_xi
-    c_int = jnp.concatenate(
-        [
-            jnp.eye(n_boxes, dtype=jnp.float64),
-            jnp.zeros((n_boxes, d_gp), dtype=jnp.float64),
-        ],
-        axis=1,
-    )
-    f_aug = jnp.block(
-        [
-            [jnp.zeros((n_boxes, n_boxes), dtype=jnp.float64), c_int],
-            [jnp.zeros((d_xi, n_boxes), dtype=jnp.float64), f_joint],
-        ]
-    )
+    c_int = jnp.concatenate([jnp.eye(n_boxes, dtype=jnp.float64), jnp.zeros((n_boxes, d_gp), dtype=jnp.float64)], axis=1)
+    f_aug = jnp.block([[jnp.zeros((n_boxes, n_boxes), dtype=jnp.float64), c_int], [jnp.zeros((d_xi, n_boxes), dtype=jnp.float64), f_joint]])
     q_aug = jsl.block_diag(jnp.zeros((n_boxes, n_boxes), dtype=jnp.float64), q_joint)
-    m_aug_vl = (
-        jnp.block(
-            [
-                [f_aug, q_aug],
-                [jnp.zeros((d_aug, d_aug), dtype=jnp.float64), -f_aug.T],
-            ]
-        )
-        * step_dt
-    )
-    e_aug = jsl.expm(m_aug_vl)
+    e_aug = jsl.expm(jnp.block([[f_aug, q_aug], [jnp.zeros((d_aug, d_aug), jnp.float64), -f_aug.T]]) * step_dt)
     phi_aug = e_aug[:d_aug, :d_aug]
     sig_aug = e_aug[:d_aug, d_aug:] @ phi_aug.T
     sig_aug = 0.5 * (sig_aug + sig_aug.T)
     return _KalmanStepDynamics(
-        phi_xi=phi_aug[n_boxes:, n_boxes:],
-        sig_xi=sig_aug[n_boxes:, n_boxes:],
-        phi_s_xi=phi_aug[:n_boxes, n_boxes:],
-        sig_ss=sig_aug[:n_boxes, :n_boxes],
-        sig_s_xi=sig_aug[:n_boxes, n_boxes:],
+        phi_aug[n_boxes:, n_boxes:], sig_aug[n_boxes:, n_boxes:], phi_aug[:n_boxes, n_boxes:],
+        sig_aug[:n_boxes, :n_boxes], sig_aug[:n_boxes, n_boxes:], f_joint,
     )
 
 
@@ -1414,45 +1352,27 @@ def _run_kalman_forward_pass(
         nuis_u_raw,
     )
 
-    def _forward_step(
-        carry: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
-        k_step: jax.Array,
-    ):
+    def _forward_step(carry, k_step: jax.Array):
         m_prev, p_prev, mx_prev, ll_acc = carry
         phi_k, sig_k = _build_kalman_step_matrices(k_step, schedule, dynamics)
-        m_pred = phi_k @ m_prev
         p_pred = phi_k @ p_prev @ phi_k.T + sig_k
-        p_pred = 0.5 * (p_pred + p_pred.T)
-        mx_pred = phi_k @ mx_prev
         upd = _node_measurement_updates(
-            m_pred, p_pred, mx_pred, k_step + 1, schedule, resid_shifted, r_vars, nuis_u_raw
+            phi_k @ m_prev, 0.5 * (p_pred + p_pred.T), phi_k @ mx_prev, k_step + 1, schedule, resid_shifted, r_vars, nuis_u_raw
         )
         return (
             (upd.mean, upd.cov, upd.m_extra, ll_acc + upd.ll_node),
-            (
-                upd.mean,
-                upd.cov,
-                upd.m_extra,
-                phi_k,
-                upd.std_innov,
-                upd.std_extra,
-                upd.k_gain,
-                upd.inv_sqrt_s,
-            ),
+            (upd.mean, upd.cov, upd.m_extra, upd.std_innov, upd.std_extra, upd.k_gain, upd.inv_sqrt_s),
         )
 
-    (_, _, _, log_norm), scan_out = jax.lax.scan(
-        _forward_step,
-        (node0.mean, node0.cov, node0.m_extra, node0.ll_node),
-        jnp.arange(n_steps, dtype=jnp.int32),
+    (_, _, _, log_norm), (m_seq, p_seq, mx_seq, sin_seq, sex_seq, kg_seq, isqs_seq) = jax.lax.scan(
+        _forward_step, (node0.mean, node0.cov, node0.m_extra, node0.ll_node), jnp.arange(n_steps, dtype=jnp.int32)
     )
-    m_seq, p_seq, mx_seq, phi_seq, sin_seq, sex_seq, kg_seq, isqs_seq = scan_out
     return _KalmanForwardPass(
         log_norm=log_norm,
         m_filt_all=jnp.concatenate([node0.mean[None, :], m_seq], axis=0),
         p_filt_all=jnp.concatenate([node0.cov[None, :, :], p_seq], axis=0),
         mx_filt_all=jnp.concatenate([node0.m_extra[None, :, :], mx_seq], axis=0),
-        phi_seq=phi_seq,
+        dynamics=dynamics,
         sin_all=jnp.concatenate([node0.std_innov[None, :], sin_seq], axis=0),
         sex_all=jnp.concatenate([node0.std_extra[None, :, :], sex_seq], axis=0),
         kg_all=jnp.concatenate([node0.k_gain[None, :, :], kg_seq], axis=0),
@@ -1509,17 +1429,16 @@ def _run_kalman_rts_smoother(
     uncontrollable multi-box CBM modes, then restores marginalized nuisance
     uncertainty ``M_{x, k|N} Σ_{ω|d} M_{x, k|N}ᵀ`` by the law of total covariance.
     """
-    d_state = fwd.m_filt_all.shape[1]
+    n_grid, d_state = fwd.m_filt_all.shape
     p_nuis = fwd.mx_filt_all.shape[2]
     eye_d = jnp.eye(d_state, dtype=jnp.float64)
-    phi_pad = jnp.concatenate(
-        [jnp.zeros((1, d_state, d_state), dtype=jnp.float64), fwd.phi_seq], axis=0
-    )
 
     def _rts_adjoint_step(carry, inputs):
         lam_fut, cap_fut, lam_x_fut = carry
-        m_f, p_f, mx_f, phi_prev, h_s, act_s, kg_s, isqs_s, sin_s, sex_s = inputs
-
+        k_node, m_f, p_f, mx_f, h_s, act_s, kg_s, isqs_s, sin_s, sex_s = inputs
+        # Bryson–Frazier backward adjoint update: computes m_{k|N} = m_{k|k} + P_{k|k} λ
+        # and P_{k|N} = P_{k|k} - P_{k|k} Λ P_{k|k} without ever inverting P_{k+1|k},
+        # avoiding 0/0 singularities on freshly reset zero-variance accumulator tracks.
         m_s = m_f + p_f @ lam_fut
         delta_p = p_f - p_f @ cap_fut @ p_f
         p_s = 0.5 * (delta_p + delta_p.T)
@@ -1539,6 +1458,8 @@ def _run_kalman_rts_smoother(
             cap = jnp.where(act, new_cap, cap)
             lam_x = jnp.where(act, new_lam_x, lam_x)
 
+        phi_step, _ = _build_kalman_step_matrices(jnp.maximum(k_node - 1, 0), schedule, fwd.dynamics)
+        phi_prev = jnp.where(k_node > 0, phi_step, 0.0)
         cap_prev = phi_prev.T @ cap @ phi_prev
         return (
             (phi_prev.T @ lam, 0.5 * (cap_prev + cap_prev.T), phi_prev.T @ lam_x),
@@ -1554,10 +1475,10 @@ def _run_kalman_rts_smoother(
         _rts_adjoint_step,
         init_adj,
         (
+            jnp.arange(n_grid, dtype=jnp.int32),
             marg.m_filt_adj,
             fwd.p_filt_all,
             fwd.mx_filt_all,
-            phi_pad,
             schedule.node_h_full,
             schedule.node_obs_active,
             fwd.kg_all,
@@ -1568,10 +1489,19 @@ def _run_kalman_rts_smoother(
         reverse=True,
     )
     if p_nuis > 0:
+        # Law of total covariance: Cov(x_k | d) = E_ω[Cov(x_k | d, ω)] + M_{x,k|N} Cov(ω | d) M_{x,k|N}^T.
         p_smooth = p_smooth + jnp.einsum(
             "tik,kl,tjl->tij", mx_smooth, marg.cov_omega_nuis, mx_smooth
         )
     return m_smooth, p_smooth
+
+
+def _extract_markov_sde(kernel: tgk.Kernel, caller: str) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Extract ``(f_gp, q_sde, h_gp)`` or raise ``ValueError`` for non-Markov kernels."""
+    sde = _try_extract_sde(kernel)
+    if sde is None:
+        raise ValueError(f"{caller} requires a Markov / quasisep kernel; got {type(kernel).__name__!r}.")
+    return sde[0], sde[1], sde[3]
 
 
 # shape-exempt(carbon): existing public API moved from linear.py preserving 20-parameter signature until Decision 5.3 surface cleanup
@@ -1687,14 +1617,7 @@ def kalman_gp_marginal(
         ``t_grid`` are traced or misaligned, ``sigma`` is non-positive, or
         nuisance shapes/priors are invalid.
     """
-    sde = _try_extract_sde(kernel)
-    if sde is None:
-        raise ValueError(
-            f"kalman_gp_marginal requires a Markov / quasisep kernel; got "
-            f"{type(kernel).__name__!r}. Use project_causal_gp for non-Markov kernels."
-        )
-    f_gp, q_sde, _, h_gp = sde
-
+    f_gp, q_sde, h_gp = _extract_markov_sde(kernel, "kalman_gp_marginal")
     a_mat, b_eff, n_boxes = _validate_cbm_system(A, b, alpha_unit)
     c_starts, c_ends, c_weights = _normalize_concrete_windows(t_starts, t_ends, sub_weights)
     n_obs = c_starts.shape[0]
@@ -1738,21 +1661,317 @@ def kalman_gp_marginal(
     cbm_var = jnp.diagonal(p_smooth[:, cbm_slice, cbm_slice], axis1=1, axis2=2)
     q_var = jnp.einsum("i,tij,j->t", h_gp, p_smooth[:, gp_slice, gp_slice], h_gp)
     return KalmanGPResult(
-        loglike=marg.loglike,
-        t_grid=jnp.asarray(t_grid_np, dtype=jnp.float64),
-        production_mean=m_smooth[:, gp_slice] @ h_gp,
-        production_var=jnp.maximum(q_var, 0.0),
-        cbm_state_mean=m_smooth[:, cbm_slice],
-        cbm_state_var=jnp.maximum(cbm_var, 0.0),
-        nuisance_mean=marg.nuisance_mean,
-        nuisance_cov=marg.nuisance_cov,
+        marg.loglike, jnp.asarray(t_grid_np, jnp.float64), m_smooth[:, gp_slice] @ h_gp,
+        jnp.maximum(q_var, 0.0), m_smooth[:, cbm_slice], jnp.maximum(cbm_var, 0.0),
+        marg.nuisance_mean, marg.nuisance_cov,
     )
 
 
+# =============================================================================
+# 4. Carry-Only Lyapunov Gap-Jump Marginal Log-Likelihood & Dataset Bridges
+# =============================================================================
+
+
+def _resolve_auto_step_dt(win_np: tuple[np.ndarray, np.ndarray, np.ndarray]) -> float:
+    """Select the largest exact commensurate step ``dt`` dividing all active boundaries."""
+    s_act, e_act = win_np[0][win_np[2] > 0.0], win_np[1][win_np[2] > 0.0]
+    t0, offsets = float(np.min(s_act)), np.concatenate([s_act - np.min(s_act), e_act - np.min(s_act)])
+    for cand in (1.0, 0.5, 0.25, 1.0 / 12.0, 0.1, 1.0 / 24.0, 0.05, 1.0 / 48.0, 0.02, 0.01, 1.0 / 240.0, 0.001):
+        if float(np.max(np.abs(offsets / cand - np.round(offsets / cand)))) <= 1e-7:
+            return cand
+    raise ValueError(f"Window boundaries from t0={t0} are not commensurate with a uniform sub-annual step dt.")
+
+
+def _qr_accum_nuisance(qr_state, sin_s: jax.Array, sex_s: jax.Array):
+    """Update ``O(p_nuis²)`` reduced-QR + DGKS sufficient statistics without squaring ``κ(U)``."""
+    r_mat, z_vec, q_res = qr_state
+    if r_mat.shape[0] == 0:
+        return r_mat, z_vec, q_res + jnp.sum(jnp.square(sin_s))
+    q_red, r_new = jnp.linalg.qr(jnp.concatenate([r_mat, sex_s], axis=0), mode="reduced")
+    v_cat = jnp.concatenate([z_vec, sin_s], axis=0)
+    z_1, v_p = q_red.T @ v_cat, v_cat - q_red @ (q_red.T @ v_cat)
+    return r_new, z_1 + q_red.T @ v_p, q_res + jnp.sum(jnp.square(v_p - q_red @ (q_red.T @ v_p)))
+
+
+def _build_compressed_kalman_schedule(win_np: tuple[np.ndarray, np.ndarray, np.ndarray], c_obs: jax.Array, r_vars: jax.Array, step_dt: float):
+    """Map active clusters onto compressed steps, unique gaps, and sparse measurement rows."""
+    s_np, e_np, w_np = win_np
+    t0, t_max = float(np.min(s_np[w_np > 0.0])), float(np.max(e_np[w_np > 0.0]))
+    tracks = _assign_kalman_tracks((t0, max(round((t_max - t0) / step_dt), 1) + 1), s_np, e_np, w_np, step_dt)
+    n_obs, n_tr, order = s_np.shape[0], tracks.n_tracks, np.lexsort((tracks.obs_e_max, tracks.obs_s_min))
+    s_ord, e_ord = tracks.obs_s_min[order], tracks.obs_e_max[order]
+    run_max = np.maximum.accumulate(e_ord)
+    splits = np.flatnonzero(s_ord[1:] > run_max[:-1]) + 1
+    cl_s, cl_e = s_ord[np.r_[0, splits]], run_max[np.r_[splits - 1, n_obs - 1]]
+    obs_cl = np.searchsorted(splits, np.argsort(order), side="right")
+    cl_u = np.r_[0, np.cumsum(cl_e[:-1] - cl_s[:-1] + 1)]
+    n_steps, sh = int(cl_u[-1] + (cl_e[-1] - cl_s[-1])), cl_u[obs_cl] - cl_s[obs_cl]
+    u_nodes, m_inv = np.unique(tracks.obs_e_max + sh, return_inverse=True)
+    m_meas, max_simul = u_nodes.size, int(np.max(np.bincount(m_inv)))
+    m_idx, m_act, m_tr = np.zeros((m_meas, max_simul), np.int32), np.zeros((m_meas, max_simul), bool), np.full((m_meas, max_simul), -1, np.int32)
+    n_ch, n_pad, fill = max((n_steps + 255) // 256, 1), max((n_steps + 255) // 256, 1) * 256, np.zeros(m_meas, np.int32)
+    op_gap, op_mrow = np.full(n_pad, -2, np.int32), np.full(n_pad, -1, np.int32)
+    op_gap[:n_steps], u_steps = -1, np.zeros(1, np.float64)
+    if cl_s.size > 1:
+        u_steps, op_gap[cl_u[1:] - 1] = np.unique(cl_s[1:] - cl_e[:-1], return_inverse=True)
+    op_mrow[u_nodes[u_nodes > 0] - 1] = np.flatnonzero(u_nodes > 0)
+    op_keep, op_rate, op_obs = np.zeros((n_pad, n_tr)), np.zeros((n_pad, n_tr)), np.zeros((n_pad, n_tr), np.int32)
+    for i in range(n_obs):
+        r, tr, d = int(m_inv[i]), int(tracks.obs_track[i]), int(sh[i])
+        m_idx[r, fill[r]], m_act[r, fill[r]], m_tr[r, fill[r]], fill[r] = i, True, tr, fill[r] + 1
+        if tr >= 0:
+            s_u, e_u = int(tracks.obs_s_min[i]) + d, int(tracks.obs_e_max[i]) + d
+            op_obs[s_u:e_u, tr], op_keep[s_u + 1 : e_u, tr] = i, 1.0
+            for ks, ke, wm in tracks.sub_bounds[i]:
+                if ke <= ks:
+                    raise ValueError("Zero-width point sub-windows cannot be combined with positive-width sub-windows.")
+                op_rate[ks + d : ke + d, tr] += wm / ((ke - ks) * step_dt)
+    ch_xs = (jnp.asarray(op_gap.reshape(n_ch, 256)), jnp.asarray(op_keep.reshape(n_ch, 256, n_tr)), jnp.asarray(op_rate.reshape(n_ch, 256, n_tr)), jnp.asarray(op_obs.reshape(n_ch, 256, n_tr)), jnp.asarray(op_mrow.reshape(n_ch, 256)))
+    return n_tr, max_simul, n_steps, step_dt, (0 if u_nodes[0] == 0 else -1), jnp.asarray(u_steps * step_dt, jnp.float64), ch_xs, (jnp.asarray(m_idx), jnp.asarray(m_act), jnp.asarray(m_tr)), c_obs, r_vars
+
+
+def _run_compressed_kalman_loglike(comp_sched, dynamics: _KalmanStepDynamics, sigma_xi_inf: jax.Array, nuis: _KalmanNuisanceSpec) -> jax.Array:
+    """Run carry-only checkpointed Joseph filter with Lyapunov gap jumps."""
+    n_tr, max_simul, n_steps, _, node0_row, uniq_gap_dts, ch_xs, (m_idx, m_act, m_tr), c_obs, r_vars = comp_sched
+    d_xi, p_nuis, d_gp = sigma_xi_inf.shape[0], nuis.p_nuis, sigma_xi_inf.shape[0] - c_obs.shape[1]
+    phi_gaps = jax.vmap(lambda dt_g: jsl.expm(dynamics.f_joint * dt_g))(uniq_gap_dts)
+    z_tt, z_txi, z_gp = jnp.zeros((n_tr, n_tr), jnp.float64), jnp.zeros((n_tr, d_xi), jnp.float64), jnp.zeros((d_gp,), jnp.float64)
+
+    def _meas_row(state_c, r_id):
+        mc, pc, mxc, ll_c, qr_c = state_c
+        sin_l, sex_l = [], []
+        for sl in range(max_simul):
+            idx_i, act_i, tr_i = m_idx[r_id, sl], m_act[r_id, sl], m_tr[r_id, sl]
+            h_i = jnp.concatenate([jax.nn.one_hot(tr_i, n_tr, dtype=jnp.float64), jnp.where(tr_i >= 0, 0.0, c_obs[idx_i]), z_gp])
+            upd = _joseph_scalar_update(mc, pc, h_i, nuis.resid_shifted[idx_i], r_vars[idx_i], act_i, jnp.concatenate([nuis.nuis_u_raw[idx_i][None, :], mxc], axis=0))
+            mc, pc, mxc, ll_c = upd.mean, upd.cov, upd.m_extra, ll_c + upd.delta_log_norm
+            sin_l, sex_l = sin_l + [upd.std_innov], sex_l + [upd.std_extra_row]
+        return mc, pc, mxc, ll_c, _qr_accum_nuisance(qr_c, jnp.stack(sin_l), jnp.stack(sex_l))
+
+    c0 = (jnp.zeros((n_tr + d_xi,), jnp.float64), jsl.block_diag(z_tt, sigma_xi_inf), jnp.zeros((n_tr + d_xi, p_nuis), jnp.float64), jnp.asarray(0.0, jnp.float64), (jnp.eye(p_nuis, dtype=jnp.float64), jnp.zeros((p_nuis,), jnp.float64), jnp.asarray(0.0, jnp.float64)))
+    carry = _meas_row(c0, jnp.int32(node0_row)) if node0_row >= 0 else c0
+
+    def _gap_pred(s, g_idx):
+        phi_g = phi_gaps[jnp.maximum(g_idx, 0)]
+        # Continuous-time Lyapunov gap-jump contraction: since F_joint Σ_∞ + Σ_∞ F_joint^T
+        # + Q_joint = 0, integrated gap noise equals Σ_∞ - Φ_gap Σ_∞ Φ_gap^T, avoiding
+        # (2 d_xi x 2 d_xi) Van Loan -F_joint^T overflow on multi-century/millennial gaps.
+        p_xi = sigma_xi_inf + phi_g @ (s[1][n_tr:, n_tr:] - sigma_xi_inf) @ phi_g.T
+        return jnp.concatenate([jnp.zeros((n_tr,), jnp.float64), phi_g @ s[0][n_tr:]]), jnp.block([[z_tt, z_txi], [z_txi.T, 0.5 * (p_xi + p_xi.T)]]), jnp.concatenate([jnp.zeros((n_tr, p_nuis), jnp.float64), phi_g @ s[2][n_tr:]])
+
+    def _act_pred(s, kp_k, rt_k, ob_k):
+        wk_k = rt_k[:, None] * c_obs[ob_k]
+        phi_k, sig_k = (dynamics.phi_xi, dynamics.sig_xi) if n_tr == 0 else (jnp.block([[jnp.diag(kp_k), wk_k @ dynamics.phi_s_xi], [z_txi.T, dynamics.phi_xi]]), jnp.block([[wk_k @ dynamics.sig_ss @ wk_k.T, wk_k @ dynamics.sig_s_xi], [(wk_k @ dynamics.sig_s_xi).T, dynamics.sig_xi]]))
+        p_p = phi_k @ s[1] @ phi_k.T + sig_k
+        return phi_k @ s[0], 0.5 * (p_p + p_p.T), phi_k @ s[2]
+
+    def _step(c_in, step_in):
+        g_idx, kp_k, rt_k, ob_k, m_row = step_in
+        mc, pc, mxc, ll_c, qr_c = c_in
+        mp, pp, mxp = jax.lax.cond(g_idx >= 0, lambda s: _gap_pred(s, g_idx), lambda s: _act_pred(s, kp_k, rt_k, ob_k), (mc, pc, mxc))
+        c_nx = jax.lax.cond(m_row >= 0, lambda pc_in: _meas_row(pc_in, jnp.maximum(m_row, 0)), lambda pc_in: pc_in, (mp, pp, mxp, ll_c, qr_c))
+        return jax.lax.cond(g_idx == -2, lambda _: c_in, lambda _: c_nx, None), None
+
+    @jax.checkpoint
+    def _chunk(c_in, ch_in):
+        return jax.lax.scan(_step, c_in, ch_in)[0], None
+
+    _, _, _, log_norm, (r_fin, _, quad_fin) = jax.lax.scan(_chunk, carry, ch_xs)[0] if n_steps > 0 else carry
+    return log_norm - 0.5 * quad_fin - (jnp.sum(jnp.log(jnp.abs(jnp.diag(r_fin)))) if p_nuis > 0 else 0.0)
+
+
+def _eval_compressed_loglike(a_mat: jax.Array, b_eff: jax.Array, kernel: tgk.Kernel, comp_sched, nuis: _KalmanNuisanceSpec) -> jax.Array:
+    """Assemble stationary covariance, Van Loan step dynamics, and run compressed filter."""
+    f_gp, q_sde, h_gp = _extract_markov_sde(kernel, "kalman_gp_loglike")
+    _, _, sigma_xi_inf = stationary_cbm_gp_cov(a_mat, b_eff, kernel, alpha_unit=1.0, return_full_state=True)
+    dynamics = _van_loan_kalman_step_dynamics(a_mat, b_eff, f_gp, q_sde, h_gp, comp_sched[3], has_tracks=comp_sched[0] > 0)
+    return _run_compressed_kalman_loglike(comp_sched, dynamics, sigma_xi_inf, nuis)
+
+
+def kalman_gp_loglike(A: ArrayLike, b: ArrayLike, kernel: tgk.Kernel, resid: ArrayLike, sigma: ArrayLike, windows: ArrayLike, *, obs_matrix: ArrayLike | None = None, nuisance: LinearMarginal | None = None) -> jax.Array:
+    """Compute carry-only state-space GP marginal log-likelihood with Lyapunov gap jumps.
+
+    Evaluates the Gaussian marginal log-likelihood ``ln p(d | m_0, φ)`` in nats
+    via a carry-only Joseph Kalman scan, propagating across unmeasured gaps via
+    the continuous-time Lyapunov identity ``Σ_∞ + Φ_gap (P - Σ_∞) Φ_gapᵀ`` and
+    marginalizing linear nuisance offsets via reduced QR. Agrees with
+    [`kalman_gp_marginal`][ticktack.kalman.kalman_gp_marginal] and the dense
+    SciPy double-integral MVN oracle to ``rtol=1e-11`` (verified in
+    ``test_kalman_intcal_scale.py``).
+
+    Parameters
+    ----------
+    A : array-like
+        Hurwitz carbon-box rate matrix of shape ``(n_boxes, n_boxes)`` in ``yr^-1``.
+    b : array-like
+        Effective cosmic-ray production input vector ``alpha_unit * b_branch``
+        of shape ``(n_boxes,)`` in ``yr^-1`` inventory units per unit ``δq``.
+    kernel : tinygp.kernels.Kernel
+        Stationary Markov / ``tinygp.kernels.quasisep`` GP kernel over ``δq(t)``
+        (time argument in ``yr``).
+    resid : array-like
+        1D observation residual vector ``d - m_0`` of shape ``(N_d,)`` in data
+        units (typically ``‰`` for ``Δ¹⁴C``).
+    sigma : float or array-like
+        Strictly positive finite 1σ measurement standard deviations (scalar or
+        1D array of shape ``(N_d,)``, same units as ``resid``).
+    windows : array-like
+        Concrete observation timestamps in ``yr``: shape ``(N_d,)`` for point
+        epochs, ``(N_d, 2)`` with columns ``[t_start, t_end]``, ``(N_d, M_sub, 2)``
+        for equal-weight seasonal sub-windows, or ``(N_d, M_sub, 3)`` with weights.
+    obs_matrix : array-like, optional
+        Observation readout matrix ``C_obs`` of shape ``(N_d, n_boxes)`` mapping
+        box inventories ``δy`` to data units. Defaults to unit readout on box ``0``.
+    nuisance : LinearMarginal, optional
+        Gaussian linear nuisance prior ``w ~ N(prior_mean, prior_root prior_rootᵀ)``
+        marginalized analytically via reduced QR.
+
+    Returns
+    -------
+    jax.Array
+        Scalar ``float64`` marginal log-likelihood in nats.
+    """
+    a_mat, b_eff, n_boxes = _validate_cbm_system(A, b, 1.0)
+    c_win = _concrete(windows)
+    if c_win is None:
+        raise ValueError("windows must be a concrete array to build the static Kalman schedule.")
+    w_arr = np.asarray(c_win, dtype=np.float64)
+    if w_arr.ndim == 1 or (w_arr.ndim == 2 and w_arr.shape[1] == 2):
+        s_in, e_in, w_in = (w_arr, None, None) if w_arr.ndim == 1 else (w_arr[:, 0], w_arr[:, 1], None)
+    elif w_arr.ndim == 3 and w_arr.shape[2] in (2, 3):
+        s_in, e_in, w_in = w_arr[:, :, 0], w_arr[:, :, 1], (None if w_arr.shape[2] == 2 else w_arr[:, :, 2])
+    else:
+        raise ValueError(f"windows must have shape (N_d,), (N_d, 2), or (N_d, M, 2|3); got {w_arr.shape}.")
+    win_np = _normalize_concrete_windows(s_in, e_in, w_in)
+    step_dt, n_obs = _resolve_auto_step_dt(win_np), win_np[0].shape[0]
+    resid_arr, sd_arr = _validate_resid_and_sigma(resid, sigma, n_obs)
+    c_obs = _build_obs_matrix(n_obs, n_boxes, obs_matrix=obs_matrix)
+    if nuisance is not None and (not isinstance(nuisance, LinearMarginal) or nuisance.design.shape[0] != n_obs):
+        raise ValueError("nuisance must be a LinearMarginal with design row count matching windows.")
+    nuis = _prepare_kalman_nuisance(resid_arr, None, 0.0, None, None) if nuisance is None else _KalmanNuisanceSpec(nuisance.prior_root.shape[1], resid_arr - nuisance.design @ nuisance.prior_mean, nuisance.design @ nuisance.prior_root, nuisance.prior_mean, nuisance.prior_root)
+    comp = _build_compressed_kalman_schedule(win_np, c_obs, jnp.square(sd_arr), step_dt)
+    return _eval_compressed_loglike(a_mat, b_eff, kernel, comp, nuis)
+
+
+def _extract_dataset_kalman_obs(model: _model.RadiocarbonModel, dataset: _data.Dataset, dt: float | None):
+    """Extract autonomous CBM matrices, padded sub-windows, residuals, and box readout."""
+    if not isinstance(model, _model.RadiocarbonModel) or not isinstance(dataset, _data.Dataset):
+        raise TypeError("kalman_gp_dataset requires (model: RadiocarbonModel, dataset: Dataset).")
+    if _solvers._cbm_has_nonautonomous_masses(model.cbm):
+        raise ValueError("State-space Kalman GP requires an autonomous CarbonBoxModel.")
+    m_max = max(int(s.sub_t_starts.shape[1]) for s in dataset.series)
+    s_np = np.vstack([np.pad(s.sub_t_starts, ((0, 0), (0, m_max - s.sub_t_starts.shape[1])), mode="edge") for s in dataset.series])
+    e_np = np.vstack([np.pad(s.sub_t_ends, ((0, 0), (0, m_max - s.sub_t_ends.shape[1])), mode="edge") for s in dataset.series])
+    w_np = np.vstack([np.pad(np.broadcast_to(s.seasonal_weights.weights, s.sub_t_starts.shape), ((0, 0), (0, m_max - s.sub_t_starts.shape[1]))) for s in dataset.series])
+    step_dt = _resolve_auto_step_dt((s_np, e_np, w_np)) if dt is None else _resolve_kalman_time_grid(None, s_np, e_np, dt, c_weights=w_np)[1]
+    a_mat, b_vec, m_rel = model.cbm.matrix_A(), model.cbm.production_vector(), model.cbm.relative_reservoir_masses()
+    y_ss = model.cbm.steady_state_c14(q_std=model.q_std, alpha_unit=model.alpha_unit)
+    y_trop, box_idx = jnp.sum(y_ss[jnp.asarray(model.cbm.topology.trop_box_indices, dtype=jnp.int32)]), jnp.array([model._box_index_for_series(s) for s in dataset.series for _ in range(s.n_obs)], dtype=jnp.int32)
+    c_obs = jax.nn.one_hot(box_idx, a_mat.shape[0], dtype=jnp.float64) * (1000.0 / (y_trop * m_rel[box_idx]))[:, None]
+    return a_mat, b_vec, (s_np, e_np, w_np), step_dt, dataset.d14c_flat - jnp.asarray(model.predict_d14c(dataset, concat=True), dtype=jnp.float64), c_obs, ((y_ss / y_trop) / m_rel)[box_idx]
+
+
+def _build_dataset_offset_prior(dataset: _data.Dataset, obs_ratios: jax.Array, offset_mode: str, global_sd: float, lab_sd: float):
+    """Build ``(design, prior_mean, prior_sd)`` for ``offset_mode`` on ``dataset``."""
+    c_gsd, c_lsd = _concrete(global_sd), _concrete(lab_sd)
+    if c_gsd is None or c_lsd is None or offset_mode not in ("hierarchical", "per_series", "shared", "none"):
+        raise ValueError(f"Invalid offset_mode {offset_mode!r} or traced offset prior standard deviations.")
+    gsd, lsd = float(c_gsd), float(c_lsd)
+    if offset_mode != "none" and not (math.isfinite(gsd) and gsd > 0.0):
+        raise ValueError(f"global_offset_prior_sd must be finite and > 0; got {gsd!r}.")
+    if offset_mode == "hierarchical":
+        if not (math.isfinite(lsd) and lsd >= 0.0):
+            raise ValueError(f"lab_offset_prior_sd must be finite and >= 0; got {lsd!r}.")
+        return hierarchical_offset_design(dataset.series_indices, n_series=dataset.n_series, box_activity_ratios=obs_ratios, global_prior_sd=gsd, lab_prior_sd=lsd)
+    if offset_mode == "per_series":
+        return dataset.lab_offset_design_matrix(), 0.0, jnp.full((dataset.n_series,), gsd, dtype=jnp.float64)
+    return (obs_ratios[:, None], 0.0, gsd) if offset_mode == "shared" else (None, 0.0, None)
+
+
+def kalman_gp_dataset_loglike(model: _model.RadiocarbonModel, dataset: _data.Dataset, kernel: tgk.Kernel, *, dt: float | None = 1.0 / 24.0, offset_mode: Literal["hierarchical", "per_series", "shared", "none"] = "hierarchical", global_offset_prior_sd: float = 200.0, lab_offset_prior_sd: float = 1.5) -> jax.Array:
+    """Evaluate carry-only state-space GP marginal log-likelihood on ``(model, dataset)``.
+
+    Subtracts ``model.predict_d14c(dataset, concat=True)`` from ``dataset.d14c_flat``,
+    routes each series to its hemisphere/reservoir box with linear conversion
+    ``1000 / (y_trop * m_rel[box])`` (``‰ kg^-1``), marginalizes baseline offsets,
+    and propagates across unmeasured gaps via Lyapunov contractions. Agrees with
+    [`kalman_gp_dataset`][ticktack.kalman.kalman_gp_dataset] and the dense SciPy
+    double-integral MVN oracle to ``rtol=1e-11`` (verified in
+    ``test_kalman_intcal_scale.py``).
+
+    Parameters
+    ----------
+    model : RadiocarbonModel
+        Autonomous radiocarbon model providing the CBM and deterministic baseline.
+    dataset : Dataset
+        Audited single- or multi-series radiocarbon dataset (``‰``).
+    kernel : tinygp.kernels.Kernel
+        Stationary Markov / ``tinygp.kernels.quasisep`` GP kernel over ``δq(t)``
+        (``atoms cm^-2 s^-1``; time in ``yr``).
+    dt : float or None, default 1/24
+        Uniform step spacing in ``yr`` (or ``None`` for largest commensurate step).
+    offset_mode : {"hierarchical", "per_series", "shared", "none"}, default "hierarchical"
+        Analytical baseline ``Δ¹⁴C`` offset marginalization model.
+    global_offset_prior_sd : float, default 200.0
+        Prior 1σ standard deviation on the global baseline offset (``‰``).
+    lab_offset_prior_sd : float, default 1.5
+        Prior 1σ standard deviation on per-series laboratory offsets (``‰``).
+
+    Returns
+    -------
+    jax.Array
+        Scalar ``float64`` marginal log-likelihood ``ln p(d | model, kernel)`` in nats.
+    """
+    a_mat, b_vec, win_np, step_dt, resid, c_obs, obs_ratios = _extract_dataset_kalman_obs(model, dataset, dt)
+    h_off, mu_off, sd_off = _build_dataset_offset_prior(dataset, obs_ratios, offset_mode, global_offset_prior_sd, lab_offset_prior_sd)
+    comp = _build_compressed_kalman_schedule(win_np, c_obs, jnp.square(dataset.sigma_flat), step_dt)
+    return _eval_compressed_loglike(a_mat, model.alpha_unit * b_vec, kernel, comp, _prepare_kalman_nuisance(resid, h_off, mu_off, sd_off, None))
+
+
+def kalman_gp_dataset(model: _model.RadiocarbonModel, dataset: _data.Dataset, kernel: tgk.Kernel, *, dt: float | None = 1.0 / 24.0, offset_mode: Literal["hierarchical", "per_series", "shared", "none"] = "hierarchical", global_offset_prior_sd: float = 200.0, lab_offset_prior_sd: float = 1.5) -> KalmanGPResult:
+    """Compute state-space GP marginal log-likelihood and smoothed posterior on ``(model, dataset)``.
+
+    Shares CBM, seasonal sub-window, ``obs_scale``, and offset setup with
+    [`kalman_gp_dataset_loglike`][ticktack.kalman.kalman_gp_dataset_loglike] and
+    runs the forward Joseph filter plus backward Bryson–Frazier RTS smoother
+    across ``t_grid`` (verified to ``rtol=1e-11`` against the dense SciPy MVN
+    oracle in ``test_kalman_intcal_scale.py``).
+
+    Parameters
+    ----------
+    model : RadiocarbonModel
+        Autonomous radiocarbon model providing the CBM and deterministic baseline.
+    dataset : Dataset
+        Audited single- or multi-series radiocarbon dataset (``‰``).
+    kernel : tinygp.kernels.Kernel
+        Stationary Markov / ``tinygp.kernels.quasisep`` GP kernel over ``δq(t)``
+        (``atoms cm^-2 s^-1``; time in ``yr``).
+    dt : float or None, default 1/24
+        Uniform grid spacing in ``yr`` (or ``None`` for largest commensurate step).
+    offset_mode : {"hierarchical", "per_series", "shared", "none"}, default "hierarchical"
+        Analytical baseline ``Δ¹⁴C`` offset marginalization model.
+    global_offset_prior_sd : float, default 200.0
+        Prior 1σ standard deviation on the global baseline offset (``‰``).
+    lab_offset_prior_sd : float, default 1.5
+        Prior 1σ standard deviation on per-series laboratory offsets (``‰``).
+
+    Returns
+    -------
+    KalmanGPResult
+        Marginal log-likelihood, ``t_grid`` (``yr``), smoothed ``δq(t)`` and
+        reservoir ``δy(t)`` means/variances, and marginalized offset posterior.
+    """
+    a_mat, b_vec, (s_np, e_np, w_np), step_dt, resid, c_obs, obs_ratios = _extract_dataset_kalman_obs(model, dataset, dt)
+    h_off, mu_off, sd_off = _build_dataset_offset_prior(dataset, obs_ratios, offset_mode, global_offset_prior_sd, lab_offset_prior_sd)
+    return kalman_gp_marginal(a_mat, b_vec, kernel, resid, dataset.sigma_flat, s_np, e_np, w_np, dt=step_dt, alpha_unit=model.alpha_unit, obs_matrix=c_obs, nuisance_design=h_off, nuisance_prior_mean=mu_off, nuisance_prior_sd=sd_off)
+
+
 from .linear import (
+    LinearMarginal,
     _build_obs_matrix,
     _qr_whiten_and_posterior,
     _try_extract_sde,
+    hierarchical_offset_design,
     solin_sarkka_basis,
     stationary_cbm_gp_cov,
     whiten_qr,
