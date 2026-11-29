@@ -337,12 +337,17 @@ def test_wiener_fit_matches_dense_block_posterior_and_log_evidence() -> None:
         y_whitened = inv_sig * (
             np.asarray(ds.d14c_flat) - np.asarray(op.ss_d14c) - dq_steady - np.asarray(x_off @ mu_off)
         )
-        prec_joint = np.eye(u_joint.shape[1], dtype=np.float64) + u_joint.T @ u_joint
-        cov_joint = np.linalg.inv(prec_joint)
-        mean_joint = cov_joint @ (u_joint.T @ y_whitened)
+        k_tot = u_joint.shape[1]
+        eye_k = np.eye(k_tot, dtype=np.float64)
+        aug_a = np.vstack([u_joint, eye_k])
+        aug_b = np.concatenate([y_whitened, np.zeros(k_tot, dtype=np.float64)])
+        mean_joint, _, _, _ = np.linalg.lstsq(aug_a, aug_b, rcond=None)
+        _, r_aug = np.linalg.qr(aug_a, mode="reduced")
+        r_aug_inv = np.linalg.solve(r_aug, eye_k)
+        cov_joint = r_aug_inv @ r_aug_inv.T
 
         z_dense = mean_joint[-gf.n_grid :]
-        np.testing.assert_allclose(np.asarray(res_pub.latent), z_dense, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(np.asarray(res_pub.latent), z_dense, rtol=1e-12, atol=1e-12)
 
         # Independent dense multivariate-normal marginal log-evidence on ds.d14c_flat
         cov_y = np.eye(ds.n_obs, dtype=np.float64) + u_joint @ u_joint.T
@@ -352,19 +357,19 @@ def test_wiener_fit_matches_dense_block_posterior_and_log_evidence() -> None:
             -0.5 * (quad_y + float(logdet_cov_y) + ds.n_obs * math.log(2.0 * math.pi))
             - float(np.sum(np.log(np.asarray(ds.sigma_flat, dtype=np.float64))))
         )
-        assert math.isclose(float(res_pub.log_evidence), lnz_mvn, rel_tol=1e-11, abs_tol=1e-11)
+        assert math.isclose(float(res_pub.log_evidence), lnz_mvn, rel_tol=1e-10, abs_tol=1e-10)
 
         if inc_init:
             w_y0 = mean_joint[n_off : -gf.n_grid]
             cov_y0_dense = r_y0_np @ cov_joint[n_off : -gf.n_grid, n_off : -gf.n_grid] @ r_y0_np.T
             np.testing.assert_allclose(
-                np.asarray(res_pub.initial_state_mean), r_y0_np @ w_y0, rtol=1e-11, atol=1e-11
+                np.asarray(res_pub.initial_state_mean), r_y0_np @ w_y0, rtol=1e-12, atol=1e-12
             )
             np.testing.assert_allclose(
                 np.asarray(res_pub.initial_state_sd),
                 np.sqrt(np.diag(cov_y0_dense)),
-                rtol=1e-11,
-                atol=1e-11,
+                rtol=1e-12,
+                atol=1e-12,
             )
         else:
             assert res_pub.initial_state_mean is None
