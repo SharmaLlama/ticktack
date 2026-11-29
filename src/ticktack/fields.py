@@ -3517,6 +3517,7 @@ class _PreparedFieldFit(NamedTuple):
     mu_nuis: jax.Array
     root_nuis: jax.Array
     u_nuis: jax.Array
+    nuisance: _FieldNuisanceConfig = _FieldNuisanceConfig()
 
     @property
     def solver(self) -> ExactLinearSolver:
@@ -3615,6 +3616,7 @@ def _build_field_fit_workspace(
         mu_nuis=mu_nuis,
         root_nuis=root_nuis,
         u_nuis=u_nuis,
+        nuisance=nuisance._replace(offset_mode=eff_mode, include_field_initial_cov=eff_inc_init),
     )
 
 
@@ -3860,9 +3862,9 @@ def _eval_prep_extras_d14c(
 def _build_ift_fit_result(
     prep: _PreparedFieldFit,
     solve: _FieldSolveState,
-    nuisance: _FieldNuisanceConfig = _FieldNuisanceConfig(),
 ) -> IFTFieldFitResult:
     """Assemble ``IFTFieldFitResult`` with reconstructed offsets, ``y_0``, and MacKay ``ln Z``."""
+    nuisance = prep.nuisance
     fitted_model = solve.fitted_model
     fitted_field, _, fitted_extras = _extract_field_and_extras(fitted_model.production)
     extra_exc_final = _eval_prep_extras_d14c(prep, fitted_extras, model=fitted_model)
@@ -3929,10 +3931,7 @@ def _build_ift_fit_result(
     )
 
 
-def _fit_gaussian_wiener_field(
-    prep: _PreparedFieldFit,
-    nuisance: _FieldNuisanceConfig = _FieldNuisanceConfig(),
-) -> IFTFieldFitResult:
+def _fit_gaussian_wiener_field(prep: _PreparedFieldFit) -> IFTFieldFitResult:
     """Closed-form thin-SVD Wiener filter for a linear ``GaussianField``."""
     model, ds, op = prep.model, prep.ds, prep.op
     m_base = op.ss_d14c + _eval_prep_extras_d14c(prep, prep.extras) + prep.nuis_shift
@@ -3952,7 +3951,7 @@ def _fit_gaussian_wiener_field(
         converged=True,
         n_steps=1,
     )
-    return _build_ift_fit_result(prep, solve, nuisance)
+    return _build_ift_fit_result(prep, solve)
 
 
 def _fit_varproj_spike_field(
@@ -3962,7 +3961,6 @@ def _fit_varproj_spike_field(
     *,
     max_steps: int = 50,
     tol: float = 1e-8,
-    nuisance: _FieldNuisanceConfig = _FieldNuisanceConfig(),
 ) -> IFTFieldFitResult:
     """Golub–Pereyra variable-projection spike profiler over a marginalized ``GaussianField``."""
     # Golub & Pereyra (1973) variable projection: for any trial spike u_sp = (t_start, log_dur, log_fl),
@@ -4033,7 +4031,7 @@ def _fit_varproj_spike_field(
         vt_svd=vt_svd, chi2_eff=chi2_eff, half_logdet_nuis=half_logdet_nuis,
         spike_occam_term=spike_occam_term, converged=converged and is_pd, n_steps=n_steps,
     )
-    return _build_ift_fit_result(prep, solve, nuisance)
+    return _build_ift_fit_result(prep, solve)
 
 
 def _fit_log_gaussian_lm_field(
@@ -4043,7 +4041,6 @@ def _fit_log_gaussian_lm_field(
     *,
     max_steps: int = 50,
     tol: float = 1e-8,
-    nuisance: _FieldNuisanceConfig = _FieldNuisanceConfig(),
 ) -> IFTFieldFitResult:
     """Whitened Levenberg–Marquardt MAP solver for nonlinear ``LogGaussianField``."""
     model, ds, op, field = prep.model, prep.ds, prep.op, prep.field
@@ -4114,7 +4111,7 @@ def _fit_log_gaussian_lm_field(
         vt_svd=vt_svd, chi2_eff=r_eff_map @ r_eff_map, half_logdet_nuis=half_logdet_nuis,
         spike_occam_term=spike_occam_term, converged=converged, n_steps=n_steps,
     )
-    return _build_ift_fit_result(prep, solve, nuisance)
+    return _build_ift_fit_result(prep, solve)
 
 
 def fit_ift_field(
@@ -4149,18 +4146,17 @@ def fit_ift_field(
     * For nonlinear :class:`LogGaussianField` (with optional joint ``MiyakeSpike`` parameters),
       runs ``optimistix.LevenbergMarquardt`` on ``[r_eff(z), z]`` up to ``max_steps`` steps.
     """
-    nuisance = _FieldNuisanceConfig(
-        offset_mode=offset_mode,
-        global_offset_prior_sd=global_offset_prior_sd,
-        lab_offset_prior_sd=lab_offset_prior_sd,
-        prehistory_kernel=prehistory_kernel,
-        prehistory_root_y0=prehistory_root_y0,
-        include_field_initial_cov=include_field_initial_cov,
-    )
     prep = _build_field_fit_workspace(
         model,
         _as_dataset(dataset),
-        nuisance,
+        _FieldNuisanceConfig(
+            offset_mode=offset_mode,
+            global_offset_prior_sd=global_offset_prior_sd,
+            lab_offset_prior_sd=lab_offset_prior_sd,
+            prehistory_kernel=prehistory_kernel,
+            prehistory_root_y0=prehistory_root_y0,
+            include_field_initial_cov=include_field_initial_cov,
+        ),
         operator=operator,
     )
     spike_entries = [
@@ -4169,13 +4165,13 @@ def fit_ift_field(
     spike_entry = spike_entries[0] if spike_entries else None
     spike_prior = _parse_spike_priors(spike_priors, prep.field.t_start, prep.field.t_end)
     if isinstance(prep.field, GaussianField) and spike_entry is None:
-        return _fit_gaussian_wiener_field(prep, nuisance)
+        return _fit_gaussian_wiener_field(prep)
     if isinstance(prep.field, GaussianField) and spike_entry is not None:
         return _fit_varproj_spike_field(
-            prep, spike_entry, spike_prior, max_steps=max_steps, tol=tol, nuisance=nuisance
+            prep, spike_entry, spike_prior, max_steps=max_steps, tol=tol
         )
     return _fit_log_gaussian_lm_field(
-        prep, spike_entry, spike_prior, max_steps=max_steps, tol=tol, nuisance=nuisance
+        prep, spike_entry, spike_prior, max_steps=max_steps, tol=tol
     )
 
 
