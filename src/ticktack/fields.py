@@ -1998,7 +1998,8 @@ def _cbm_with_alpha(cbm: CarbonBoxModel, alpha_val: jax.Array) -> CarbonBoxModel
     base_with_alpha = getattr(CarbonBoxModel, "with_alpha", None)
     cls_with_alpha = getattr(type(cbm), "with_alpha", None)
     if cls_with_alpha is not None and (
-        getattr(cbm, "chart", None) is not None or cls_with_alpha is not base_with_alpha
+        bool(getattr(getattr(cbm, "chart", None), "is_subspace", False))
+        or cls_with_alpha is not base_with_alpha
     ):
         return cbm.with_alpha(alpha_val)
     return eqx.tree_at(lambda c: c.alpha, cbm, alpha_val)
@@ -2007,13 +2008,21 @@ def _cbm_with_alpha(cbm: CarbonBoxModel, alpha_val: jax.Array) -> CarbonBoxModel
 def _hash_cbm_static_header(h: Any, cbm: CarbonBoxModel) -> None:
     """Append class, topology, production weights, and decay rate of ``cbm`` to SHA-256 ``h``."""
     topo = cbm.topology
+    prod_w = getattr(cbm, "prod_weights", None)
     h.update(
         f"cls={type(cbm).__module__}.{type(cbm).__qualname__};"
         f"nb={topo.n_boxes};ne={topo.n_edges};"
         f"src={topo.edges_src};dst={topo.edges_dst};"
         f"trop={topo.trop_box_indices};prod={topo.prod_box_indices};"
-        f"pw={cbm.prod_weights};decay={cbm.decay_rate:.16e};".encode("utf-8")
+        f"pw={prod_w};decay={cbm.decay_rate:.16e};".encode("utf-8")
     )
+
+
+def _hash_typed_array(h: Any, arr_like: Any, dtype: Any) -> None:
+    """Append shape, dtype, and contiguous bytes of ``arr_like`` to SHA-256 ``h``."""
+    arr = np.ascontiguousarray(np.asarray(arr_like, dtype=dtype))
+    h.update(f";sh={arr.shape};dt={arr.dtype};".encode("utf-8"))
+    h.update(arr.tobytes())
 
 
 def _probe_custom_subspace_digest(cbm: CarbonBoxModel) -> str:
@@ -2040,7 +2049,7 @@ def _probe_custom_subspace_digest(cbm: CarbonBoxModel) -> str:
             return ""
         h.update(f";{tag}:".encode("utf-8"))
         for arr in (a_np, b_np, m_np):
-            h.update(np.ascontiguousarray(np.round(np.asarray(arr, dtype=np.float64), 13)).tobytes())
+            _hash_typed_array(h, np.round(np.asarray(arr, dtype=np.float64), 13), np.float64)
     return h.hexdigest()
 
 
@@ -2060,31 +2069,25 @@ def _compute_subspace_basis_digest(cbm: CarbonBoxModel) -> str:
             return ""
         h = hashlib.sha256()
         _hash_cbm_static_header(h, cbm)
-        h.update(f"chart_tree={jax.tree_util.tree_structure(chart)!r};".encode("utf-8"))
-        h.update(np.ascontiguousarray(np.asarray(t0_np, dtype=np.float64)).tobytes())
-        h.update(np.ascontiguousarray(np.asarray(act_np, dtype=np.int64)).tobytes())
-        h.update(np.ascontiguousarray(np.asarray(b_np, dtype=np.float64)).tobytes())
-        for leaf in jax.tree_util.tree_leaves(getattr(chart, "base_chart", None)):
-            leaf_np = _concrete(leaf)
-            if leaf_np is None:
-                return ""
-            h.update(np.ascontiguousarray(np.asarray(leaf_np, dtype=np.float64)).tobytes())
+        static_ch = getattr(chart, "_static_chart", None)
+        h.update(
+            f"chart_tree={jax.tree_util.tree_structure(chart)!r};static_chart={static_ch!r};".encode(
+                "utf-8"
+            )
+        )
+        _hash_typed_array(h, t0_np, np.float64)
+        _hash_typed_array(h, act_np, np.int64)
+        _hash_typed_array(h, b_np, np.float64)
         return h.hexdigest()
 
     if isinstance(cbm, SubspaceCBM):
         h = hashlib.sha256()
         _hash_cbm_static_header(h, cbm)
         h.update(f"lmt={cbm.base_log_total_mass:.16e};".encode("utf-8"))
-        h.update(
-            np.ascontiguousarray(np.asarray(cbm.base_log_rates_free, dtype=np.float64)).tobytes()
-        )
-        h.update(
-            np.ascontiguousarray(np.asarray(cbm.basis_rows, dtype=np.float64)).tobytes()
-        )
+        _hash_typed_array(h, cbm.base_log_rates_free, np.float64)
+        _hash_typed_array(h, cbm.basis_rows, np.float64)
         if cbm.tie_matrix_rows is not None:
-            h.update(
-                np.ascontiguousarray(np.asarray(cbm.tie_matrix_rows, dtype=np.float64)).tobytes()
-            )
+            _hash_typed_array(h, cbm.tie_matrix_rows, np.float64)
         return h.hexdigest()
 
     return _probe_custom_subspace_digest(cbm)
@@ -3944,7 +3947,8 @@ def _fit_varproj_spike_field(
     hess_sp = jax.jit(jax.hessian(_varpro_spike_loss))
     for _ in range(2):
         v_cur, g_cur = vg_sp(u_sp_opt)
-        h_cur = 0.5 * (hess_sp(u_sp_opt) + hess_sp(u_sp_opt).T)
+        h_raw = hess_sp(u_sp_opt)
+        h_cur = 0.5 * (h_raw + h_raw.T)
         evals_cur = jnp.linalg.eigvalsh(h_cur)
         if not bool(jnp.all(jnp.isfinite(evals_cur) & (evals_cur > 1e-12))):
             break

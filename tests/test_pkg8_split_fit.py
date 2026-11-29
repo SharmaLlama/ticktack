@@ -93,6 +93,25 @@ def _make_compact_dataset() -> tuple[CarbonBoxModel, Dataset]:
     return cbm, ds
 
 
+def _init_mock_cbm_base(
+    self: CarbonBoxModel,
+    base_cbm: BalancedCBM,
+    *,
+    set_prod_weights: bool = True,
+    chart: object = None,
+) -> None:
+    """Initialize base ``CarbonBoxModel`` fields directly without removed ``_init_common``."""
+    base_cbm.topology.check_strongly_connected()
+    self.topology = base_cbm.topology
+    self.decay_rate = float(base_cbm.decay_rate)
+    if set_prod_weights:
+        self.prod_weights = tuple(float(w) for w in base_cbm.prod_weights)  # type: ignore[attr-defined]
+    elif "prod_weights" in CarbonBoxModel.__dataclass_fields__:
+        self.prod_weights = None  # type: ignore[attr-defined]
+    if chart is not None or "chart" in CarbonBoxModel.__dataclass_fields__:
+        self.chart = chart  # type: ignore[attr-defined]
+
+
 class _MockSubspaceChartCBM(CarbonBoxModel):
     """Non-``SubspaceCBM`` test model exposing ``.is_subspace``, ``.alpha``, ``.n_modes``, ``.with_alpha``."""
 
@@ -102,9 +121,7 @@ class _MockSubspaceChartCBM(CarbonBoxModel):
     prod_weights: tuple[float, ...] = eqx.field(static=True)
 
     def __init__(self, base_cbm: BalancedCBM, basis_mat: jax.Array, alpha: jax.Array) -> None:
-        self._init_common(
-            base_cbm.topology, base_cbm.decay_rate, base_cbm.prod_weights, require_scc=True
-        )
+        _init_mock_cbm_base(self, base_cbm, set_prod_weights=True)
         self.base_cbm = base_cbm
         self.basis_mat = jnp.asarray(basis_mat, dtype=jnp.float64)
         self.alpha = jnp.asarray(alpha, dtype=jnp.float64).reshape(-1)
@@ -134,20 +151,26 @@ class _MockSubspaceChartCBM(CarbonBoxModel):
 
 
 class _FieldOnlySubspaceCBM(CarbonBoxModel):
-    """Minimal subspace CBM with ``.is_subspace`` and ``.alpha``, omitting ``.n_modes`` and ``.with_alpha``."""
+    """Minimal subspace CBM omitting ``.n_modes``, ``.with_alpha``, and ``.prod_weights``."""
 
     alpha: jax.Array
     base_cbm: BalancedCBM = eqx.field(static=False)
     basis_mat: jax.Array
-    prod_weights: tuple[float, ...] = eqx.field(static=True)
+    chart: object = eqx.field(default=None, static=True)
 
-    def __init__(self, base_cbm: BalancedCBM, basis_mat: jax.Array, alpha: jax.Array) -> None:
-        self._init_common(
-            base_cbm.topology, base_cbm.decay_rate, base_cbm.prod_weights, require_scc=True
-        )
+    def __init__(
+        self,
+        base_cbm: BalancedCBM,
+        basis_mat: jax.Array,
+        alpha: jax.Array,
+        *,
+        chart: object = None,
+    ) -> None:
+        _init_mock_cbm_base(self, base_cbm, set_prod_weights=False, chart=chart)
         self.base_cbm = base_cbm
         self.basis_mat = jnp.asarray(basis_mat, dtype=jnp.float64)
         self.alpha = jnp.asarray(alpha, dtype=jnp.float64).reshape(-1)
+        self.chart = chart
 
     @property
     def is_subspace(self) -> bool:
@@ -160,25 +183,30 @@ class _FieldOnlySubspaceCBM(CarbonBoxModel):
     def edge_rates(self) -> jax.Array:
         return self._active_cbm().edge_rates()
 
+    def production_vector(self) -> jax.Array:
+        return self._active_cbm().production_vector()
+
     def reservoir_masses(self) -> jax.Array:
         return self._active_cbm().reservoir_masses()
 
 
 class _MockOpenBaseChart(eqx.Module):
-    """Mock base chart mimicking ``OpenChart`` static metadata."""
+    """Mock non-subspace base chart mimicking ``OpenChart`` static metadata."""
 
     open_box_indices: tuple[int, ...] = eqx.field(static=True)
     base_log_total_mass: float = eqx.field(static=True)
+    is_subspace: bool = eqx.field(default=False, static=True)
 
 
 class _MockSubspaceChart(eqx.Module):
-    """Mock ``SubspaceChart`` exposing ``_full_theta_0``, ``_active_indices``, ``basis_rows``, ``alpha``."""
+    """Mock ``SubspaceChart`` exposing ``_static_chart``, ``_full_theta_0``, ``_active_indices``, ``basis_rows``."""
 
     alpha: jax.Array
-    base_chart: _MockOpenBaseChart
+    _static_chart: _MockOpenBaseChart = eqx.field(static=True)
     _full_theta_0: tuple[float, ...] = eqx.field(static=True)
     _active_indices: tuple[int, ...] = eqx.field(static=True)
     basis_rows: tuple[tuple[float, ...], ...] = eqx.field(static=True)
+    is_subspace: bool = eqx.field(default=True, static=True)
 
 
 class _MockChartBackedOpenSubspaceCBM(CarbonBoxModel):
@@ -189,9 +217,7 @@ class _MockChartBackedOpenSubspaceCBM(CarbonBoxModel):
     prod_weights: tuple[float, ...] = eqx.field(static=True)
 
     def __init__(self, base_cbm: BalancedCBM, chart: _MockSubspaceChart) -> None:
-        self._init_common(
-            base_cbm.topology, base_cbm.decay_rate, base_cbm.prod_weights, require_scc=True
-        )
+        _init_mock_cbm_base(self, base_cbm, set_prod_weights=True, chart=chart)
         self.base_cbm = base_cbm
         self.chart = chart
 
@@ -214,7 +240,7 @@ class _MockChartBackedOpenSubspaceCBM(CarbonBoxModel):
 
     @property
     def base_log_total_mass(self) -> float:
-        return self.chart.base_chart.base_log_total_mass
+        return self.chart._static_chart.base_log_total_mass
 
     def with_alpha(self, new_alpha: jax.Array) -> _MockChartBackedOpenSubspaceCBM:
         new_chart = eqx.tree_at(
@@ -496,23 +522,88 @@ def test_log_gaussian_lm_and_spike_schur_occam_match_dense_block_oracle() -> Non
     assert res_lg.converged
     assert math.isclose(float(res_lg.log_evidence), float(log_evidence(res_lg.model, ds)), rel_tol=1e-12)
 
-    m_lg_sp = RadiocarbonModel(cbm=cbm, production=sp0 + lgf, q_std=q_std)
+    m_lg_sp = RadiocarbonModel(
+        cbm=cbm, production=SteadyProduction(1.87) + sp0 + lgf, q_std=q_std
+    )
     res_lg_sp = fit_ift_field(
         m_lg_sp, ds, optimize_spike=True, spike_priors=sp_priors, tol=1e-10
     )
     prep_lg = _build_field_fit_workspace(
         m_lg_sp, ds, _FieldNuisanceConfig(offset_mode="hierarchical", include_field_initial_cov=True)
     )
+    sp_prior_lg = _parse_spike_priors(sp_priors, lgf.t_start, lgf.t_end)
     res_lg_direct = _fit_log_gaussian_lm_field(
-        prep_lg,
-        ("production.spike", sp0),
-        _parse_spike_priors(sp_priors, lgf.t_start, lgf.t_end),
-        tol=1e-10,
+        prep_lg, ("production.spike", sp0), sp_prior_lg, tol=1e-10
     )
     assert res_lg_sp.converged
     assert math.isclose(
         float(res_lg_sp.log_evidence), float(res_lg_direct.log_evidence), rel_tol=1e-13
     )
+
+    # Independent unmarginalized (n_nuis + n_grid + 3) Gauss-Newton + spike curvature oracle
+    n_nuis_lg = int(prep_lg.u_nuis.shape[1])
+    n_z_lg = lgf.n_grid
+    fixed_exc_lg = (1.87 - q_std) * prep_lg.op.steady_unit_response
+    eval_sp_lg = tt_fields._make_spike_d14c_evaluator(prep_lg, sp0)
+    u_sp_lg_hat = _spike_to_unconstrained(res_lg_sp.model.production.spike)
+    z_lg_hat = res_lg_sp.latent
+    f_exc_hat = lgf.with_latent(z_lg_hat).excess(prep_lg.op, q_std=q_std)
+    r_no_nuis = prep_lg.inv_sig * (
+        ds.d14c_flat - (prep_lg.op.ss_d14c + fixed_exc_lg + eval_sp_lg(u_sp_lg_hat) + f_exc_hat + prep_lg.nuis_shift)
+    )
+    v_nuis_lg_hat = jnp.linalg.solve(
+        jnp.eye(n_nuis_lg, dtype=jnp.float64) + prep_lg.u_nuis.T @ prep_lg.u_nuis,
+        prep_lg.u_nuis.T @ r_no_nuis,
+    )
+    theta_lg_hat = jnp.concatenate([v_nuis_lg_hat, z_lg_hat, u_sp_lg_hat], axis=0)
+
+    def _lg_joint_residual(theta: jax.Array) -> jax.Array:
+        v_n = theta[:n_nuis_lg]
+        z_v = theta[n_nuis_lg : n_nuis_lg + n_z_lg]
+        u_s = theta[n_nuis_lg + n_z_lg :]
+        f_ex = lgf.with_latent(z_v).excess(prep_lg.op, q_std=q_std)
+        return (
+            prep_lg.inv_sig
+            * (prep_lg.op.ss_d14c + fixed_exc_lg + eval_sp_lg(u_s) + f_ex + prep_lg.nuis_shift - ds.d14c_flat)
+            + prep_lg.u_nuis @ v_n
+        )
+
+    def _lg_joint_neg_log_posterior(theta: jax.Array) -> jax.Array:
+        v_n = theta[:n_nuis_lg]
+        z_v = theta[n_nuis_lg : n_nuis_lg + n_z_lg]
+        u_s = theta[n_nuis_lg + n_z_lg :]
+        r_j = _lg_joint_residual(theta)
+        nll_d = prep_lg.log_norm_d + 0.5 * (r_j @ r_j)
+        nlp_lin = 0.5 * (n_nuis_lg + n_z_lg) * math.log(2.0 * math.pi) + 0.5 * (v_n @ v_n) + 0.5 * (z_v @ z_v)
+        nlp_sp = -jnp.sum(tt_fields._normal_logpdf(u_s, sp_prior_lg[0], sp_prior_lg[1]))
+        return nll_d + nlp_lin + nlp_sp
+
+    np.testing.assert_allclose(
+        np.asarray(jax.grad(_lg_joint_neg_log_posterior)(theta_lg_hat)), 0.0, atol=1e-7
+    )
+    j_full = jax.jacfwd(_lg_joint_residual)(theta_lg_hat)
+    j_lin = j_full[:, : n_nuis_lg + n_z_lg]
+    j_u = j_full[:, n_nuis_lg + n_z_lg :]
+    h_uu_exact = jax.hessian(
+        lambda u_s: _lg_joint_neg_log_posterior(
+            jnp.concatenate([v_nuis_lg_hat, z_lg_hat, u_s], axis=0)
+        )
+    )(u_sp_lg_hat)
+    h_gn_joint = jnp.block(
+        [
+            [jnp.eye(n_nuis_lg + n_z_lg, dtype=jnp.float64) + j_lin.T @ j_lin, j_lin.T @ j_u],
+            [j_u.T @ j_lin, h_uu_exact],
+        ]
+    )
+    sign_lg, logdet_lg = jnp.linalg.slogdet(0.5 * (h_gn_joint + h_gn_joint.T))
+    assert float(sign_lg) > 0.0
+    d_lg_joint = int(theta_lg_hat.shape[0])
+    lnz_lg_oracle = (
+        -float(_lg_joint_neg_log_posterior(theta_lg_hat))
+        + 0.5 * d_lg_joint * math.log(2.0 * math.pi)
+        - 0.5 * float(logdet_lg)
+    )
+    assert math.isclose(float(res_lg_sp.log_evidence), lnz_lg_oracle, rel_tol=1e-11, abs_tol=1e-11)
 
 
 # =============================================================================
@@ -799,57 +890,76 @@ def test_mock_universal_subspace_cbm_matches_subspace_cbm_and_guards_basis(
         def __get__(self, obj: object, objtype: type | None = None) -> object:
             return self if obj is None else False
 
-    monkeypatch.setattr(CarbonBoxModel, "is_subspace", _TruthyClassDescriptor(), raising=False)
-    assert _is_subspace_cbm(CarbonBoxModel) is False
-    with pytest.raises(TypeError, match="SubspaceCBM"):
-        build_linearized_dct_operator(CarbonBoxModel, ds, n_grid=16)  # type: ignore[arg-type]
+    with monkeypatch.context() as mp:
+        mp.setattr(CarbonBoxModel, "is_subspace", _TruthyClassDescriptor(), raising=False)
+        assert _is_subspace_cbm(CarbonBoxModel) is False
+        with pytest.raises(TypeError, match="SubspaceCBM"):
+            build_linearized_dct_operator(CarbonBoxModel, ds, n_grid=16)  # type: ignore[arg-type]
 
     # Guard against CarbonBoxModel subclass declaring is_subspace=True without .alpha
     alphaless = eqx.tree_at(lambda b: b.log_rates_free, bal, bal.log_rates_free)
     assert _is_subspace_cbm(SimpleNamespace(is_subspace=True)) is False
-    monkeypatch.setattr(BalancedCBM, "is_subspace", property(lambda _self: True), raising=False)
-    assert _is_subspace_cbm(alphaless) is False
-    with pytest.raises(TypeError, match="SubspaceCBM"):
-        build_linearized_dct_operator(alphaless, ds, n_grid=16)
-    monkeypatch.delattr(BalancedCBM, "is_subspace")
+    with monkeypatch.context() as mp:
+        mp.setattr(BalancedCBM, "is_subspace", property(lambda _self: True), raising=False)
+        assert _is_subspace_cbm(alphaless) is False
+        with pytest.raises(TypeError, match="SubspaceCBM"):
+            build_linearized_dct_operator(alphaless, ds, n_grid=16)
 
-    # Guard _cbm_with_alpha & n_modes-free subclass when base CarbonBoxModel.with_alpha raises TypeError
+    # Guard _cbm_with_alpha & n_modes/prod_weights-free subclass when base CarbonBoxModel.with_alpha raises
     def _base_with_alpha_guard(self: CarbonBoxModel, _new_alpha: jax.Array) -> CarbonBoxModel:
-        if getattr(self, "chart", None) is None:
+        if not bool(getattr(getattr(self, "chart", None), "is_subspace", False)):
             raise TypeError("CarbonBoxModel.with_alpha requires SubspaceChart")
         raise AssertionError("unreachable")
 
-    monkeypatch.setattr(CarbonBoxModel, "with_alpha", _base_with_alpha_guard, raising=False)
-    field_only_cbm = _FieldOnlySubspaceCBM(bal, jnp.asarray(basis_a), alpha0)
-    assert not hasattr(field_only_cbm, "n_modes")
-    fo_shifted = _cbm_with_alpha(field_only_cbm, jnp.array([-0.04], dtype=jnp.float64))
-    np.testing.assert_allclose(fo_shifted.alpha, jnp.array([-0.04]))
-    opt_fo = optimize_gp_kernel(
-        field_only_cbm,
-        ds,
-        "matern32",
-        optimize_cbm=True,
-        multi_start=1,
-        n_grid=16,
-        pad_years=5.0,
-        rng_key=jax.random.PRNGKey(31),
+    base_ch_non_sub = _MockOpenBaseChart(
+        open_box_indices=(bal.n_boxes - 1,), base_log_total_mass=float(bal.log_total_mass)
     )
-    assert opt_fo.converged and opt_fo.alpha_opt is not None
+    with monkeypatch.context() as mp:
+        mp.setattr(CarbonBoxModel, "with_alpha", _base_with_alpha_guard, raising=False)
+        field_only_cbm = _FieldOnlySubspaceCBM(bal, jnp.asarray(basis_a), alpha0)
+        assert not hasattr(field_only_cbm, "n_modes")
+        assert getattr(field_only_cbm, "prod_weights", None) is None
+        fo_shifted = _cbm_with_alpha(field_only_cbm, jnp.array([-0.04], dtype=jnp.float64))
+        np.testing.assert_allclose(fo_shifted.alpha, jnp.array([-0.04]))
 
-    # OpenChart-style .chart-backed CBM: differing trailing sink entries in _full_theta_0 must not collide
+        # Also test non-subspace .chart on a custom alpha-bearing subclass (Thread 1)
+        wrapped_non_sub = _FieldOnlySubspaceCBM(
+            bal, jnp.asarray(basis_a), alpha0, chart=base_ch_non_sub
+        )
+        wr_shifted = _cbm_with_alpha(wrapped_non_sub, jnp.array([0.06], dtype=jnp.float64))
+        np.testing.assert_allclose(wr_shifted.alpha, jnp.array([0.06]))
+
+        opt_fo = optimize_gp_kernel(
+            field_only_cbm,
+            ds,
+            "matern32",
+            optimize_cbm=True,
+            multi_start=1,
+            n_grid=16,
+            pad_years=5.0,
+            rng_key=jax.random.PRNGKey(31),
+        )
+        assert opt_fo.converged and opt_fo.alpha_opt is not None
+
+    # OpenChart-style .chart-backed CBM: differing trailing sink entries or _static_chart must not collide
     theta_sink_a = tuple(float(x) for x in base_lr) + (-2.0,)
     theta_sink_b = tuple(float(x) for x in base_lr) + (-0.5,)
     act_idx = tuple(range(base_lr.shape[0]))
     b_rows = tuple((float(basis_a[i, 0]),) for i in range(base_lr.shape[0]))
     base_ch = _MockOpenBaseChart(open_box_indices=(bal.n_boxes - 1,), base_log_total_mass=float(bal.log_total_mass))
+    base_ch_alt = _MockOpenBaseChart(open_box_indices=(bal.n_boxes - 2,), base_log_total_mass=float(bal.log_total_mass))
     open_a = _MockChartBackedOpenSubspaceCBM(
         bal, _MockSubspaceChart(alpha0, base_ch, theta_sink_a, act_idx, b_rows)
     )
     open_b = _MockChartBackedOpenSubspaceCBM(
         bal, _MockSubspaceChart(alpha0, base_ch, theta_sink_b, act_idx, b_rows)
     )
+    open_c = _MockChartBackedOpenSubspaceCBM(
+        bal, _MockSubspaceChart(alpha0, base_ch_alt, theta_sink_a, act_idx, b_rows)
+    )
     assert open_a.base_log_rates_free == open_b.base_log_rates_free
     assert _compute_subspace_basis_digest(open_a) != _compute_subspace_basis_digest(open_b)
+    assert _compute_subspace_basis_digest(open_a) != _compute_subspace_basis_digest(open_c)
     lin_open_a = build_linearized_dct_operator(open_a, ds, n_grid=16, pad_years=5.0)
     gf_open = GaussianField.zeros(lin_open_a.t_start, lin_open_a.t_end, n_grid=16, sigma=0.3, length_yr=4.0)
     with pytest.raises(ValueError, match="subspace_basis_digest"):
