@@ -1034,8 +1034,10 @@ def test_effective_param_specs_jit_open_sink_guards_and_fixed_validation() -> No
         u_pert = u0 + jnp.linspace(0.08, -0.14, ps.n_params, dtype=jnp.float64)
         np.testing.assert_allclose(ps.unconstrain(ps.constrain(u_pert)), u_pert, rtol=1e-13, atol=1e-14)
 
-    with pytest.raises(ValueError, match="explicit_deep_sink_rate"):
-        EffectiveCBM(K=3, deep_sink_rate=0.0).param_specs(prior_sd=0.35)
+    eff_closed = EffectiveCBM(K=3, deep_sink_rate=0.0)
+    assert len(eff_closed.param_specs(prior_sd=0.35)) == 4
+    with pytest.raises(ValueError, match="deep_sink_rate=0.0"):
+        eff_closed.param_specs(prior_sd=0.35, sink_sd=0.35)
 
     # SubspaceCBM rejects unexpected kwargs; custom chartless subclass with leaves raises NotImplementedError
     sub = SubspaceCBM(topo_asym, [-0.6, -2.5, -1.9, -3.7, -5.8], np.ones((5, 2)) * 0.2, 8.3)
@@ -1508,12 +1510,18 @@ def test_topology_mammillary_one_box_and_effective_chart_invariants() -> None:
         if K > 3:
             assert np.all(np.diff(np.asarray(cbm_e.sink_timescales())) > 0.0)
 
-        # Prior centring: center="nominal" stays invariant after .set(), while center="current" tracks current leaves
+        # Prior centring: center="nominal" retains pre-fit constructor values after .set(), while center="current" tracks current leaves
         shifted = cbm_e.set("log_k_strat_to_trop", jnp.asarray(-0.22, dtype=jnp.float64))
         sp_nom = shifted.param_specs(rate_sd=0.35, tau_sd=0.55, center="nominal")
         sp_cur = shifted.param_specs(rate_sd=0.35, tau_sd=0.55, center="current")
-        assert float(sp_nom[0].prior_mean) == pytest.approx(math.log(45.0 / 88.5), rel=1e-14)
+        assert float(sp_nom[0].prior_mean) == pytest.approx(-0.61, rel=1e-14)
         assert float(sp_cur[0].prior_mean) == pytest.approx(-0.22, rel=1e-14)
+        def_shifted = CarbonBoxModel.effective(K=K).set(
+            "log_k_strat_to_trop", jnp.asarray(-0.22, dtype=jnp.float64)
+        )
+        assert float(def_shifted.param_specs(prior_sd=0.35)[0].prior_mean) == pytest.approx(
+            math.log(45.0 / 88.5), rel=1e-14
+        )
         with pytest.raises(ValueError, match="center"):
             cbm_e.param_specs(prior_sd=0.35, center="bogus")
 
@@ -1955,5 +1963,115 @@ def test_carbon_round4_review_regressions() -> None:
         assert inspect.Parameter.VAR_KEYWORD not in kinds
     with pytest.raises(ValueError, match="prod_weights or prod_fractions"):
         BalancedCBM(topo_sym, [0.0] * 4, 6.0, prod_weights=[0.7, 0.3], prod_fractions=[0.7, 0.3])
+
+
+def test_carbon_round5_review_regressions() -> None:
+    """Regression coverage for all Round-5 Carbon review findings on Decision 5.4."""
+    from ticktack.constants import GUTTLER15_R_REF_KG_PER_GTC
+
+    topo_sym = _sym_3box_topo()
+    solver = ExactLinearSolver()
+
+    # 1. FixedChart has all-False active_parameter_mask() and is rejected by SubspaceChart / to_subspace()
+    f_cbm = load_preset("Guttler15", chart="fixed")
+    assert f_cbm.active_parameter_mask().dtype == bool
+    assert not np.any(f_cbm.active_parameter_mask())
+    with pytest.raises(ValueError, match="to_balanced"):
+        f_cbm.to_subspace(n_modes=2)
+    with pytest.raises(ValueError, match="to_balanced"):
+        SubspaceChart(f_cbm.chart, np.zeros((0, 1)))  # type: ignore[arg-type]
+
+    # 2. EffectiveChart positive deep_sink_rate is stored in unconstrained log space (log_deep_sink_rate)
+    #    and round-trips to_subspace() -> with_alpha() -> unproject() across large negative/positive steps.
+    eff_pos = CarbonBoxModel.effective(
+        K=3, sink_tau_params=[math.log(25.0)], deep_sink_rate=0.02
+    )
+    sp_pos = eff_pos.param_specs(prior_sd=0.5)
+    assert sp_pos[-1].path == "cbm.log_deep_sink_rate" and sp_pos[-1].bijector == "identity"
+    assert float(sp_pos[-1].prior_mean) == pytest.approx(math.log(0.02), rel=1e-14)
+    assert float(np.asarray(sp_pos[3].prior_mean)[0]) == pytest.approx(math.log(25.0), rel=1e-14)
+    # Pre-fit constructor values are preserved under center="nominal" after .set()
+    eff_pos_moved = eff_pos.set("sink_tau_params", [math.log(9.0)]).set(
+        "log_deep_sink_rate", math.log(0.05)
+    )
+    sp_after = eff_pos_moved.param_specs(prior_sd=0.5, center="nominal")
+    assert float(np.asarray(sp_after[3].prior_mean)[0]) == pytest.approx(math.log(25.0), rel=1e-14)
+    assert float(sp_after[-1].prior_mean) == pytest.approx(math.log(0.02), rel=1e-14)
+
+    sub_pos = eff_pos.to_subspace(n_modes=5).with_alpha([0.1, -0.2, 0.15, -0.1, -4.5])
+    unp_pos = sub_pos.unproject()
+    assert float(unp_pos.deep_sink_rate) == pytest.approx(0.02 * math.exp(-4.5), rel=1e-13)
+    np.testing.assert_allclose(sub_pos.matrix_A(), unp_pos.matrix_A(), rtol=1e-14, atol=1e-15)
+
+    # Frozen deep_sink_rate == 0.0 masks out the zero sink and round-trips to_subspace() / unproject()
+    eff_zero = CarbonBoxModel.effective(K=3, deep_sink_rate=0.0)
+    assert eff_zero.n_parameters == 4 and eff_zero.active_parameter_mask().shape == (4,)
+    sub_zero_ds = eff_zero.to_subspace(n_modes=2).with_alpha([-0.3, 0.4])
+    assert float(sub_zero_ds.unproject().deep_sink_rate) == 0.0
+
+    # 3. Direct chart.set() validates leaf shapes and FixedChart positivity across all charts
+    fc = FixedChart(topo_sym, [90.0, 510.0, 3200.0], [45.0, 45.0, 60.0, 60.0])
+    bc = BalancedChart(topo_sym, [0.0] * 4, 6.0)
+    rc = ReversibleChart(topo_sym, np.log([90.0, 510.0, 3200.0]), np.log([45.0, 60.0]))
+    oc = OpenChart(topo_sym, [0.0] * 4, 6.0, [-4.5], open_box_indices=(2,))
+    for bad_chart_set in [
+        lambda: fc.set("masses", [90.0, 510.0]),
+        lambda: fc.set("masses", [-5.0, 510.0, 3200.0]),
+        lambda: fc.set("edge_fluxes", [-1.0, 45.0, 60.0, 60.0]),
+        lambda: bc.set("log_rates_free", [1.0, 2.0]),
+        lambda: rc.set("log_masses", [1.0]),
+        lambda: oc.set("log_sink_rates", [-4.0, -5.0]),
+    ]:
+        with pytest.raises(ValueError):
+            bad_chart_set()
+
+    # 4. CarbonBoxModel.set("chart", ...) and *CBM chart-type guards
+    cbm_b = CarbonBoxModel(topo_sym, bc)
+    for bad_cbm_set in [
+        lambda: cbm_b.set("chart", None),
+        lambda: cbm_b.set("chart", "balanced"),
+        lambda: BalancedCBM(topo_sym, [0.0] * 4, 6.0).set("chart", rc),
+        lambda: SubspaceCBM(topo_sym, [0.0] * 4, np.eye(4, 2), 6.0).set(
+            "chart", SubspaceChart(rc, np.eye(5, 2))
+        ),
+    ]:
+        with pytest.raises(TypeError):
+            bad_cbm_set()
+
+    # 5. CarbonBoxModel.one_box() calibrates R_ref to GUTTLER15_R_REF_KG_PER_GTC by default
+    c1_def = CarbonBoxModel.one_box()
+    assert float(c1_def.reference_specific_activity()) == pytest.approx(
+        GUTTLER15_R_REF_KG_PER_GTC, rel=1e-13
+    )
+    t_s = jnp.arange(773.0, 778.0, dtype=jnp.float64) + 0.25
+    d14c_1box = np.asarray(
+        solver.predict_d14c(
+            c1_def,
+            SteadyProduction(1.76) + MiyakeSpike(774.5, 0.1, 6.5, profile="boxcar"),
+            t_s,
+            t_s + 0.5,
+            box_indices=0,
+        )
+    )
+    assert 20.0 < float(np.max(d14c_1box)) < 50.0  # Physically scaled (~36 permil, never +325 permil)
+    c1_custom_r = CarbonBoxModel.one_box(mass=520.0, target_r_ref=1.26, q_std=1.82)
+    assert float(c1_custom_r.reference_specific_activity(q_std=1.82)) == pytest.approx(1.26, rel=1e-13)
+    with pytest.raises(ValueError, match="sink_rate or target_r_ref"):
+        CarbonBoxModel.one_box(sink_rate=0.01, target_r_ref=1.30)
+
+    # 6. NumPy Parameters & Returns docstrings on all new public methods
+    for fn in (
+        Topology.mammillary,
+        Topology.one_box,
+        CarbonBoxModel.with_calibration,
+        CarbonBoxModel.to_subspace,
+        CarbonBoxModel.to_balanced,
+        CarbonBoxModel.param_specs,
+        CarbonBoxModel.effective,
+        CarbonBoxModel.one_box,
+    ):
+        doc = fn.__doc__ or ""
+        assert "Parameters" in doc and "Returns" in doc
+
 
 

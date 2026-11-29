@@ -182,7 +182,7 @@ def test_pytree_leaf_names_order_and_zodiax_updates() -> None:
         "log_k_trop_to_strat",
         "log_k_trop_to_sinks",
         "sink_tau_params",
-        "explicit_deep_sink_rate",
+        "log_deep_sink_rate",
     ]
 
     # Zodiax .get / .set round-trip on Perron subclasses.

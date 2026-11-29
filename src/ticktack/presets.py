@@ -128,10 +128,10 @@ class PresetSpec:
     def _to_cbm(self, decay_rate: float = _DECAY_CAMBRIDGE) -> Any:
         from .cbm import CarbonBoxModel, FixedChart, Topology
 
-        flx = [float(f) for _, _, f in self.edges]
         topo = Topology.from_spec(self, check_scc=False)
         chart = FixedChart(
-            topo, self.masses, flx, prod_weights=self.prod_coefficients, sink_rates=self.sink_rates
+            topo, self.masses, [float(f) for _, _, f in self.edges],
+            prod_weights=self.prod_coefficients, sink_rates=self.sink_rates,
         )
         return CarbonBoxModel(topo, chart, decay_rate=decay_rate)
 
@@ -208,9 +208,8 @@ def _find_symmetric_rate_groups(
 
 
 _ELEVEN_BOX_NAMES: tuple[str, ...] = (
-    "Stratosphere", "Troposphere", "Surface Water", "Surface Biota",
-    "Intermediate & Deep water", "Short-lived biota", "Long-lived Biota",
-    "Litter", "Soil", "Peat", "Sedimentary Sink",
+    "Stratosphere", "Troposphere", "Surface Water", "Surface Biota", "Intermediate & Deep water",
+    "Short-lived biota", "Long-lived Biota", "Litter", "Soil", "Peat", "Sedimentary Sink",
 )
 
 
@@ -240,15 +239,14 @@ _TWO_HEM_MASSES: tuple[float, ...] = (
 _TWO_HEM_PROD: tuple[float, ...] = (0.35, 0.15) + (0.0,) * 9 + (0.35, 0.15) + (0.0,) * 9
 
 _BREHM21_EDGES: tuple[tuple[int, int, float], ...] = (
-    (0, 1, 22.5), (1, 0, 22.5), (1, 5, 34.5), (5, 1, 18.0), (1, 2, 36.6), (2, 1, 36.6),
-    (5, 6, 4.5), (6, 7, 4.5), (5, 7, 12.0), (7, 1, 15.0), (7, 2, 0.3), (7, 9, 0.3),
-    (7, 8, 0.9), (9, 1, 0.24), (9, 10, 0.06), (8, 1, 0.9), (2, 10, 0.18), (4, 10, 0.12),
-    (2, 3, 22.6), (2, 4, 37.92), (2, 13, 13.0), (3, 2, 20.2), (3, 4, 2.4), (4, 2, 43.2),
-    (4, 15, 15.12), (10, 1, 0.36), (0, 11, 44.1), (1, 12, 71.0), (11, 0, 44.1), (12, 1, 71.0),
-    (11, 12, 22.5), (12, 11, 22.5), (12, 13, 24.4), (12, 16, 80.5), (13, 12, 24.89),
-    (13, 2, 10.0), (13, 14, 16.0), (13, 15, 28.29), (16, 12, 42.0), (16, 17, 10.5),
-    (16, 18, 28.0), (17, 18, 10.5), (14, 13, 14.4), (14, 15, 1.6), (13, 21, 0.12),
-    (15, 13, 26.8), (15, 21, 0.09), (15, 4, 18.12), (18, 13, 0.7), (18, 19, 2.1),
+    (0, 1, 22.5), (1, 0, 22.5), (1, 5, 34.5), (5, 1, 18.0), (1, 2, 36.6), (2, 1, 36.6), (5, 6, 4.5),
+    (6, 7, 4.5), (5, 7, 12.0), (7, 1, 15.0), (7, 2, 0.3), (7, 9, 0.3), (7, 8, 0.9), (9, 1, 0.24),
+    (9, 10, 0.06), (8, 1, 0.9), (2, 10, 0.18), (4, 10, 0.12), (2, 3, 22.6), (2, 4, 37.92),
+    (2, 13, 13.0), (3, 2, 20.2), (3, 4, 2.4), (4, 2, 43.2), (4, 15, 15.12), (10, 1, 0.36),
+    (0, 11, 44.1), (1, 12, 71.0), (11, 0, 44.1), (12, 1, 71.0), (11, 12, 22.5), (12, 11, 22.5),
+    (12, 13, 24.4), (12, 16, 80.5), (13, 12, 24.89), (13, 2, 10.0), (13, 14, 16.0), (13, 15, 28.29),
+    (16, 12, 42.0), (16, 17, 10.5), (16, 18, 28.0), (17, 18, 10.5), (14, 13, 14.4), (14, 15, 1.6),
+    (13, 21, 0.12), (15, 13, 26.8), (15, 21, 0.09), (15, 4, 18.12), (18, 13, 0.7), (18, 19, 2.1),
     (18, 12, 35.0), (18, 20, 0.7), (19, 12, 2.1), (20, 12, 0.56), (20, 21, 0.14), (21, 12, 0.35),
 )
 
@@ -256,9 +254,8 @@ _BREHM21_EDGES: tuple[tuple[int, int, float], ...] = (
 _BUNTGEN18_EDGE_OVERRIDES: dict[tuple[int, int], float] = {
     (0, 1): 23.8, (1, 0): 23.8, (1, 5): 35.36, (5, 1): 18.86, (1, 2): 38.25, (2, 1): 38.25,
     (2, 4): 8.52, (2, 13): 28.8, (4, 2): 39.6, (4, 15): 0.72, (0, 11): 22.25, (1, 12): 71.6,
-    (11, 0): 22.25, (12, 1): 71.6, (11, 12): 23.8, (12, 11): 23.8, (12, 13): 29.16,
-    (12, 16): 80.51, (13, 12): 29.65, (13, 2): 0.0, (13, 15): 49.69, (16, 12): 42.01,
-    (15, 13): 22.4, (15, 4): 29.52,
+    (11, 0): 22.25, (12, 1): 71.6, (11, 12): 23.8, (12, 11): 23.8, (12, 13): 29.16, (12, 16): 80.51,
+    (13, 12): 29.65, (13, 2): 0.0, (13, 15): 49.69, (16, 12): 42.01, (15, 13): 22.4, (15, 4): 29.52,
 }
 
 
@@ -366,20 +363,17 @@ def get_preset_spec(
         return _build_two_hem_spec("Buntgen18", _BUNTGEN18_EDGE_OVERRIDES)
     if name == "Miyake17":
         eff_alpha = _DEFAULT_ALPHA_UNIT if alpha_unit is None else float(alpha_unit)
-        target_per_q = (
-            None if target_r_ref is None else float(target_r_ref) / (eff_alpha * float(q_std))
-        )
+        t_per_q = None if target_r_ref is None else float(target_r_ref) / (eff_alpha * float(q_std))
         return _build_miyake17_spec(
             legacy_v1_units=legacy_v1_units, miyake17_closure=miyake17_closure,
-            decay_rate=decay_rate, target_per_q=target_per_q,
+            decay_rate=decay_rate, target_per_q=t_per_q,
         )
     raise ValueError(f"Unknown preset {name!r}; expected one of {PRESET_NAMES}.")
 
 
 def _decode_hdf5_strings(arr: np.ndarray) -> tuple[str, ...]:
-    return tuple(
-        x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x) for x in arr.reshape(-1)
-    )
+    is_b = (bytes, np.bytes_)
+    return tuple(x.decode("utf-8") if isinstance(x, is_b) else str(x) for x in arr.flat)
 
 
 def load_preset_hdf5(
