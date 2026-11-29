@@ -28,7 +28,8 @@ from __future__ import annotations
 from collections.abc import Callable
 import functools
 import math
-from typing import Any, Literal, NamedTuple, TypeGuard, TypeVar
+from types import ModuleType
+from typing import Literal, NamedTuple, TypeGuard, TypeVar
 
 import diffrax
 import equinox as eqx
@@ -458,6 +459,8 @@ def _clamp_spike_panels(
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Clamp ``spike.unit_support_panels()`` onto ``(-inf, hi]`` or ``[lo, hi]``."""
     ts, tau_d = spike.t_start, jnp.maximum(spike.duration, 0.0)
+    # Fall back to the Dirac-delta limit when tau_d <= 1e-12 yr; safe_tau uses a
+    # double-where guard so span / safe_tau avoids 0/0 in both primal and VJP AD.
     is_tiny = tau_d <= 1e-12
     safe_tau = jnp.where(is_tiny, 1.0, tau_d)
     panels = jnp.asarray(spike.unit_support_panels(), dtype=jnp.float64)
@@ -994,6 +997,16 @@ class AbstractSolver(zdx.Base):
         y0: ArrayLike | None = None,
     ) -> jax.Array:
         """Predict seasonal-window ``Delta14C`` (``permil``) normalized to global ``R_ref``."""
+        if relative_to not in ("standard", "ambient"):
+            raise ValueError(f"relative_to must be 'standard' or 'ambient'; got {relative_to!r}.")
+        if isinstance(self, _AdaptiveODESolver) and (
+            self.has_time_varying_masses or _cbm_has_nonautonomous_masses(cbm)
+        ):
+            a_flat, b_flat, w_2d, _, _ = _flatten_windows(t_starts, t_ends, sub_weights)
+            suess_params = _prepare_suess_params(cbm, q_std, alpha_unit, delta_global, relative_to)
+            prob = _ODEProblem(cbm, production, q_std, alpha_unit, t0, y0)
+            d14c_win = self._predict_suess_d14c_windows(prob, (a_flat, b_flat, w_2d), suess_params)
+            return _select_boxes(d14c_win, box_indices) + jnp.asarray(delta_lab, dtype=jnp.float64)
         dy_binned = self.solve_delta_binned(
             cbm,
             production,
@@ -1139,6 +1152,11 @@ class ExactLinearSolver(AbstractSolver):
         if hasattr(term, "to_gridded"):
             term = term.to_gridded(q_std=q_std)
 
+        try:
+            req_bounds: tuple[float, float] | None = (float(np.asarray(t_min_req)), float(np.asarray(t_max_req)))
+        except (jax.errors.TracerArrayConversionError, jax.errors.ConcretizationTypeError):
+            req_bounds = None
+        eval_term = term
         has_static_uniform_grid = (
             isinstance(getattr(raw_term, "t_start", None), (int, float))
             and isinstance(getattr(raw_term, "t_end", None), (int, float))
@@ -1154,37 +1172,11 @@ class ExactLinearSolver(AbstractSolver):
                 if term.is_delta
                 else term.values - jnp.asarray(q_std, dtype=jnp.float64)
             )
-            try:
-                tmin_f = float(np.asarray(t_min_req))
-                tmax_f = float(np.asarray(t_max_req))
-            except (
-                jax.errors.TracerArrayConversionError,
-                jax.errors.ConcretizationTypeError,
-            ):
-                return (
-                    jnp.asarray(t0_u, dtype=jnp.float64),
-                    jnp.asarray(dt_u, dtype=jnp.float64),
-                    dq_u,
-                )
-            if t0_u <= tmin_f + 1e-12 and t1_u >= tmax_f - 1e-12:
-                return (
-                    jnp.asarray(t0_u, dtype=jnp.float64),
-                    jnp.asarray(dt_u, dtype=jnp.float64),
-                    dq_u,
-                )
-            start_f = min(tmin_f, t0_u)
-            end_f = max(tmax_f, t1_u)
-            dt_f = 1.0 / float(self.oversample)
-            n_steps = max(int(math.ceil((end_f - start_f) / dt_f)) + 2, 3)
-            grid = start_f + jnp.arange(n_steps, dtype=jnp.float64) * dt_f
-            dq = raw_term.delta_q(grid, q_std=q_std)
-            return (
-                jnp.asarray(start_f, dtype=jnp.float64),
-                jnp.asarray(dt_f, dtype=jnp.float64),
-                dq,
-            )
+            if req_bounds is None or (t0_u <= req_bounds[0] + 1e-12 and t1_u >= req_bounds[1] - 1e-12):
+                return jnp.asarray(t0_u, dtype=jnp.float64), jnp.asarray(dt_u, dtype=jnp.float64), dq_u
+            start_f, end_f, eval_term = min(req_bounds[0], t0_u), max(req_bounds[1], t1_u), raw_term
 
-        if isinstance(term, GriddedProduction):
+        elif isinstance(term, GriddedProduction) and req_bounds is not None:
             tg = term.t_grid
             # Check if tg is concrete and uniform and covers [t_min_req, t_max_req]
             try:
@@ -1210,35 +1202,23 @@ class ExactLinearSolver(AbstractSolver):
                 jax.errors.ConcretizationTypeError,
             ):
                 pass
-
-        if isinstance(term, (LogGPProduction, GPProduction)) and term.domain is not None:
+            tg_c = np.asarray(term.t_grid, dtype=np.float64)
+            start_f, end_f = min(req_bounds[0], float(tg_c[0])), max(req_bounds[1], float(tg_c[-1]))
+        elif isinstance(term, (LogGPProduction, GPProduction)) and term.domain is not None:
             start_f = float(term.domain[0])
             end_f = float(term.domain[1])
+        elif req_bounds is not None:
+            start_f, end_f = req_bounds
         else:
-            # Must determine static grid length from concrete bounds
-            try:
-                tmin_c = float(np.asarray(t_min_req))
-                tmax_c = float(np.asarray(t_max_req))
-            except (
-                jax.errors.TracerArrayConversionError,
-                jax.errors.ConcretizationTypeError,
-            ) as exc:
-                raise ValueError(
-                    "FOH grid propagation under JIT requires concrete time-grid bounds "
-                    "or an explicit domain=(a, b) on GPProduction / LogGPProduction."
-                ) from exc
-            if isinstance(term, GriddedProduction):
-                tg_c = np.asarray(term.t_grid, dtype=np.float64)
-                start_f = min(tmin_c, float(tg_c[0]))
-                end_f = max(tmax_c, float(tg_c[-1]))
-            else:
-                start_f = tmin_c
-                end_f = tmax_c
+            raise ValueError(
+                "FOH grid propagation under JIT requires concrete time-grid bounds "
+                "or an explicit domain=(a, b) on GPProduction / LogGPProduction."
+            )
 
         dt_f = 1.0 / float(self.oversample)
         n_steps = max(int(math.ceil((end_f - start_f) / dt_f)) + 2, 3)
         grid = start_f + jnp.arange(n_steps, dtype=jnp.float64) * dt_f
-        dq = term.delta_q(grid, q_std=q_std)
+        dq = eval_term.delta_q(grid, q_std=q_std)
         return (
             jnp.asarray(start_f, dtype=jnp.float64),
             jnp.asarray(dt_f, dtype=jnp.float64),
@@ -1536,11 +1516,9 @@ def _collect_initial_time_and_events(
 
     for term in terms:
         if isinstance(term, MiyakeSpike):
-            panels = term.unit_support_panels()
-            u_min = panels[0][0]
+            panels_arr = jnp.asarray(term.unit_support_panels(), dtype=jnp.float64)
             dur = jnp.maximum(term.duration, 0.0)
-            onset = term.t_start + dur * u_min - 0.02
-            t0_candidates.append(onset)
+            t0_candidates.append(term.t_start + dur * panels_arr[0, 0] - 0.02)
             if term.profile == "boxcar":
                 jump_list.extend([term.t_start, term.t_start + dur])
             elif term.profile == "gamma":
@@ -1550,12 +1528,10 @@ def _collect_initial_time_and_events(
                     jump_list.append(jax.lax.stop_gradient(term.t_start))
                 else:
                     step_list.append(term.t_start)
-                for _, u_hi in panels[:-1]:
-                    step_list.append(term.t_start + dur * u_hi)
+                step_list.append(term.t_start + dur * panels_arr[:-1, 1])
             else:
-                for u_lo, _ in panels:
-                    step_list.append(term.t_start + dur * u_lo)
-                step_list.append(term.t_start + dur * panels[-1][1])
+                knots = jnp.concatenate([panels_arr[:, 0], panels_arr[-1:, 1]])
+                step_list.append(term.t_start + dur * knots)
         elif isinstance(term, LinearTrend) and term.switched_on:
             tr = jnp.asarray(term.t_ref, dtype=jnp.float64)
             t0_candidates.append(tr)
@@ -1617,8 +1593,21 @@ _ODERHSArgs = tuple[
     CarbonBoxModel, ProductionTerm, jax.Array, jax.Array, jax.Array, jax.Array, ArrayLike
 ]
 _SuessParams = tuple[jax.Array, jax.Array, jax.Array]
+_WindowTriple = tuple[jax.Array, jax.Array, jax.Array | None]
 _StateT = TypeVar("_StateT")
 _ArgsT = TypeVar("_ArgsT")
+_ParamsT = TypeVar("_ParamsT")
+
+
+class _ODEProblem(NamedTuple):
+    """CBM, production model, scaling constants, and optional initial state."""
+
+    cbm: CarbonBoxModel
+    production: ProductionTerm
+    q_std: ArrayLike
+    alpha_unit: ArrayLike
+    t0: ArrayLike | None
+    y0: ArrayLike | None
 
 
 class _ODEIVPSetup(NamedTuple):
@@ -1738,11 +1727,36 @@ def _suess_instantaneous_d14c(
     dy: jax.Array, masses: jax.Array, suess_params: _SuessParams
 ) -> jax.Array:
     """Evaluate instantaneous ``Delta14C`` (``permil``) under time-varying ``M_c(t)``."""
+    # Fossil 12C injection expands M_c(t), so both the ambient baseline
+    # (y_ss + delta_global * y_ss / 1000) and the dynamical excursion dy(t)
+    # must be divided by instantaneous M_c(t) * R_ref together.
     y_base, excursion_scale, r_ref = suess_params
     return 1000.0 * (((y_base + excursion_scale * dy) / masses) / r_ref - 1.0)
 
 
-class DiffraxSolver(AbstractSolver):
+class _AdaptiveODESolver(AbstractSolver):
+    """Shared base for adaptive ODE solvers supporting time-varying ``M_c(t)`` / ``A(t)``."""
+
+    masses_fn: Callable[[jax.Array], jax.Array] | None = eqx.field(static=True)
+    matrix_A_fn: Callable[[jax.Array], jax.Array] | None = eqx.field(static=True)
+
+    def _A_at(self, cbm: CarbonBoxModel, t: jax.Array) -> jax.Array:
+        return self.matrix_A_fn(t) if self.matrix_A_fn is not None else cbm.matrix_A_at(t)
+
+    def _masses_at(self, cbm: CarbonBoxModel, t: jax.Array) -> jax.Array:
+        return self.masses_fn(t) if self.masses_fn is not None else cbm.reservoir_masses_at(t)
+
+    @property
+    def has_time_varying_masses(self) -> bool:
+        return self.masses_fn is not None or self.matrix_A_fn is not None
+
+    def _predict_suess_d14c_windows(
+        self, prob: _ODEProblem, windows: _WindowTriple, suess_params: _SuessParams
+    ) -> jax.Array:
+        raise NotImplementedError
+
+
+class DiffraxSolver(_AdaptiveODESolver):
     """General adaptive ODE solver backed by ``diffrax`` (``Tsit5`` or ``Kvaerno5``).
 
     Supports both autonomous linear CBMs (serving as an independent ``1e-13``
@@ -1756,8 +1770,6 @@ class DiffraxSolver(AbstractSolver):
     atol: float = eqx.field(static=True)
     max_steps: int = eqx.field(static=True)
     dt0: float | None = eqx.field(static=True)
-    masses_fn: Callable[[jax.Array], jax.Array] | None = eqx.field(static=True)
-    matrix_A_fn: Callable[[jax.Array], jax.Array] | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -1815,20 +1827,6 @@ class DiffraxSolver(AbstractSolver):
             ),
         ).ys  # type: ignore[return-value]
 
-    def _A_at(self, cbm: CarbonBoxModel, t: jax.Array) -> jax.Array:
-        if self.matrix_A_fn is not None:
-            return self.matrix_A_fn(t)
-        return cbm.matrix_A_at(t)
-
-    def _masses_at(self, cbm: CarbonBoxModel, t: jax.Array) -> jax.Array:
-        if self.masses_fn is not None:
-            return self.masses_fn(t)
-        return cbm.reservoir_masses_at(t)
-
-    @property
-    def has_time_varying_masses(self) -> bool:
-        return self.masses_fn is not None or self.matrix_A_fn is not None
-
     def solve_delta_trajectory(
         self,
         cbm: CarbonBoxModel,
@@ -1882,56 +1880,15 @@ class DiffraxSolver(AbstractSolver):
         )
         return _unpack_cumulative_windows(Y_sorted, ivp.inv_order, a_flat, b_flat, w_2d)
 
-    def predict_d14c(
-        self,
-        cbm: CarbonBoxModel,
-        production: ProductionTerm,
-        t_starts: ArrayLike,
-        t_ends: ArrayLike,
-        *,
-        sub_weights: ArrayLike | None = None,
-        box_indices: int | ArrayLike | None = None,
-        q_std: ArrayLike = DEFAULT_Q_STD,
-        alpha_unit: ArrayLike = ALPHA_ATOMS_CM2_S_TO_KG_YR,
-        delta_global: ArrayLike = 0.0,
-        delta_lab: ArrayLike = 0.0,
-        relative_to: Literal["standard", "ambient"] = "standard",
-        t0: ArrayLike | None = None,
-        y0: ArrayLike | None = None,
+    def _predict_suess_d14c_windows(
+        self, prob: _ODEProblem, windows: _WindowTriple, suess_params: _SuessParams
     ) -> jax.Array:
-        if relative_to not in ("standard", "ambient"):
-            raise ValueError(
-                f"relative_to must be 'standard' or 'ambient'; got {relative_to!r}."
-            )
-        if not (self.has_time_varying_masses or _cbm_has_nonautonomous_masses(cbm)):
-            return super().predict_d14c(
-                cbm,
-                production,
-                t_starts,
-                t_ends,
-                sub_weights=sub_weights,
-                box_indices=box_indices,
-                q_std=q_std,
-                alpha_unit=alpha_unit,
-                delta_global=delta_global,
-                delta_lab=delta_lab,
-                relative_to=relative_to,
-                t0=t0,
-                y0=y0,
-            )
-
-        # Time-varying M_c(t) (e.g. fossil-fuel 12C Suess dilution):
-        # integrate instantaneous specific activity normalized by M_c(t) * R_ref,
-        # diluting both pre-industrial ambient offset (delta_global * y_ss / 1000)
-        # and dynamical excursion delta_y(t) consistently by M_c(t).
-        a_flat, b_flat, w_2d, _, _ = _flatten_windows(
-            t_starts, t_ends, sub_weights
-        )
+        a_flat, b_flat, w_2d = windows
         all_bounds = jnp.concatenate([a_flat, b_flat])
         ivp = _prepare_ode_ivp(
-            cbm, production, all_bounds, q_std=q_std, alpha_unit=alpha_unit, t0=t0, y0=y0
+            prob.cbm, prob.production, all_bounds,
+            q_std=prob.q_std, alpha_unit=prob.alpha_unit, t0=prob.t0, y0=prob.y0,
         )
-        suess_params = _prepare_suess_params(cbm, q_std, alpha_unit, delta_global, relative_to)
 
         def _suess_rhs(
             t: jax.Array,
@@ -1950,15 +1907,12 @@ class DiffraxSolver(AbstractSolver):
             (ivp.dy_init, jnp.zeros_like(ivp.dy_init)),
             (ivp.rhs_args, suess_params),
         )
-        d14c_win = _unpack_cumulative_windows(R_sorted, ivp.inv_order, a_flat, b_flat, w_2d)
-
-        selected = _select_boxes(d14c_win, box_indices)
-        return selected + jnp.asarray(delta_lab, dtype=jnp.float64)
+        return _unpack_cumulative_windows(R_sorted, ivp.inv_order, a_flat, b_flat, w_2d)
 
 
 def wrap_jvp_only_scalar_fn(
-    scalar_fn: Callable[[Any], jax.Array],
-) -> Callable[[Any], jax.Array]:
+    scalar_fn: Callable[[_ParamsT], jax.Array],
+) -> Callable[[_ParamsT], jax.Array]:
     """Wrap a JVP-only scalar function (e.g. ``ModaxSolver`` log-likelihood) with ``@jax.custom_vjp``.
 
     ``modax-solvers`` CUDA FFI kernels expose forward sensitivity (``jvp``) only,
@@ -1969,10 +1923,10 @@ def wrap_jvp_only_scalar_fn(
     """
 
     @jax.custom_vjp
-    def _wrapped(params: Any) -> jax.Array:
+    def _wrapped(params: _ParamsT) -> jax.Array:
         return jnp.reshape(scalar_fn(params), ())
 
-    def _wrapped_fwd(params: Any) -> tuple[jax.Array, Any]:
+    def _wrapped_fwd(params: _ParamsT) -> tuple[jax.Array, _ParamsT]:
         flat_p, unravel = ravel_pytree(params)
         dim = flat_p.shape[0]
 
@@ -1983,6 +1937,9 @@ def wrap_jvp_only_scalar_fn(
             val = _flat_fn(flat_p)
             return val, params
 
+        # Push an identity tangent basis through jax.vmap(jax.jvp) so JVP-only
+        # CUDA FFI solvers yield a full gradient in one batched forward pass
+        # while reusing the shared primal (out_axes=(None, 0)) without a second solve.
         basis = jnp.eye(dim, dtype=flat_p.dtype)
 
         def _pushfwd(tangent: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -1991,7 +1948,7 @@ def wrap_jvp_only_scalar_fn(
         val, flat_grad = jax.vmap(_pushfwd, out_axes=(None, 0))(basis)
         return val, unravel(flat_grad)
 
-    def _wrapped_bwd(grad_tree: Any, cotangent: jax.Array) -> tuple[Any]:
+    def _wrapped_bwd(grad_tree: _ParamsT, cotangent: jax.Array) -> tuple[_ParamsT]:
         cot = jnp.asarray(cotangent)
         scaled = jax.tree_util.tree_map(lambda g: cot * g, grad_tree)
         return (scaled,)
@@ -2000,7 +1957,7 @@ def wrap_jvp_only_scalar_fn(
     return _wrapped
 
 
-def _load_modax_module() -> Any:
+def _load_modax_module() -> ModuleType:
     """Lazily import ``modax`` (from optional ``ticktack[cuda]`` extra ``modax-solvers``)."""
     try:
         import modax  # type: ignore[import-not-found]
@@ -2015,7 +1972,7 @@ def _load_modax_module() -> Any:
         ) from exc
 
 
-class ModaxSolver(AbstractSolver):
+class ModaxSolver(_AdaptiveODESolver):
     """Optional GPU-accelerated ODE solver backed by ``modax-solvers`` (``Tsit5`` / ``Rodas5P``).
 
     Lazily imports ``modax`` at solve time so ``ticktack`` runs cleanly on CPU and
@@ -2028,8 +1985,6 @@ class ModaxSolver(AbstractSolver):
     rtol: float = eqx.field(static=True)
     atol: float = eqx.field(static=True)
     max_steps: int = eqx.field(static=True)
-    masses_fn: Callable[[jax.Array], jax.Array] | None = eqx.field(static=True)
-    matrix_A_fn: Callable[[jax.Array], jax.Array] | None = eqx.field(static=True)
     _custom_backend_fn: Callable[..., jax.Array] | None = eqx.field(static=True)
 
     def __init__(
@@ -2055,24 +2010,10 @@ class ModaxSolver(AbstractSolver):
         self.matrix_A_fn = matrix_A_fn
         self._custom_backend_fn = backend_fn
 
-    def _A_at(self, cbm: CarbonBoxModel, t: jax.Array) -> jax.Array:
-        if self.matrix_A_fn is not None:
-            return self.matrix_A_fn(t)
-        return cbm.matrix_A_at(t)
-
-    def _masses_at(self, cbm: CarbonBoxModel, t: jax.Array) -> jax.Array:
-        if self.masses_fn is not None:
-            return self.masses_fn(t)
-        return cbm.reservoir_masses_at(t)
-
-    @property
-    def has_time_varying_masses(self) -> bool:
-        return self.masses_fn is not None or self.matrix_A_fn is not None
-
     @staticmethod
     def wrap_log_likelihood(
-        log_prob_fn: Callable[[Any], jax.Array],
-    ) -> Callable[[Any], jax.Array]:
+        log_prob_fn: Callable[[_ParamsT], jax.Array],
+    ) -> Callable[[_ParamsT], jax.Array]:
         """Equip a scalar ``log_prob_fn(params)`` using ``ModaxSolver`` with reverse-mode VJP."""
         return wrap_jvp_only_scalar_fn(log_prob_fn)
 
@@ -2143,75 +2084,28 @@ class ModaxSolver(AbstractSolver):
         t0: ArrayLike | None = None,
         y0: ArrayLike | None = None,
     ) -> jax.Array:
-        a_flat, b_flat, w_2d, _, _ = _flatten_windows(
-            t_starts, t_ends, sub_weights
-        )
+        a_flat, b_flat, w_2d, _, _ = _flatten_windows(t_starts, t_ends, sub_weights)
+        prob = _ODEProblem(cbm, production, q_std, alpha_unit, t0, y0)
+        return self._eval_gl16_trajectory_windows(prob, (a_flat, b_flat, w_2d))
+
+    def _eval_gl16_trajectory_windows(
+        self,
+        prob: _ODEProblem,
+        windows: _WindowTriple,
+        suess_params: _SuessParams | None = None,
+    ) -> jax.Array:
+        a_flat, b_flat, w_2d = windows
         quad_t = _gl16_window_nodes(a_flat, b_flat)
         dy_quad = self.solve_delta_trajectory(
-            cbm,
-            production,
-            quad_t,
-            q_std=q_std,
-            alpha_unit=alpha_unit,
-            t0=t0,
-            y0=y0,
+            prob.cbm, prob.production, quad_t,
+            q_std=prob.q_std, alpha_unit=prob.alpha_unit, t0=prob.t0, y0=prob.y0,
         )
+        if suess_params is not None:
+            mt_quad = jax.vmap(lambda ti: self._masses_at(prob.cbm, ti))(quad_t)
+            dy_quad = _suess_instantaneous_d14c(dy_quad, mt_quad, suess_params)
         return _gl16_reduce_windows(dy_quad, a_flat.shape[0], w_2d)
 
-    def predict_d14c(
-        self,
-        cbm: CarbonBoxModel,
-        production: ProductionTerm,
-        t_starts: ArrayLike,
-        t_ends: ArrayLike,
-        *,
-        sub_weights: ArrayLike | None = None,
-        box_indices: int | ArrayLike | None = None,
-        q_std: ArrayLike = DEFAULT_Q_STD,
-        alpha_unit: ArrayLike = ALPHA_ATOMS_CM2_S_TO_KG_YR,
-        delta_global: ArrayLike = 0.0,
-        delta_lab: ArrayLike = 0.0,
-        relative_to: Literal["standard", "ambient"] = "standard",
-        t0: ArrayLike | None = None,
-        y0: ArrayLike | None = None,
+    def _predict_suess_d14c_windows(
+        self, prob: _ODEProblem, windows: _WindowTriple, suess_params: _SuessParams
     ) -> jax.Array:
-        if relative_to not in ("standard", "ambient"):
-            raise ValueError(
-                f"relative_to must be 'standard' or 'ambient'; got {relative_to!r}."
-            )
-        if not (self.has_time_varying_masses or _cbm_has_nonautonomous_masses(cbm)):
-            return super().predict_d14c(
-                cbm,
-                production,
-                t_starts,
-                t_ends,
-                sub_weights=sub_weights,
-                box_indices=box_indices,
-                q_std=q_std,
-                alpha_unit=alpha_unit,
-                delta_global=delta_global,
-                delta_lab=delta_lab,
-                relative_to=relative_to,
-                t0=t0,
-                y0=y0,
-            )
-
-        a_flat, b_flat, w_2d, _, _ = _flatten_windows(
-            t_starts, t_ends, sub_weights
-        )
-        quad_t = _gl16_window_nodes(a_flat, b_flat)
-        dy_quad = self.solve_delta_trajectory(
-            cbm,
-            production,
-            quad_t,
-            q_std=q_std,
-            alpha_unit=alpha_unit,
-            t0=t0,
-            y0=y0,
-        )
-        mt_quad = jax.vmap(lambda ti: self._masses_at(cbm, ti))(quad_t)
-        suess_params = _prepare_suess_params(cbm, q_std, alpha_unit, delta_global, relative_to)
-        inst_d14c = _suess_instantaneous_d14c(dy_quad, mt_quad, suess_params)
-        d14c_win = _gl16_reduce_windows(inst_d14c, a_flat.shape[0], w_2d)
-        selected = _select_boxes(d14c_win, box_indices)
-        return selected + jnp.asarray(delta_lab, dtype=jnp.float64)
+        return self._eval_gl16_trajectory_windows(prob, windows, suess_params)
