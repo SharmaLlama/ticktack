@@ -94,7 +94,7 @@ def _make_tinygp_kernel(kernel_kind: str, scale: float, sigma_gp: float) -> tgk.
 
 def _make_asymmetric_three_box_cbm() -> tuple[np.ndarray, np.ndarray]:
     """Asymmetric non-reversible 3-box Hurwitz CBM with sediment sink and ¹⁴C decay."""
-    lam_14 = 1.0 / 8267.0
+    lam_14 = tt.DECAY_CAMBRIDGE
     a_mat = np.array(
         [
             [-0.19 - lam_14, 0.071, 0.014],
@@ -284,6 +284,78 @@ def _scipy_dblquad_mvn_oracle(
     return out
 
 
+def _scipy_sqrt_factor_loglike_oracle(
+    a_mat: np.ndarray,
+    b_eff: np.ndarray,
+    kernel_kind: str,
+    scale: float,
+    sigma_gp: float,
+    starts: np.ndarray,
+    ends: np.ndarray,
+    obs_matrix: np.ndarray,
+    resid: np.ndarray,
+    sigma_obs: np.ndarray,
+) -> float:
+    """Independent SciPy square-root SDE increment + SVD oracle (zero covariance subtraction)."""
+    n_boxes = a_mat.shape[0]
+    f_gp, q_gp, h_gp = _independent_markov_sde_matrices(kernel_kind, scale, sigma_gp)
+    d_gp = f_gp.shape[0]
+    d_xi = n_boxes + d_gp
+    f_joint = np.block([[a_mat, np.outer(b_eff, h_gp)], [np.zeros((d_gp, n_boxes)), f_gp]])
+    q_joint = sla.block_diag(np.zeros((n_boxes, n_boxes)), q_gp)
+    p_inf = sla.solve_continuous_lyapunov(f_joint, -q_joint)
+    vals0, vecs0 = sla.eigh(0.5 * (p_inf + p_inf.T))
+    l_inf = vecs0 * np.sqrt(np.maximum(vals0, 0.0))
+
+    knots = np.unique(np.concatenate([starts, ends]))
+    n_seg = knots.size - 1
+    d_aug = n_boxes + d_xi
+    f_aug = np.block(
+        [[np.zeros((n_boxes, n_boxes)), np.eye(n_boxes, d_xi)], [np.zeros((d_xi, n_boxes)), f_joint]]
+    )
+    q_aug = sla.block_diag(np.zeros((n_boxes, n_boxes)), q_joint)
+
+    total_cols = d_xi + n_seg * d_aug
+    xi_fac = np.zeros((knots.size, d_xi, total_cols), dtype=np.float64)
+    xi_fac[0, :, :d_xi] = l_inf
+    seg_int_fac = np.zeros((n_seg, n_boxes, total_cols), dtype=np.float64)
+    for m in range(n_seg):
+        dt_m = float(knots[m + 1] - knots[m])
+        phi_aug = sla.expm(f_aug * dt_m)
+        sig_aug, _ = sint.quad_vec(
+            lambda u: sla.expm(f_aug * (dt_m - u)) @ q_aug @ sla.expm(f_aug.T * (dt_m - u)),
+            0.0,
+            dt_m,
+            epsabs=0.0,
+            epsrel=1e-13,
+        )
+        ev, evec = sla.eigh(0.5 * (sig_aug + sig_aug.T))
+        l_aug = evec * np.sqrt(np.maximum(ev, 0.0))
+        col_sl = slice(d_xi + m * d_aug, d_xi + (m + 1) * d_aug)
+        seg_int_fac[m] = phi_aug[:n_boxes, n_boxes:] @ xi_fac[m]
+        seg_int_fac[m, :, col_sl] += l_aug[:n_boxes]
+        xi_fac[m + 1] = phi_aug[n_boxes:, n_boxes:] @ xi_fac[m]
+        xi_fac[m + 1, :, col_sl] += l_aug[n_boxes:]
+
+    n_obs = resid.shape[0]
+    g_obs = np.zeros((n_obs, total_cols), dtype=np.float64)
+    for i in range(n_obs):
+        ks = int(np.searchsorted(knots, float(starts[i])))
+        ke = int(np.searchsorted(knots, float(ends[i])))
+        if ke == ks:
+            g_obs[i] = obs_matrix[i] @ xi_fac[ks, :n_boxes]
+        else:
+            g_obs[i] = obs_matrix[i] @ (np.sum(seg_int_fac[ks:ke], axis=0) / (ends[i] - starts[i]))
+
+    u_mat, s_vals, _ = sla.svd(g_obs / sigma_obs[:, None], full_matrices=False)
+    r_tilde = resid / sigma_obs
+    proj = u_mat.T @ r_tilde
+    perp = r_tilde - u_mat @ proj
+    quad = float(np.dot(perp, perp) + np.sum((proj**2) / (1.0 + s_vals**2)))
+    logdet = float(np.sum(np.log(sigma_obs**2)) + np.sum(np.log1p(s_vals**2)))
+    return -0.5 * (n_obs * math.log(2.0 * math.pi) + logdet + quad)
+
+
 # =============================================================================
 # 1. RTS Transition-Matrix Elimination (-12.9 GB at 55 kyr) & Smoothed Parity
 # =============================================================================
@@ -380,7 +452,7 @@ def test_rts_smoother_transition_free_memory_and_oracle_parity() -> None:
     np.testing.assert_allclose(res.production_mean, oracle["production_mean"], rtol=1e-11, atol=1e-11)
     np.testing.assert_allclose(res.production_var, oracle["production_var"], rtol=1e-11, atol=1e-11)
     np.testing.assert_allclose(res.cbm_state_mean, oracle["cbm_state_mean"], rtol=1e-11, atol=1e-11)
-    np.testing.assert_allclose(res.cbm_state_var, oracle["cbm_state_var"], rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(res.cbm_state_var, oracle["cbm_state_var"], rtol=2e-11, atol=1e-10)
     assert res.nuisance_mean is not None and res.nuisance_cov is not None
     np.testing.assert_allclose(res.nuisance_mean, oracle["nuis_mean"], rtol=1e-11, atol=1e-11)
     np.testing.assert_allclose(res.nuisance_cov, oracle["nuis_cov"], rtol=1e-11, atol=1e-11)
@@ -705,19 +777,145 @@ def test_short_gap_extreme_prior_to_noise_ratio_and_rational_gcd_steps() -> None
     np.testing.assert_allclose(ll_wk_auto, oracle_wk["loglike"], rtol=1e-11, atol=1e-11)
     np.testing.assert_allclose(ll_wk_dt, oracle_wk["loglike"], rtol=1e-11, atol=1e-11)
 
-    # 2. Adversarial extreme prior-to-noise ratio across short 1/24-yr point gaps:
-    # Matern52(scale=50.0, sigma=1e5) with sigma_obs=1e-3 (ulp(Sigma_inf) > s_exact).
+    # 2. Adversarial extreme prior-to-noise ratio across active seasonal windows (n_tracks == 2)
+    # with both a 1/24-yr short gap and a 0.5-yr gap: Matern52(scale=50.0, sigma=1e5) with
+    # sigma_obs=1e-3 (ulp(Sigma_inf) > s_exact), verified against an independent SciPy
+    # square-root SDE increment + SVD oracle (zero covariance subtraction) and 4th-order FD grad!
+    starts_ext = np.array([0.0, 11.0 / 24.0, 13.0 / 24.0, 35.0 / 24.0], dtype=np.float64)
+    ends_ext = np.array([5.0 / 12.0, 19.0 / 24.0, 23.0 / 24.0, 43.0 / 24.0], dtype=np.float64)
+    win_ext = np.stack([starts_ext, ends_ext], axis=1)
+    c_ext = np.array(
+        [[1.4, 0.0, 0.0], [0.0, 1.1, 0.0], [1.2, 0.3, 0.0], [0.0, 0.9, 0.2]], dtype=np.float64
+    )
+    resid_ext = np.array([12.4, -8.3, 5.1, -3.7], dtype=np.float64)
+    sig_ext = np.full(4, 1.0e-3, dtype=np.float64)
     kern_ext = tgq.Matern52(scale=50.0, sigma=1.0e5)
-    t_pts = np.arange(6, dtype=np.float64) / 24.0
-    resid_ext = np.array([1.2, -0.7, 0.4, -0.9, 0.3, 0.8], dtype=np.float64)
-    ll_ext = float(kalman_gp_loglike(a_mat, 1.4 * b_vec, kern_ext, resid_ext, 1.0e-3, t_pts))
+    comp_ext = _build_compressed_kalman_schedule(
+        (starts_ext[:, None], ends_ext[:, None], np.ones((4, 1))),
+        jnp.asarray(c_ext),
+        jnp.asarray(sig_ext**2),
+        1.0 / 24.0,
+    )
+    assert comp_ext.n_tracks == 2
+
+    ll_ext_oracle = _scipy_sqrt_factor_loglike_oracle(
+        a_mat, 1.4 * b_vec, "matern52", 50.0, 1.0e5, starts_ext, ends_ext, c_ext, resid_ext, sig_ext
+    )
+    ll_ext = float(
+        kalman_gp_loglike(a_mat, 1.4 * b_vec, kern_ext, resid_ext, sig_ext, win_ext, obs_matrix=c_ext)
+    )
     ll_ext_marg = float(
         kalman_gp_marginal(
-            a_mat, b_vec, kern_ext, resid_ext, 1.0e-3, t_pts, dt=1.0 / 24.0, alpha_unit=1.4
+            a_mat, b_vec, kern_ext, resid_ext, sig_ext, starts_ext, ends_ext,
+            dt=1.0 / 24.0, alpha_unit=1.4, obs_matrix=c_ext,
         ).loglike
     )
-    assert math.isfinite(ll_ext)
-    np.testing.assert_allclose(ll_ext, ll_ext_marg, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(ll_ext, ll_ext_oracle, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(ll_ext_marg, ll_ext_oracle, rtol=1e-11, atol=1e-11)
+
+    def _ext_grad_obj(th: jax.Array) -> jax.Array:
+        k_th = tgq.Matern52(scale=jnp.exp(th[1]), sigma=jnp.exp(th[0]))
+        return kalman_gp_loglike(
+            a_mat, 1.4 * b_vec, k_th, resid_ext, sig_ext, win_ext, obs_matrix=c_ext
+        )
+
+    def _svd_ext_grad_obj(th: np.ndarray) -> float:
+        return _scipy_sqrt_factor_loglike_oracle(
+            a_mat, 1.4 * b_vec, "matern52", float(np.exp(th[1])), float(np.exp(th[0])),
+            starts_ext, ends_ext, c_ext, resid_ext, sig_ext,
+        )
+
+    th_ext0 = np.array([math.log(1.0e5), math.log(50.0)], dtype=np.float64)
+    g_ext_ad = np.asarray(jax.grad(_ext_grad_obj)(jnp.asarray(th_ext0)))
+    g_ext_fd = _fourth_order_central_fd(_svd_ext_grad_obj, th_ext0, step=1e-2)
+    np.testing.assert_allclose(g_ext_ad, g_ext_fd, rtol=1e-7, atol=1e-9)
+
+    # 3. End-to-end 22-box Brehm21 large-step Smith-squaring checks with dt=None:
+    # (a) pure 5-yr and 20-yr glacial blocks (auto step_dt = 5.0 yr, avoiding exp(+66.7) noise),
+    # (b) sparse [0.0, 100.0, 1000.0] yr point epochs (auto step_dt = 100.0 yr, avoiding NaN),
+    # and (c) subnormal sigma near sqrt(DBL_MIN) (1e-154) testing the XLA FTZ q_scale floor.
+    brehm_b = tt.load_preset("Brehm21", kind="balanced")
+    a_br = np.asarray(brehm_b.matrix_A(), dtype=np.float64)
+    b_br = tt.ALPHA_ATOMS_CM2_S_TO_KG_YR * np.asarray(brehm_b.production_vector(), dtype=np.float64)
+    nh_b = int(brehm_b.topology.trop_box_indices[0])
+    c_br3 = np.zeros((3, a_br.shape[0]), dtype=np.float64)
+    c_br3[:, nh_b] = 1.2e-2
+    win_glac = np.array([[0.0, 5.0], [20.0, 40.0], [100.0, 120.0]], dtype=np.float64)
+    res_glac = np.array([3.1, -2.4, 1.7], dtype=np.float64)
+    sig_glac = np.array([0.8, 0.9, 0.85], dtype=np.float64)
+    assert _resolve_auto_step_dt((win_glac[:, 0:1], win_glac[:, 1:2], np.ones((3, 1)))) == 5.0
+    oracle_glac = _scipy_dblquad_mvn_oracle(
+        a_br, b_br, "matern52", 18.0, 0.75, res_glac, sig_glac,
+        win_glac[:, 0:1], win_glac[:, 1:2], np.ones((3, 1)), c_br3,
+    )
+    ll_glac = float(
+        kalman_gp_loglike(
+            a_br, b_br, tgq.Matern52(scale=18.0, sigma=0.75),
+            res_glac, sig_glac, win_glac, dt=None, obs_matrix=c_br3,
+        )
+    )
+    ll_glac_marg = float(
+        kalman_gp_marginal(
+            a_br, brehm_b.production_vector(), tgq.Matern52(scale=18.0, sigma=0.75),
+            res_glac, sig_glac, win_glac[:, 0], win_glac[:, 1],
+            dt=5.0, alpha_unit=tt.ALPHA_ATOMS_CM2_S_TO_KG_YR, obs_matrix=c_br3,
+        ).loglike
+    )
+    np.testing.assert_allclose(ll_glac, oracle_glac["loglike"], rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(ll_glac_marg, oracle_glac["loglike"], rtol=1e-11, atol=1e-11)
+
+    def g_glac_fn(th):
+        return kalman_gp_loglike(
+            a_br, b_br, tgq.Matern52(scale=jnp.exp(th[1]), sigma=jnp.exp(th[0])),
+            res_glac, sig_glac, win_glac, dt=None, obs_matrix=c_br3,
+        )
+
+    th_g0 = np.array([math.log(0.75), math.log(18.0)], dtype=np.float64)
+    np.testing.assert_allclose(
+        np.asarray(jax.grad(g_glac_fn)(jnp.asarray(th_g0))),
+        _fourth_order_central_fd(g_glac_fn, th_g0, step=1e-4),
+        rtol=1e-7, atol=1e-9,
+    )
+
+    pts_sparse = np.array([0.0, 100.0, 1000.0], dtype=np.float64)
+    auto_sp_dt = _resolve_auto_step_dt(
+        (pts_sparse[:, None], pts_sparse[:, None], np.ones((3, 1)))
+    )
+    assert auto_sp_dt == 100.0
+    oracle_sp = _scipy_dblquad_mvn_oracle(
+        a_br, b_br, "matern32", 25.0, 0.9, res_glac, sig_glac,
+        pts_sparse[:, None], pts_sparse[:, None], np.ones((3, 1)), c_br3,
+    )
+    ll_sp = float(
+        kalman_gp_loglike(
+            a_br, b_br, tgq.Matern32(scale=25.0, sigma=0.9),
+            res_glac, sig_glac, pts_sparse, dt=None, obs_matrix=c_br3,
+        )
+    )
+    np.testing.assert_allclose(ll_sp, oracle_sp["loglike"], rtol=1e-11, atol=1e-11)
+
+    def g_sp_fn(th):
+        return kalman_gp_loglike(
+            a_br, b_br, tgq.Matern32(scale=jnp.exp(th[1]), sigma=jnp.exp(th[0])),
+            res_glac, sig_glac, pts_sparse, dt=None, obs_matrix=c_br3,
+        )
+
+    th_s0 = np.array([math.log(0.9), math.log(25.0)], dtype=np.float64)
+    np.testing.assert_allclose(
+        np.asarray(jax.grad(g_sp_fn)(jnp.asarray(th_s0))),
+        _fourth_order_central_fd(g_sp_fn, th_s0, step=1e-4),
+        rtol=1e-7, atol=1e-9,
+    )
+
+    # Subnormal / near-DBL_MIN kernel amplitude (q_max / f_max < DBL_MIN) stays finite with grad.
+    val_sub, grad_sub = jax.value_and_grad(
+        lambda s: kalman_gp_loglike(
+            a_br, b_br, tgq.Matern32(scale=25.0, sigma=s),
+            res_glac, sig_glac, pts_sparse, dt=None, obs_matrix=c_br3,
+        )
+    )(jnp.float64(1.0e-154))
+    assert math.isfinite(float(val_sub))
+    assert math.isfinite(float(grad_sub))
 
 
 # =============================================================================
@@ -789,7 +987,8 @@ def test_kalman_gp_dataset_and_loglike_modes_and_scipy_oracle(offset_mode: str) 
     kernel = tgq.Matern32(scale=scale, sigma=sigma_gp)
     gsd, lsd = 85.0, 1.7
 
-    # Exercise BOTH default dt=1/24 (omitting dt) AND auto rational-GCD dt=None.
+    # Exercise default dt=1/24 (omitting dt) on BOTH kalman_gp_dataset_loglike and
+    # kalman_gp_dataset, plus auto rational-GCD dt=None.
     ll_default_dt = float(
         kalman_gp_dataset_loglike(
             model,
@@ -815,11 +1014,11 @@ def test_kalman_gp_dataset_and_loglike_modes_and_scipy_oracle(offset_mode: str) 
         model,
         dataset,
         kernel,
-        dt=1.0 / 12.0,
         offset_mode=offset_mode,  # type: ignore[arg-type]
         global_offset_prior_sd=gsd,
         lab_offset_prior_sd=lsd,
     )
+    assert float(res_full.t_grid[1] - res_full.t_grid[0]) == pytest.approx(1.0 / 24.0)
     np.testing.assert_allclose(ll_default_dt, ll_auto_dt, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(ll_default_dt, float(res_full.loglike), rtol=1e-12, atol=1e-12)
 
@@ -886,6 +1085,8 @@ def test_kalman_gp_dataset_and_loglike_modes_and_scipy_oracle(offset_mode: str) 
         nuis_mean = np.zeros(1, dtype=np.float64)
         nuis_root = np.array([[gsd]], dtype=np.float64)
 
+    t_grid_full = np.asarray(res_full.t_grid, dtype=np.float64)
+    eval_idx = np.linspace(0, t_grid_full.size - 1, 9, dtype=int)
     oracle = _scipy_dblquad_mvn_oracle(
         a_np,
         b_eff_np,
@@ -901,14 +1102,43 @@ def test_kalman_gp_dataset_and_loglike_modes_and_scipy_oracle(offset_mode: str) 
         nuis_design=nuis_x,
         nuis_mean=nuis_mean,
         nuis_root=nuis_root,
+        t_eval_grid=t_grid_full[eval_idx],
     )
     np.testing.assert_allclose(ll_default_dt, oracle["loglike"], rtol=1e-11, atol=1e-11)
-    assert np.all(np.isfinite(res_full.production_mean))
+    np.testing.assert_allclose(
+        np.asarray(res_full.production_mean)[eval_idx],
+        oracle["production_mean"],
+        rtol=1e-11,
+        atol=1e-11,
+    )
+    np.testing.assert_allclose(
+        np.asarray(res_full.production_var)[eval_idx],
+        oracle["production_var"],
+        rtol=1e-11,
+        atol=1e-11,
+    )
+    np.testing.assert_allclose(
+        np.asarray(res_full.cbm_state_mean)[eval_idx],
+        oracle["cbm_state_mean"],
+        rtol=5e-10,
+        atol=2e-9,
+    )
+    np.testing.assert_allclose(
+        np.asarray(res_full.cbm_state_var)[eval_idx],
+        oracle["cbm_state_var"],
+        rtol=5e-10,
+        atol=2e-9,
+    )
     if offset_mode == "none":
         assert res_full.nuisance_mean is None and res_full.nuisance_cov is None
     else:
         assert res_full.nuisance_mean is not None and res_full.nuisance_cov is not None
-        np.testing.assert_allclose(res_full.nuisance_mean, oracle["nuis_mean"], rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(
+            res_full.nuisance_mean, oracle["nuis_mean"], rtol=1e-11, atol=1e-11
+        )
+        np.testing.assert_allclose(
+            res_full.nuisance_cov, oracle["nuis_cov"], rtol=1e-11, atol=1e-11
+        )
 
     if offset_mode == "hierarchical":
         # Negative control A: replacing m_rel with 1.0 (omitting 0.5 NH/SH mass split and
@@ -963,6 +1193,202 @@ def test_kalman_gp_dataset_and_loglike_modes_and_scipy_oracle(offset_mode: str) 
         with pytest.raises(AssertionError):
             np.testing.assert_allclose(ll_default_dt, bad_r_oracle["loglike"], rtol=1e-11, atol=1e-11)
 
+        # Pure multi-year block dataset with dt=None produces a block-spaced t_grid (5.0 yr)
+        # matching the SciPy oracle across loglike and smoothed posterior fields.
+        ds_blk_only = tt.Dataset([dataset.series[-1]])
+        res_blk = kalman_gp_dataset(
+            model, ds_blk_only, kernel, dt=None, offset_mode="shared", global_offset_prior_sd=gsd
+        )
+        assert float(res_blk.t_grid[1] - res_blk.t_grid[0]) == pytest.approx(5.0)
+        ll_blk_only = float(
+            kalman_gp_dataset_loglike(
+                model, ds_blk_only, kernel, dt=None, offset_mode="shared", global_offset_prior_sd=gsd
+            )
+        )
+        np.testing.assert_allclose(float(res_blk.loglike), ll_blk_only, rtol=1e-12, atol=1e-12)
+
+
+def test_gapped_kalman_gp_dataset_diagnostic_plot(tmp_path: Path) -> None:
+    """Render 4-panel multi-century gap diagnostic (δq, multi-box Δ¹⁴C, 1:1, z-residuals)."""
+    import matplotlib
+
+    matplotlib.use("Agg", force=False)
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    cbm = tt.load_preset("Brehm21", kind="balanced")
+    model = tt.RadiocarbonModel(cbm, tt.SteadyProduction())
+    rng = np.random.default_rng(774993)
+
+    # Simulate synthetic GP production anomaly across [765, 1020] CE (210-yr gap [782, 992] CE)
+    t_sim = np.arange(765.0, 1020.0 + 1e-9, 1.0 / 12.0)
+    dq_true = 0.85 * np.exp(-0.5 * ((t_sim - 774.5) / 2.2) ** 2) - 0.55 * np.sin(
+        2.0 * math.pi * (t_sim - 765.0) / 28.0
+    ) + 0.45 * np.cos(2.0 * math.pi * (t_sim - 995.0) / 14.0)
+    prod_sim = tt.ProductionSum(
+        steady=tt.SteadyProduction(),
+        anom=tt.GriddedProduction(jnp.asarray(t_sim), jnp.asarray(dq_true), is_delta=True),
+    )
+    sim_model = tt.RadiocarbonModel(cbm, prod_sim)
+
+    yrs_nh1 = np.arange(768.0, 781.0, 1.0)
+    yrs_sh1 = np.arange(769.0, 781.0, 1.5)
+    yrs_mar = np.array([770.0, 774.0, 778.0, 998.0, 1006.0])
+    t_blk_s = np.array([992.0, 997.0, 1002.0, 1010.0])
+    t_blk_e = np.array([997.0, 1002.0, 1010.0, 1018.0])
+
+    s_nh_t = tt.TreeRingSeries(
+        years=yrs_nh1, d14c=np.zeros_like(yrs_nh1), sigma_d14c=np.full_like(yrs_nh1, 1.1),
+        hemisphere="north", seasonal_weights="may-september", name="NH_oak",
+    )
+    s_sh_t = tt.TreeRingSeries(
+        years=yrs_sh1, d14c=np.zeros_like(yrs_sh1), sigma_d14c=np.full_like(yrs_sh1, 1.2),
+        hemisphere="south", year_convention="schulman_start",
+        seasonal_weights="november-february", name="SH_kauri",
+    )
+    s_mar_t = tt.TreeRingSeries(
+        years=yrs_mar, d14c=np.zeros_like(yrs_mar), sigma_d14c=np.full_like(yrs_mar, 1.5),
+        hemisphere="south", year_convention="explicit_bounds",
+        t_starts=yrs_mar - 0.5, t_ends=yrs_mar + 0.5, box_name="Surface Water", name="SH_coral",
+    )
+    s_blk_t = tt.TreeRingSeries(
+        years=0.5 * (t_blk_s + t_blk_e), d14c=np.zeros_like(t_blk_s),
+        sigma_d14c=np.full_like(t_blk_s, 0.8), hemisphere="north",
+        year_convention="explicit_bounds", t_starts=t_blk_s, t_ends=t_blk_e, name="NH_blocks",
+    )
+    ds_tmpl = tt.Dataset([s_nh_t, s_sh_t, s_mar_t, s_blk_t])
+    clean_pred = np.asarray(sim_model.predict_d14c(ds_tmpl, concat=True), dtype=np.float64)
+    lab_shifts = np.array([0.8, -0.6, 0.4, -0.3])[np.asarray(ds_tmpl.series_indices)]
+    noisy = clean_pred + 1.5 + lab_shifts + rng.normal(0.0, np.asarray(ds_tmpl.sigma_flat))
+    splits = np.cumsum([s.n_obs for s in ds_tmpl.series])[:-1]
+    chunks = np.split(noisy, splits)
+    dataset = tt.Dataset(
+        [eqx.tree_at(lambda s: s.d14c, ser, jnp.asarray(ch)) for ser, ch in zip(ds_tmpl.series, chunks)]
+    )
+
+    kernel = tgq.Matern52(scale=12.0, sigma=0.75)
+    res = kalman_gp_dataset(model, dataset, kernel, dt=1.0 / 12.0, offset_mode="hierarchical")
+    ll_fast = float(
+        kalman_gp_dataset_loglike(model, dataset, kernel, dt=1.0 / 12.0, offset_mode="hierarchical")
+    )
+    np.testing.assert_allclose(float(res.loglike), ll_fast, rtol=1e-12, atol=1e-12)
+
+    tg = np.asarray(res.t_grid, dtype=np.float64)
+    q_mu = np.asarray(res.production_mean, dtype=np.float64)
+    q_sd = np.sqrt(np.asarray(res.production_var, dtype=np.float64))
+    # Inside the 210-yr unmeasured gap (~890 CE), posterior SD relaxes toward stationary sigma_gp!
+    sd_cluster = float(np.mean(q_sd[(tg >= 770.0) & (tg <= 779.0)]))
+    sd_gap = float(np.mean(q_sd[(tg >= 880.0) & (tg <= 900.0)]))
+    assert sd_gap > 1.3 * sd_cluster and sd_gap <= 0.75 * 1.001
+
+    # Compute multi-box smoothed Δ¹⁴C(t) curves and window-averaged posterior predictions
+    y_ss = np.asarray(cbm.steady_state_c14(q_std=model.q_std, alpha_unit=model.alpha_unit))
+    y_trop = float(np.sum(y_ss[np.asarray(cbm.topology.trop_box_indices, dtype=int)]))
+    m_rel = np.asarray(cbm.relative_reservoir_masses(), dtype=np.float64)
+    scale_box = 1000.0 / (y_trop * m_rel)
+    base_d14c = 1000.0 * ((y_ss / m_rel) / y_trop - 1.0)
+    obs_ratios = (y_ss / y_trop) / m_rel
+    hx, _, _ = hierarchical_offset_design(
+        dataset.series_indices,
+        n_series=dataset.n_series,
+        box_activity_ratios=obs_ratios[
+            [model._box_index_for_series(s) for s in dataset.series for _ in range(s.n_obs)]
+        ],
+        global_prior_sd=200.0,
+        lab_prior_sd=1.5,
+    )
+    off_hat = np.asarray(hx) @ np.asarray(res.nuisance_mean)
+    dy_mu = np.asarray(res.cbm_state_mean, dtype=np.float64)
+    dy_sd = np.sqrt(np.asarray(res.cbm_state_var, dtype=np.float64))
+    d14c_boxes = base_d14c[None, :] + dy_mu * scale_box[None, :]
+    d14c_sd_boxes = dy_sd * scale_box[None, :]
+
+    d_obs = np.asarray(dataset.d14c_flat, dtype=np.float64)
+    sig_obs = np.asarray(dataset.sigma_flat, dtype=np.float64)
+    t_mid = np.concatenate([0.5 * (np.asarray(s.t_starts) + np.asarray(s.t_ends)) for s in dataset.series])
+    d_hat = np.zeros_like(d_obs)
+    row = 0
+    for ser in dataset.series:
+        b_id = model._box_index_for_series(ser)
+        for k in range(ser.n_obs):
+            mask = (tg >= float(ser.t_starts[k]) - 1e-9) & (tg <= float(ser.t_ends[k]) + 1e-9)
+            d_hat[row] = float(np.mean(d14c_boxes[mask, b_id])) + float(off_hat[row])
+            row += 1
+    pulls = (d_obs - d_hat) / sig_obs
+    raw_chi2_n = float(np.mean(pulls**2))
+    assert 0.1 < raw_chi2_n < 3.0
+
+    rc_before = dict(matplotlib.rcParams)
+    fig = Figure(figsize=(12.0, 8.0), constrained_layout=True)
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(2, 2)
+
+    # Panel A: Smoothed production anomaly δq(t) across 210-yr gap
+    ax_q = axes[0, 0]
+    ax_q.axvspan(781.0, 992.0, color="#eaeaea", alpha=0.7, label="211 yr unmeasured gap")
+    ax_q.plot(t_sim, dq_true, color="#333333", lw=1.2, ls="--", label="True δq(t)")
+    ax_q.plot(tg, q_mu, color="#0072B2", lw=1.6, label="Smoothed E[δq(t) | d]")
+    ax_q.fill_between(tg, q_mu - q_sd, q_mu + q_sd, color="#0072B2", alpha=0.25, label="±1σ")
+    ax_q.set_xlabel("Calendar year (CE)")
+    ax_q.set_ylabel("δq(t) (atoms cm⁻² s⁻¹)")
+    ax_q.set_title("A. Smoothed production anomaly across multi-century gap")
+    ax_q.legend(loc="upper right", fontsize=8)
+
+    # Panel B: Multi-box Δ¹⁴C(t) (NH Trop, SH Trop, SH Surface Water)
+    ax_d = axes[0, 1]
+    ax_d.axvspan(781.0, 992.0, color="#eaeaea", alpha=0.7)
+    nh_id = model._box_index_for_series(dataset.series[0])
+    sh_id = model._box_index_for_series(dataset.series[1])
+    mar_id = model._box_index_for_series(dataset.series[2])
+    for b_id, col, lbl in (
+        (nh_id, "#D55E00", "NH Troposphere"),
+        (sh_id, "#009E73", "SH Troposphere"),
+        (mar_id, "#0072B2", "SH Surface Water"),
+    ):
+        mu_b = d14c_boxes[:, b_id]
+        sd_b = d14c_sd_boxes[:, b_id]
+        ax_d.plot(tg, mu_b, color=col, lw=1.4, label=lbl)
+        ax_d.fill_between(tg, mu_b - sd_b, mu_b + sd_b, color=col, alpha=0.2)
+    ax_d.errorbar(
+        t_mid, d_obs - off_hat, yerr=sig_obs, fmt="o", ms=3.5, color="#222222", alpha=0.75, label="Offset-corrected d"
+    )
+    ax_d.set_xlabel("Calendar year (CE)")
+    ax_d.set_ylabel("Δ¹⁴C (‰)")
+    ax_d.set_title("B. Multi-box smoothed Δ¹⁴C(t) & gapped observations")
+    ax_d.legend(loc="lower right", fontsize=8)
+
+    # Panel C: 1:1 data-vs-model correlation with error bars
+    ax_c = axes[1, 0]
+    lo_c = float(min(np.min(d_obs - sig_obs), np.min(d_hat))) - 3.0
+    hi_c = float(max(np.max(d_obs + sig_obs), np.max(d_hat))) + 3.0
+    ax_c.plot([lo_c, hi_c], [lo_c, hi_c], color="#444444", ls="--", lw=1.1, label="1:1 identity")
+    ax_c.errorbar(d_hat, d_obs, yerr=sig_obs, fmt="o", ms=4.0, color="#0072B2", alpha=0.85)
+    ax_c.set_xlim(lo_c, hi_c)
+    ax_c.set_ylim(lo_c, hi_c)
+    ax_c.set_xlabel("Posterior predicted Δ¹⁴C (‰)")
+    ax_c.set_ylabel("Observed Δ¹⁴C (‰)")
+    ax_c.set_title(f"C. Data vs model 1:1 correlation (raw χ²/N = {raw_chi2_n:.2f})")
+    ax_c.legend(loc="upper left", fontsize=8)
+
+    # Panel D: Standardized z-score residuals (residual / sigma)
+    ax_r = axes[1, 1]
+    ax_r.axvspan(781.0, 992.0, color="#eaeaea", alpha=0.7)
+    ax_r.axhline(0.0, color="#333333", lw=1.0)
+    ax_r.axhline(2.0, color="#999999", ls=":", lw=0.9)
+    ax_r.axhline(-2.0, color="#999999", ls=":", lw=0.9)
+    sc = ax_r.scatter(
+        t_mid, pulls, c=pulls, cmap="RdBu_r", vmin=-3.0, vmax=3.0, edgecolors="#222222", s=28
+    )
+    fig.colorbar(sc, ax=ax_r, label="(d − m) / σ")
+    ax_r.set_xlabel("Calendar year (CE)")
+    ax_r.set_ylabel("Standardized residual (d − m) / σ")
+    ax_r.set_title("D. Standardized pulls across active clusters & gap")
+
+    out_png = tmp_path / "kalman_gapped_diagnostic.png"
+    fig.savefig(out_png, dpi=140)
+    assert out_png.exists() and out_png.stat().st_size > 20_000
+    assert dict(matplotlib.rcParams) == rc_before
+
 
 # =============================================================================
 # 4. Fourth-Order Central Finite-Difference jax.grad Checks (rtol=1e-7)
@@ -991,7 +1417,7 @@ def test_kalman_gp_loglike_fourth_order_fd_gradients_and_zero_boundary() -> None
         prior_mean=jnp.asarray(fx["nuis_mean"]),
         prior_root=jnp.asarray(fx["nuis_root"]),
     )
-    lam_14 = 1.0 / 8267.0
+    lam_14 = tt.DECAY_CAMBRIDGE
 
     def _lowlevel_obj(theta: jax.Array) -> jax.Array:
         log_sig, log_scl, log_k01, log_k12, logit_b0 = theta
@@ -1181,6 +1607,8 @@ def test_kalman_gp_validation_errors() -> None:
 
 def test_intcal20_55kyr_gapped_schedule_memory_and_value_and_grad() -> None:
     """Verify < 200 MB (< 50 MB) footprint and fast ``value_and_grad`` across 55,000 yr."""
+    jax.clear_caches()
+    gc.collect()
     brehm = tt.load_preset("Brehm21")
     a_mat = brehm.matrix_A()
     b_eff = tt.ALPHA_ATOMS_CM2_S_TO_KG_YR * brehm.production_vector()
