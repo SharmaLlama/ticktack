@@ -27,6 +27,7 @@ from ticktack.fields import (
     _KernelCandidate,
     _build_field_cov_columns,
     _build_field_fit_workspace,
+    _build_gaussian_gram_stats,
     _build_log_gaussian_hyper_fns,
     _build_optimized_kernel_result,
     _build_varpro_qr_projector,
@@ -35,6 +36,8 @@ from ticktack.fields import (
     _fit_gaussian_wiener_field,
     _fit_log_gaussian_lm_field,
     _fit_varproj_spike_field,
+    _gram_neg_log_evidence,
+    _gram_neg_log_evidence_with_init,
     _is_subspace_cbm,
     _kernel_builders_from_spec,
     _log_gaussian_spike_schur_occam,
@@ -192,6 +195,9 @@ class _MockSubspaceChartCBM(CarbonBoxModel):
     def edge_rates(self) -> jax.Array:
         return self._active_cbm().edge_rates()
 
+    def production_vector(self) -> jax.Array:
+        return self._active_cbm().production_vector()
+
     def reservoir_masses(self) -> jax.Array:
         return self._active_cbm().reservoir_masses()
 
@@ -276,6 +282,9 @@ class _MockChartBackedOpenSubspaceCBM(CarbonBoxModel):
 
     def edge_rates(self) -> jax.Array:
         return self._active_cbm().edge_rates()
+
+    def production_vector(self) -> jax.Array:
+        return self._active_cbm().production_vector()
 
     def reservoir_masses(self) -> jax.Array:
         sink_scale = jnp.exp(0.05 * jnp.asarray(self.chart._full_theta_0[-1], dtype=jnp.float64))
@@ -823,7 +832,7 @@ def test_optimize_gp_kernel_gaussian_and_log_gaussian_schur_and_fallback() -> No
                 res.hyper_hessian, res_dir.hyper_hessian, rtol=1e-12, atol=1e-12
             )
 
-    # Verify LogGaussian optimize_gp_kernel matches base zero_mode=True contract on final field
+    # Verify LogGaussian optimize_gp_kernel preserves explicit zero_mode=False
     custom_zm_false = MaternSpectrum(sigma=0.3, length_yr=4.0, order=1.5, zero_mode=False)
     res_zm_false = optimize_gp_kernel(
         cbm,
@@ -837,10 +846,25 @@ def test_optimize_gp_kernel_gaussian_and_log_gaussian_schur_and_fallback() -> No
         rng_key=key,
     )
     assert res_zm_false.converged
-    assert res_zm_false.fit.model.production.zero_mode is True
+    assert res_zm_false.fit.model.production.zero_mode is False
+    assert res_zm_false.fit.model.production.effective_kernel.zero_mode is False
+    assert float(res_zm_false.fit.model.production.power_spectrum()[0]) == 0.0
     assert math.isclose(
         float(res_zm_false.log_evidence), float(log_evidence(res_zm_false.fit, ds)), rel_tol=1e-12
     )
+    res_zm_str = optimize_gp_kernel(
+        cbm,
+        ds,
+        "matern32",
+        field_kind="log_gaussian",
+        multi_start=1,
+        n_grid=16,
+        pad_years=5.0,
+        q_std=q_std,
+        rng_key=key,
+    )
+    assert res_zm_str.fit.model.production.zero_mode is True
+    assert float(res_zm_str.fit.model.production.power_spectrum()[0]) > 0.0
 
     # 3. Direct Schur-complement precision & full-(d_phi + 1) Occam check on _build_optimized_kernel_result
     cfg_s = _GPSetupConfig(
@@ -870,6 +894,116 @@ def test_optimize_gp_kernel_gaussian_and_log_gaussian_schur_and_fallback() -> No
     _, ld_2d = np.linalg.slogdet(np.asarray(out_syn.hyper_hessian))
     wrong_2d = float(out_syn.log_joint_hyper) + 1.0 * math.log(2.0 * math.pi) - 0.5 * ld_2d
     assert abs(float(out_syn.log_hyper_evidence) - wrong_2d) > 0.05
+
+
+def test_build_gaussian_gram_stats_matches_log_evidence_across_spike_and_prehistory() -> None:
+    cbm, ds = _make_compact_dataset()
+    q_std = 1.83
+    spike = MiyakeSpike(t_start=774.55, duration=0.45, fluence=4.2)
+    extra = SteadyProduction(1.91) + spike
+    kern = MaternSpectrum(sigma=0.33, length_yr=4.7, order=1.5, zero_mode=False)
+    fl_eval = jnp.asarray(5.7, dtype=jnp.float64)
+    extra_eval = SteadyProduction(1.91) + eqx.tree_at(lambda s: s.fluence, spike, fl_eval)
+
+    # 1. Static pre-history (with non-zero spike + non-spike extra, and without spike)
+    setup_stat = _prepare_gp_kernel_setup(
+        cbm,
+        ds,
+        _GPSetupConfig(
+            field_kind="gaussian",
+            extra_production=extra,
+            offset_mode="hierarchical",
+            q_std=q_std,
+            n_grid=16,
+            pad_years=5.0,
+            include_field_initial_cov=False,
+        ),
+    )
+    stats_stat, n_b_stat = _build_gaussian_gram_stats(setup_stat)
+    assert n_b_stat == 0 and stats_stat.pre_resolvents is None
+    assert stats_stat.gram_mat.shape == (16, 16)
+    amp = jnp.sqrt(kern.spectrum(16, setup_stat.op.dt))
+    nll_stat = _gram_neg_log_evidence(amp, fl_eval, stats_stat)
+    gf_stat = GaussianField.from_operator(setup_stat.op, kernel=kern, zero_mode=False)
+    fit_stat = fit_ift_field(
+        RadiocarbonModel(cbm, extra_eval + gf_stat, q_std=q_std),
+        ds,
+        offset_mode="hierarchical",
+        operator=setup_stat.op,
+        include_field_initial_cov=False,
+    )
+    assert math.isclose(-float(nll_stat), float(log_evidence(fit_stat, ds)), rel_tol=1e-12)
+
+    setup_nosp = _prepare_gp_kernel_setup(
+        cbm,
+        ds,
+        _GPSetupConfig(
+            field_kind="gaussian",
+            extra_production=SteadyProduction(1.91),
+            offset_mode="hierarchical",
+            q_std=q_std,
+            n_grid=16,
+            pad_years=5.0,
+            include_field_initial_cov=False,
+        ),
+    )
+    stats_nosp, _ = _build_gaussian_gram_stats(setup_nosp)
+    assert np.all(np.asarray(stats_nosp.wt_sp) == 0.0) and float(stats_nosp.sp_sq) == 0.0
+    nll_nosp = _gram_neg_log_evidence(amp, jnp.asarray(0.0, dtype=jnp.float64), stats_nosp)
+    fit_nosp = fit_ift_field(
+        RadiocarbonModel(cbm, SteadyProduction(1.91) + gf_stat, q_std=q_std),
+        ds,
+        offset_mode="hierarchical",
+        operator=setup_nosp.op,
+        include_field_initial_cov=False,
+    )
+    assert math.isclose(-float(nll_nosp), float(log_evidence(fit_nosp, ds)), rel_tol=1e-12)
+
+    # 2. Dynamic pre-history Sigma_{y,0}(phi) + finite-difference gradient check wrt off-optimum fl
+    setup_dyn = _prepare_gp_kernel_setup(
+        cbm,
+        ds,
+        _GPSetupConfig(
+            field_kind="gaussian",
+            extra_production=extra,
+            offset_mode="hierarchical",
+            q_std=q_std,
+            n_grid=16,
+            pad_years=5.0,
+            include_field_initial_cov=True,
+        ),
+    )
+    stats_dyn, n_b_dyn = _build_gaussian_gram_stats(setup_dyn)
+    assert n_b_dyn == cbm.n_boxes and stats_dyn.pre_resolvents is not None
+    assert stats_dyn.gram_mat.shape == (16 + cbm.n_boxes, 16 + cbm.n_boxes)
+    om_q, dw_q, u_r, v_r = stats_dyn.pre_resolvents
+    qw = tt_fields._spectral_kernel_quad_weights(
+        kern, om_q, dw_q, omega_bounds=tt_fields._field_omega_bounds(16, setup_dyn.op.dt)
+    )
+    sig_y0 = (u_r * qw[None, :]) @ u_r.T + (v_r * qw[None, :]) @ v_r.T
+    root_y0 = tt_fields._safe_psd_root(0.5 * (sig_y0 + sig_y0.T), jitter=1e-13)
+    nll_dyn = _gram_neg_log_evidence_with_init(amp, root_y0, fl_eval, stats_dyn)
+    gf_dyn = GaussianField.from_operator(setup_dyn.op, kernel=kern, zero_mode=False)
+    fit_dyn = fit_ift_field(
+        RadiocarbonModel(cbm, extra_eval + gf_dyn, q_std=q_std),
+        ds,
+        offset_mode="hierarchical",
+        operator=setup_dyn.op,
+        include_field_initial_cov=True,
+    )
+    assert math.isclose(-float(nll_dyn), float(log_evidence(fit_dyn, ds)), rel_tol=1e-12)
+
+    eps_fl = 1e-6
+    g_fl = float(
+        jax.grad(lambda f_in: _gram_neg_log_evidence_with_init(amp, root_y0, f_in, stats_dyn))(
+            fl_eval
+        )
+    )
+    fd_fl = (
+        float(_gram_neg_log_evidence_with_init(amp, root_y0, fl_eval + eps_fl, stats_dyn))
+        - float(_gram_neg_log_evidence_with_init(amp, root_y0, fl_eval - eps_fl, stats_dyn))
+    ) / (2.0 * eps_fl)
+    assert math.isclose(g_fl, fd_fl, rel_tol=1e-8)
 
 
 # =============================================================================
@@ -921,7 +1055,7 @@ def test_mock_universal_subspace_cbm_matches_subspace_cbm_and_guards_basis(
         with pytest.raises(TypeError, match="SubspaceCBM"):
             build_linearized_dct_operator(CarbonBoxModel, ds, n_grid=16)  # type: ignore[arg-type]
 
-    # Guard against CarbonBoxModel subclass declaring is_subspace=True without .alpha
+    # Guard against CarbonBoxModel subclass declaring is_subspace=True without .alpha or chart basis
     alphaless = eqx.tree_at(lambda b: b.log_rates_free, bal, bal.log_rates_free)
     assert _is_subspace_cbm(SimpleNamespace(is_subspace=True)) is False
     with monkeypatch.context() as mp:
@@ -929,24 +1063,40 @@ def test_mock_universal_subspace_cbm_matches_subspace_cbm_and_guards_basis(
         assert _is_subspace_cbm(alphaless) is False
         with pytest.raises(TypeError, match="SubspaceCBM"):
             build_linearized_dct_operator(alphaless, ds, n_grid=16)
+        mp.setattr(BalancedCBM, "alpha", property(lambda _self: alpha0), raising=False)
+        assert _is_subspace_cbm(alphaless) is False
+        with pytest.warns(UserWarning, match="SubspaceCBM"):
+            res_warn = optimize_gp_kernel(
+                alphaless, ds, "matern32", optimize_cbm=True, multi_start=1, n_grid=16
+            )
+        assert res_warn.alpha_opt is None
 
     # Guard n_modes-free, prod_weights-free, and with_alpha-free chart-backed subclass
+    # (including under PR #75 base CarbonBoxModel.with_alpha & production_vector behavior)
     field_only_cbm = _FieldOnlySubspaceCBM(bal, jnp.asarray(basis_a), alpha0)
     assert not hasattr(field_only_cbm, "n_modes")
     assert getattr(field_only_cbm, "prod_weights", None) is None
-    fo_shifted = _cbm_with_alpha(field_only_cbm, jnp.array([-0.04], dtype=jnp.float64))
-    np.testing.assert_allclose(fo_shifted.alpha, jnp.array([-0.04]))
-    opt_fo = optimize_gp_kernel(
-        field_only_cbm,
-        ds,
-        "matern32",
-        optimize_cbm=True,
-        multi_start=1,
-        n_grid=16,
-        pad_years=5.0,
-        rng_key=jax.random.PRNGKey(31),
-    )
-    assert opt_fo.converged and opt_fo.alpha_opt is not None
+
+    def _pr75_base_with_alpha(self: CarbonBoxModel, new_a: jax.Array) -> CarbonBoxModel:
+        if not hasattr(getattr(self, "chart", None), "with_alpha"):
+            raise TypeError("Requires SubspaceChart with .with_alpha")
+        return eqx.tree_at(lambda m: m.chart, self, self.chart.with_alpha(new_a))  # type: ignore[attr-defined]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(CarbonBoxModel, "with_alpha", _pr75_base_with_alpha, raising=False)
+        fo_shifted = _cbm_with_alpha(field_only_cbm, jnp.array([-0.04], dtype=jnp.float64))
+        np.testing.assert_allclose(fo_shifted.alpha, jnp.array([-0.04]))
+        opt_fo = optimize_gp_kernel(
+            field_only_cbm,
+            ds,
+            "matern32",
+            optimize_cbm=True,
+            multi_start=1,
+            n_grid=16,
+            pad_years=5.0,
+            rng_key=jax.random.PRNGKey(31),
+        )
+        assert opt_fo.converged and opt_fo.alpha_opt is not None
 
     # Unsupported non-chart / non-SubspaceCBM objects raise TypeError in _compute_subspace_basis_digest
     with pytest.raises(TypeError, match="subspace CarbonBoxModel"):
@@ -969,6 +1119,10 @@ def test_mock_universal_subspace_cbm_matches_subspace_cbm_and_guards_basis(
         bal, _MockSubspaceChart(alpha0, base_ch_alt, theta_sink_a, act_idx, b_rows)
     )
     assert open_a.base_log_rates_free == open_b.base_log_rates_free
+    assert "production_vector" in _MockSubspaceChartCBM.__dict__
+    assert "production_vector" in _MockChartBackedOpenSubspaceCBM.__dict__
+    np.testing.assert_allclose(mock_cbm.production_vector(), bal.production_vector())
+    np.testing.assert_allclose(open_a.production_vector(), bal.production_vector())
     assert _compute_subspace_basis_digest(open_a) != _compute_subspace_basis_digest(open_b)
     assert _compute_subspace_basis_digest(open_a) != _compute_subspace_basis_digest(open_c)
     lin_open_a = build_linearized_dct_operator(open_a, ds, n_grid=16, pad_years=5.0)

@@ -1991,11 +1991,25 @@ def build_dct_response_matrix(
     return op if return_operator else op.w_dct
 
 
+def _has_subspace_chart_basis(chart: Any) -> bool:
+    """Return True if ``chart`` exposes static ``(_full_theta_0, _active_indices, basis_rows)``."""
+    return (
+        chart is not None
+        and hasattr(chart, "_full_theta_0")
+        and hasattr(chart, "_active_indices")
+        and hasattr(chart, "basis_rows")
+    )
+
+
 def _is_subspace_cbm(cbm: Any) -> bool:
-    """Return True for :class:`SubspaceCBM` or any ``CarbonBoxModel`` carrying ``is_subspace`` and ``alpha``."""
+    """Return True for :class:`SubspaceCBM` or a chart-backed subspace ``CarbonBoxModel``."""
     return isinstance(cbm, CarbonBoxModel) and (
         isinstance(cbm, SubspaceCBM)
-        or (bool(getattr(cbm, "is_subspace", False)) and hasattr(cbm, "alpha"))
+        or (
+            bool(getattr(cbm, "is_subspace", False))
+            and hasattr(cbm, "alpha")
+            and _has_subspace_chart_basis(getattr(cbm, "chart", None))
+        )
     )
 
 
@@ -2006,11 +2020,13 @@ def _subspace_n_modes(cbm: CarbonBoxModel) -> int:
 
 def _cbm_with_alpha(cbm: CarbonBoxModel, alpha_val: jax.Array) -> CarbonBoxModel:
     """Return ``cbm`` updated at subspace coordinates ``alpha_val``."""
-    return (
-        cbm.with_alpha(alpha_val)
-        if hasattr(cbm, "with_alpha")
-        else eqx.tree_at(lambda c: c.alpha, cbm, alpha_val)
-    )
+    cls_fn = getattr(type(cbm), "with_alpha", None)
+    base_fn = getattr(CarbonBoxModel, "with_alpha", None)
+    if callable(cls_fn) and (
+        cls_fn is not base_fn or hasattr(getattr(cbm, "chart", None), "with_alpha")
+    ):
+        return cbm.with_alpha(alpha_val)
+    return eqx.tree_at(lambda c: c.alpha, cbm, alpha_val)
 
 
 def _hash_cbm_static_header(h: Any, cbm: CarbonBoxModel) -> None:
@@ -2036,12 +2052,7 @@ def _hash_typed_array(h: Any, arr_like: Any, dtype: Any) -> None:
 def _compute_subspace_basis_digest(cbm: CarbonBoxModel) -> str:
     """Deterministic SHA-256 fingerprint of a subspace CBM's static basis & topology."""
     chart = getattr(cbm, "chart", None)
-    if (
-        chart is not None
-        and hasattr(chart, "_full_theta_0")
-        and hasattr(chart, "_active_indices")
-        and hasattr(chart, "basis_rows")
-    ):
+    if _has_subspace_chart_basis(chart):
         h = hashlib.sha256()
         _hash_cbm_static_header(h, cbm)
         static_ch = getattr(chart, "_static_chart", None)
@@ -6076,7 +6087,7 @@ def _optimize_log_gaussian_kernel_precomputed(
         op.t_end,
         kernel=kern_opt,
         q_mean=cfg.q_std,
-        zero_mode=True,
+        zero_mode=getattr(kern_opt, "zero_mode", True),
     )
     prod_fin = lgf_fin if final_extra is None else (final_extra + lgf_fin)
     fit_res = fit_ift_field(
