@@ -1056,13 +1056,6 @@ def _build_base_production(
     return ProductionSum({f"t{i}": term for i, term in enumerate(unmarginalized)})
 
 
-def _concat_padded_windows(
-    dataset: Dataset,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Concatenate ``(sub_t_starts, sub_t_ends, sub_weights)`` across all series with zero-weight padding."""
-    return dataset.padded_subwindows()
-
-
 def _gp_anchor_state_map(
     A: jax.Array,
     b_eff: jax.Array,
@@ -1203,7 +1196,7 @@ def _build_marginal_design_with_projections(
     )
 
     if (solar_terms or trend_terms or gp_terms) and n_tot > 0:
-        all_ts, all_te, all_w = _concat_padded_windows(dataset)
+        all_ts, all_te, all_w = dataset.padded_subwindows()
         all_obs_scale = 1000.0 / (y_trop * m_rel[box_indices_flat])
     else:
         all_ts = all_te = all_w = all_obs_scale = jnp.zeros((0,), dtype=jnp.float64)
@@ -1552,7 +1545,7 @@ class FastLogLikeSpec(eqx.Module):
         cbm_obs: _StaticCBMObs,
     ) -> jax.Array:
         assert isinstance(m_eval.solver, ExactLinearSolver)
-        all_ts, all_te, all_w = _concat_padded_windows(self.dataset)
+        all_ts, all_te, all_w = self.dataset.padded_subwindows()
         dy = m_eval.solver.solve_delta_binned(
             m_eval.cbm,
             prod,

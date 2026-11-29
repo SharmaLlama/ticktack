@@ -48,6 +48,25 @@ CalendarType = Literal["astronomical_ce", "cal_bp", "historical_bce"]
 YearConvention = Literal["schulman_start", "end_year", "explicit_bounds"]
 HemisphereType = Literal["north", "south"]
 
+__all__ = [
+    "BUNDLED_DATASET_CATALOGUE",
+    "BundledDatasetEntry",
+    "CalendarType",
+    "Dataset",
+    "HemisphereType",
+    "SeasonalWeights",
+    "TreeRingSeries",
+    "VALID_CALENDARS",
+    "VALID_HEMISPHERES",
+    "VALID_YEAR_CONVENTIONS",
+    "YearConvention",
+    "convert_calendar_years",
+    "expand_explicit_bounds_seasonal_comb",
+    "load_bundled_event",
+    "load_bundled_series",
+    "parse_growth_season_bounds",
+]
+
 VALID_CALENDARS: tuple[CalendarType, ...] = (
     "astronomical_ce",
     "cal_bp",
@@ -423,6 +442,27 @@ def _core_season_span(seasonal_weights: SeasonalWeights) -> tuple[float, float]:
     return best[1], best[2]
 
 
+def _validate_explicit_bounds(
+    t_starts: ArrayLike,
+    t_ends: ArrayLike,
+    expected_len: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate 1D finite ``(t_starts, t_ends)`` arrays satisfying ``t_ends > t_starts``."""
+    ts_np = np.asarray(t_starts, dtype=np.float64)
+    te_np = np.asarray(t_ends, dtype=np.float64)
+    if ts_np.ndim != 1 or te_np.ndim != 1:
+        raise ValueError("t_starts and t_ends must be 1D arrays.")
+    if ts_np.size == 0 or ts_np.size != te_np.size:
+        raise ValueError("t_starts and t_ends must be non-empty 1D arrays of equal length.")
+    if expected_len is not None and ts_np.size != expected_len:
+        raise ValueError("t_starts and t_ends must match length of years.")
+    if np.any(~np.isfinite(ts_np)) or np.any(~np.isfinite(te_np)):
+        raise ValueError("Explicit bounds must contain only finite values.")
+    if np.any(te_np <= ts_np):
+        raise ValueError("Explicit bounds must satisfy t_ends > t_starts.")
+    return ts_np, te_np
+
+
 def expand_explicit_bounds_seasonal_comb(
     t_starts: ArrayLike,
     t_ends: ArrayLike,
@@ -430,21 +470,29 @@ def expand_explicit_bounds_seasonal_comb(
     *,
     min_annual_span: float = 0.95,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Expand multi-year explicit bounds into padded annual seasonal combs.
+    """Expand explicit bounds into padded integer-anchored annual seasonal combs.
 
-    Each row ``[a, b]`` in continuous astronomical CE with span ``b - a`` is
-    mapped deterministically onto constituent annual growing-season sub-windows:
+    Each row ``[a, b]`` in continuous astronomical CE is mapped deterministically
+    onto integer-anchored annual growing-season sub-windows:
 
-    * **Sub-annual micro-slices** (``b - a < min_annual_span``) are preserved
-      verbatim as a single sub-window ``[a, b]`` with weight ``1.0``.
-    * **Integer or centred calendar blocks** (``|(b - a) - round(b - a)| <= 1e-6``)
-      use ``K = round(b - a)`` annual anchors starting at ``ceil(a - 1e-9)``.
-    * **Enclosed seasonal blocks** (``|((b - a) - d_core) - round((b - a) - d_core)| <= 1e-4``)
-      use ``K = max(round((b - a) - d_core) + 1, 1)`` anchors starting at
-      ``a - s_core``, where ``(s_core, e_core)`` is the dominant contiguous
-      growing-season span of ``seasonal_weights``.
-    * **Arbitrary multi-year spans** centre ``K = max(round(b - a), 1)`` annual
-      anchors symmetrically on ``0.5 * (a + b)``.
+    * **Integer-aligned enclosed seasonal blocks**
+      (``|a - s_core - round(a - s_core)| <= 1e-4`` and
+      ``|b - e_core - round(b - e_core)| <= 1e-4`` with ``y_end >= y_start``),
+      including single-ring ``K = 1`` rows, expand to ``y_start .. y_end`` so
+      multi-lobe and non-uniform ``SeasonalWeights`` templates are preserved.
+    * **Sub-annual micro-slices** (``b - a < min_annual_span`` and not matching
+      an integer-aligned enclosed growing season) stay verbatim as a single
+      sub-window ``[a, b]`` with weight ``1.0``.
+    * **Phase-aligned calendar blocks** where both endpoints lie within ``1e-6``
+      of integers (``a_snap = round(a)``) or centred half-integers
+      (``a_snap = round(a + 0.5) - 0.5``) expand across ``K = round(b - a)``
+      annual anchors starting at ``y0 = ceil(a_snap - s_core - 1e-9)`` (the
+      first integer year with ``y0 + s_core >= a_snap``), which aligns both NH
+      IntCal and SH SHCal20 half-integer blocks cleanly and is invariant between
+      ``schulman_start`` and ``end_year`` templates.
+    * **Arbitrary multi-year spans** snap the symmetric start anchor
+      ``round(0.5 * (a + b) - 0.5 * (K - 1) - m_core)`` to an integer
+      astronomical year with ``K = max(round(b - a), 1)``.
 
     Shorter rows repeat their final active sub-window bounds with trailing
     weight ``0.0`` so every row's weights sum to ``1.0``.
@@ -458,8 +506,8 @@ def expand_explicit_bounds_seasonal_comb(
     seasonal_weights : SeasonalWeights
         Annual photosynthesis quadrature template to tile across each ring year.
     min_annual_span : float, optional
-        Minimum span (years) required before expanding a row into annual combs;
-        rows shorter than this threshold stay single-bin verbatim (default ``0.95``).
+        Minimum span (years) required before expanding a non-enclosed row into
+        annual combs; shorter sub-annual micro-slices stay verbatim (default ``0.95``).
 
     Returns
     -------
@@ -476,44 +524,52 @@ def expand_explicit_bounds_seasonal_comb(
     if not (math.isfinite(min_annual_span) and min_annual_span > 0.0):
         raise ValueError(f"min_annual_span must be finite and positive, got {min_annual_span}.")
 
-    ts_np = np.asarray(t_starts, dtype=np.float64).reshape(-1)
-    te_np = np.asarray(t_ends, dtype=np.float64).reshape(-1)
+    ts_np, te_np = _validate_explicit_bounds(t_starts, t_ends)
     n = ts_np.size
-    if n == 0 or te_np.size != n:
-        raise ValueError("t_starts and t_ends must be non-empty 1D arrays of equal length.")
-    if np.any(~np.isfinite(ts_np)) or np.any(~np.isfinite(te_np)) or np.any(te_np <= ts_np):
-        raise ValueError("Explicit bounds must be finite and satisfy t_ends > t_starts.")
 
     off_s = np.asarray(seasonal_weights.offset_starts, dtype=np.float64)
     off_e = np.asarray(seasonal_weights.offset_ends, dtype=np.float64)
     w_raw = np.asarray(seasonal_weights.weights, dtype=np.float64)
     w_ann = w_raw / float(np.sum(w_raw))
     s_core, e_core = _core_season_span(seasonal_weights)
-    d_core = e_core - s_core
     m_core = 0.5 * (s_core + e_core)
 
     rows_s: list[np.ndarray] = []
     rows_e: list[np.ndarray] = []
     rows_w: list[np.ndarray] = []
     for a, b in zip(ts_np.tolist(), te_np.tolist()):
-        span = b - a
-        if span < min_annual_span:
+        y_start_f = a - s_core
+        y_end_f = b - e_core
+        y_start = int(round(y_start_f))
+        y_end = int(round(y_end_f))
+        if (
+            abs(y_start_f - y_start) <= 1e-4
+            and abs(y_end_f - y_end) <= 1e-4
+            and y_end >= y_start
+        ):
+            k_rings = y_end - y_start + 1
+            y0 = float(y_start)
+        elif (b - a) < min_annual_span:
             rows_s.append(np.array([a], dtype=np.float64))
             rows_e.append(np.array([b], dtype=np.float64))
             rows_w.append(np.array([1.0], dtype=np.float64))
             continue
-
-        k_int = int(round(span))
-        rem = span - d_core
-        if k_int >= 1 and abs(span - k_int) <= 1e-6:
-            k_rings = k_int
-            y0 = float(math.ceil(a - 1e-9))
-        elif abs(rem - round(rem)) <= 1e-4:
-            k_rings = max(int(round(rem)) + 1, 1)
-            y0 = a - s_core
         else:
-            k_rings = max(k_int, 1)
-            y0 = 0.5 * (a + b) - 0.5 * (k_rings - 1) - m_core
+            a_int, b_int = int(round(a)), int(round(b))
+            a_half, b_half = int(round(a + 0.5)), int(round(b + 0.5))
+            if abs(a - a_int) <= 1e-6 and abs(b - b_int) <= 1e-6 and b_int > a_int:
+                k_rings = b_int - a_int
+                y0 = float(math.ceil(float(a_int) - s_core - 1e-9))
+            elif (
+                abs((a + 0.5) - a_half) <= 1e-6
+                and abs((b + 0.5) - b_half) <= 1e-6
+                and b_half > a_half
+            ):
+                k_rings = b_half - a_half
+                y0 = float(math.ceil((float(a_half) - 0.5) - s_core - 1e-9))
+            else:
+                k_rings = max(int(round(b - a)), 1)
+                y0 = float(round(0.5 * (a + b) - 0.5 * (k_rings - 1) - m_core))
 
         ys = y0 + np.arange(k_rings, dtype=np.float64)
         rows_s.append((ys[:, None] + off_s[None, :]).reshape(-1))
@@ -550,37 +606,39 @@ def _resolve_series_windows(
             raise ValueError(
                 "year_convention='explicit_bounds' requires explicit t_starts and t_ends."
             )
-        ts_np = np.asarray(t_starts, dtype=np.float64).reshape(-1)
-        te_np = np.asarray(t_ends, dtype=np.float64).reshape(-1)
-        if ts_np.size != n or te_np.size != n:
-            raise ValueError("t_starts and t_ends must match length of years.")
-        if np.any(te_np <= ts_np):
-            raise ValueError("Explicit bounds must satisfy t_ends > t_starts.")
+        ts_np, te_np = _validate_explicit_bounds(t_starts, t_ends, expected_len=n)
         t_s = jnp.asarray(ts_np, dtype=jnp.float64)
         t_e = jnp.asarray(te_np, dtype=jnp.float64)
-        if isinstance(seasonal_weights, SeasonalWeights):
-            sub_s_np, sub_e_np, sub_w_np = expand_explicit_bounds_seasonal_comb(
-                ts_np, te_np, seasonal_weights
-            )
+        if seasonal_weights is None or (
+            isinstance(seasonal_weights, SeasonalWeights)
+            and seasonal_weights.label == "explicit_bounds"
+        ):
             return (
                 t_s,
                 t_e,
-                jnp.asarray(sub_s_np, dtype=jnp.float64),
-                jnp.asarray(sub_e_np, dtype=jnp.float64),
-                jnp.asarray(sub_w_np, dtype=jnp.float64),
-                seasonal_weights,
+                t_s[:, None],
+                t_e[:, None],
+                jnp.ones((n, 1), dtype=jnp.float64),
+                SeasonalWeights([0.0], [1.0], [1.0], label="explicit_bounds"),
             )
-        if seasonal_weights is not None and not isinstance(seasonal_weights, str):
+        if isinstance(seasonal_weights, str):
+            sw_eb = SeasonalWeights.from_string(seasonal_weights)
+        elif isinstance(seasonal_weights, SeasonalWeights):
+            sw_eb = seasonal_weights
+        else:
             raise TypeError(
                 "seasonal_weights must be a SeasonalWeights instance, month string, or None."
             )
+        sub_s_np, sub_e_np, sub_w_np = expand_explicit_bounds_seasonal_comb(
+            ts_np, te_np, sw_eb
+        )
         return (
             t_s,
             t_e,
-            t_s[:, None],
-            t_e[:, None],
-            jnp.ones((n, 1), dtype=jnp.float64),
-            SeasonalWeights([0.0], [1.0], [1.0], label="explicit_bounds"),
+            jnp.asarray(sub_s_np, dtype=jnp.float64),
+            jnp.asarray(sub_e_np, dtype=jnp.float64),
+            jnp.asarray(sub_w_np, dtype=jnp.float64),
+            sw_eb,
         )
 
     if seasonal_weights is None:
@@ -875,11 +933,6 @@ class TreeRingSeries(zdx.Base):
 
         idx = jnp.asarray(order, dtype=jnp.int32)
         is_explicit = eff_convention == "explicit_bounds"
-        sorted_sw = (
-            (eff_season if isinstance(eff_season, SeasonalWeights) else None)
-            if is_explicit
-            else series.seasonal_weights
-        )
         return cls(
             series.raw_years[idx],
             series.d14c[idx],
@@ -887,7 +940,7 @@ class TreeRingSeries(zdx.Base):
             hemisphere=hemisphere,
             calendar=calendar,
             year_convention=eff_convention,
-            seasonal_weights=sorted_sw,
+            seasonal_weights=series.seasonal_weights,
             t_starts=series.t_starts[idx] if is_explicit else None,
             t_ends=series.t_ends[idx] if is_explicit else None,
             name=series_name,
