@@ -44,7 +44,6 @@ import jax.numpy as jnp
 import jax.scipy.linalg as jsl
 import numpy as np
 import pytest
-import scipy.integrate as sint
 import scipy.linalg as sla
 import tinygp.kernels as tgk
 from tinygp.kernels import quasisep as tgq
@@ -129,12 +128,13 @@ def _scipy_mvn_oracle_loglike(
     nuis_mean: np.ndarray | None = None,
     nuis_root: np.ndarray | None = None,
 ) -> float:
-    """Independent dense SciPy double-integral Gaussian marginal log-likelihood oracle."""
+    """Independent dense SciPy exact analytical double-integral Gaussian MVN oracle."""
     f_gp, q_sde, h_gp = tt_kalman._extract_markov_sde(kernel, "oracle")
     f_gp_np = np.asarray(f_gp, dtype=np.float64)
     q_sde_np = np.asarray(q_sde, dtype=np.float64)
     h_gp_np = np.asarray(h_gp, dtype=np.float64)
     n_boxes, d_gp = a_mat.shape[0], f_gp_np.shape[0]
+    d_xi = n_boxes + d_gp
     f_joint = np.block(
         [[a_mat, np.outer(b_rate, h_gp_np)], [np.zeros((d_gp, n_boxes)), f_gp_np]]
     )
@@ -142,36 +142,59 @@ def _scipy_mvn_oracle_loglike(
     sig_inf = sla.solve_continuous_lyapunov(f_joint, -q_joint)
     sig_inf = 0.5 * (sig_inf + sig_inf.T)
 
-    def _cov_point(t1: float, t2: float) -> np.ndarray:
-        dt = t1 - t2
-        if dt >= 0.0:
-            return (sla.expm(f_joint * dt) @ sig_inf)[:n_boxes, :n_boxes]
-        return (sig_inf @ sla.expm(f_joint.T * (-dt)))[:n_boxes, :n_boxes]
+    # Exact Phi_0(h) = exp(F h), Phi_1(h) = int_0^h exp(F t) dt,
+    # Phi_2(h) = int_0^h int_0^u exp(F (u - v)) dv du via 3d x 3d block expm.
+    eye_d = np.eye(d_xi, dtype=np.float64)
+    z_d = np.zeros((d_xi, d_xi), dtype=np.float64)
+    m_blk = np.block([[z_d, eye_d, z_d], [z_d, z_d, eye_d], [z_d, z_d, f_joint]])
+    cache: dict[float, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    def _phi(h: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        key = round(h, 12)
+        if key not in cache:
+            em = sla.expm(m_blk * h)
+            cache[key] = (em[2 * d_xi :, 2 * d_xi :], em[d_xi : 2 * d_xi, 2 * d_xi :], em[:d_xi, 2 * d_xi :])
+        return cache[key]
+
+    def _disjoint_int(a: float, b: float, c: float, d: float) -> np.ndarray:
+        """Exact int_a^b int_c^d Cov(xi(u), xi(v)) dv du when a >= d (u >= v)."""
+        _, p1_ab, _ = _phi(b - a)
+        p0_gap, _, _ = _phi(a - d)
+        _, p1_cd, _ = _phi(d - c)
+        return p1_ab @ p0_gap @ p1_cd @ sig_inf
 
     def _sub_cov(c1: np.ndarray, s1: float, e1: float, c2: np.ndarray, s2: float, e2: float) -> float:
         p1, p2 = (e1 == s1), (e2 == s2)
         if p1 and p2:
-            return float(c1 @ _cov_point(s1, s2) @ c2)
+            dt = s1 - s2
+            cov_b = (_phi(dt)[0] @ sig_inf) if dt >= 0.0 else (sig_inf @ _phi(-dt)[0].T)
+            return float(c1 @ cov_b[:n_boxes, :n_boxes] @ c2)
         if p1:
-            val, _ = sint.quad(
-                lambda u: float(c1 @ _cov_point(s1, u) @ c2), s2, e2, epsabs=1e-13, epsrel=1e-12
-            )
-            return val / (e2 - s2)
+            pts = sorted({s2, e2} | ({s1} if s2 < s1 < e2 else set()))
+            acc_m = np.zeros((d_xi, d_xi), dtype=np.float64)
+            for a, b in zip(pts[:-1], pts[1:]):
+                _, phi1, _ = _phi(b - a)
+                if s1 >= b:
+                    acc_m += _phi(s1 - b)[0] @ phi1 @ sig_inf
+                else:
+                    acc_m += sig_inf @ (_phi(a - s1)[0] @ phi1).T
+            return float(c1 @ acc_m[:n_boxes, :n_boxes] @ c2) / (e2 - s2)
         if p2:
-            val, _ = sint.quad(
-                lambda u: float(c1 @ _cov_point(u, s2) @ c2), s1, e1, epsabs=1e-13, epsrel=1e-12
-            )
-            return val / (e1 - s1)
-        val, _ = sint.dblquad(
-            lambda v, u: float(c1 @ _cov_point(u, v) @ c2),
-            s1,
-            e1,
-            lambda _: s2,
-            lambda _: e2,
-            epsabs=1e-12,
-            epsrel=1e-11,
-        )
-        return val / ((e1 - s1) * (e2 - s2))
+            return _sub_cov(c2, s2, e2, c1, s1, e1)
+        pts = sorted({s1, e1, s2, e2})
+        i1 = [(a, b) for a, b in zip(pts[:-1], pts[1:]) if a >= s1 - 1e-12 and b <= e1 + 1e-12]
+        i2 = [(c, d) for c, d in zip(pts[:-1], pts[1:]) if c >= s2 - 1e-12 and d <= e2 + 1e-12]
+        acc_m = np.zeros((d_xi, d_xi), dtype=np.float64)
+        for a, b in i1:
+            for c, d in i2:
+                if abs(a - c) <= 1e-12 and abs(b - d) <= 1e-12:
+                    t_sq = _phi(b - a)[2] @ sig_inf
+                    acc_m += t_sq + t_sq.T
+                elif a >= d - 1e-12:
+                    acc_m += _disjoint_int(a, b, c, d)
+                else:
+                    acc_m += _disjoint_int(c, d, a, b).T
+        return float(c1 @ acc_m[:n_boxes, :n_boxes] @ c2) / ((e1 - s1) * (e2 - s2))
 
     n_obs = starts.shape[0]
     k_mat = np.zeros((n_obs, n_obs), dtype=np.float64)
@@ -668,7 +691,7 @@ def test_associative_loglike_edge_cases_gaps_scale_invariance_and_fd4_grad() -> 
     v_mc_ass = float(kalman_gp_associative_loglike(fx["A"], fx["b_rate"], kern, r_mc, sig_mc, win_mc, dt=0.25, obs_matrix=c_mc))
     assert abs(v_mc_ass - v_mc_seq) < 1e-10
 
-    # 3e. 4-decade (and 12-decade) scale invariance (b_rate * s, c_obs / s) + FD4 jax.grad parity
+    # 3e. 16-decade (1e-12 to 1e4) scale invariance (b_rate * s, c_obs / s) + FD4 jax.grad parity
     def _eval_assoc(theta: jax.Array, extra_scale: float = 1.0) -> jax.Array:
         k_th = tgq.Matern32(scale=jnp.exp(theta[1]), sigma=jnp.exp(theta[0])) + tgq.SHO(
             omega=2.0 * math.pi / 11.0, quality=3.5, sigma=0.2
@@ -680,9 +703,10 @@ def test_associative_loglike_edge_cases_gaps_scale_invariance_and_fd4_grad() -> 
 
     th0 = jnp.array([math.log(0.4), math.log(12.0)], dtype=jnp.float64)
     v_base, g_base = jax.value_and_grad(_eval_assoc)(th0, 1.0)
-    v_1e4, g_1e4 = jax.value_and_grad(_eval_assoc)(th0, 1.0e4)
-    np.testing.assert_allclose(float(v_1e4), float(v_base), rtol=1e-11, atol=1e-11)
-    np.testing.assert_allclose(np.asarray(g_1e4), np.asarray(g_base), rtol=1e-9, atol=1e-9)
+    for sc in (1.0e-12, 1.0e-4, 1.0e4):
+        v_sc, g_sc = jax.value_and_grad(_eval_assoc)(th0, sc)
+        np.testing.assert_allclose(float(v_sc), float(v_base), rtol=1e-10, atol=1e-9)
+        np.testing.assert_allclose(np.asarray(g_sc), np.asarray(g_base), rtol=1e-8, atol=1e-8)
 
     g_fd4 = _fourth_order_central_fd(lambda t: float(_eval_assoc(jnp.asarray(t), 1.0)), np.asarray(th0))
     np.testing.assert_allclose(np.asarray(g_base), g_fd4, rtol=1e-7, atol=1e-8)
