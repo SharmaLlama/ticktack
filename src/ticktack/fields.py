@@ -765,16 +765,16 @@ class _FieldBase(ProductionTerm):
 
     def _init_base_fields(
         self,
+        *,
         latent: ArrayLike,
         t_bounds: tuple[float, float],
-        *,
         sigma: ArrayLike,
         length_yr: ArrayLike,
         order: ArrayLike,
         kernel: SpectralKernel | None,
         zero_mode: bool,
         template: ArrayLike | None,
-    ) -> jax.Array | None:
+    ) -> None:
         """Validate and assign common signal-field attributes during subclass ``__init__``."""
         z = jnp.asarray(latent, dtype=jnp.float64)
         if z.ndim != 1 or z.shape[0] < 2:
@@ -801,7 +801,6 @@ class _FieldBase(ProductionTerm):
         self.kernel = kernel
         self.zero_mode = bool(zero_mode)
         self.template = tmpl
-        return tmpl
 
     @classmethod
     def zeros(
@@ -1106,8 +1105,14 @@ class GaussianField(_FieldBase):
         template: ArrayLike | None = None,
     ) -> None:
         self._init_base_fields(
-            latent, (t_start, t_end), sigma=sigma, length_yr=length_yr,
-            order=order, kernel=kernel, zero_mode=zero_mode, template=template,
+            latent=latent,
+            t_bounds=(t_start, t_end),
+            sigma=sigma,
+            length_yr=length_yr,
+            order=order,
+            kernel=kernel,
+            zero_mode=zero_mode,
+            template=template,
         )
 
     @property
@@ -1300,14 +1305,20 @@ class LogGaussianField(_FieldBase):
         zero_mode: bool = True,
         ito_corrected: bool = True,
     ) -> None:
-        tmpl = self._init_base_fields(
-            latent, (t_start, t_end), sigma=sigma, length_yr=length_yr,
-            order=order, kernel=kernel, zero_mode=zero_mode, template=template,
+        self._init_base_fields(
+            latent=latent,
+            t_bounds=(t_start, t_end),
+            sigma=sigma,
+            length_yr=length_yr,
+            order=order,
+            kernel=kernel,
+            zero_mode=zero_mode,
+            template=template,
         )
         _check_positive_concrete("q_mean", q_mean)
         _check_positive_concrete("mean_floor", mean_floor)
-        if tmpl is not None:
-            t_np = _concrete(tmpl)
+        if self.template is not None:
+            t_np = _concrete(self.template)
             if t_np is not None and not (np.all(np.isfinite(t_np)) and np.max(t_np) > 0.0):
                 raise ValueError("template must be finite with a strictly positive peak.")
         self.q_mean = jnp.asarray(q_mean, dtype=jnp.float64).reshape(())
@@ -3408,7 +3419,7 @@ class _FieldNuisanceConfig(NamedTuple):
     prehistory_kernel: SpectralKernel | tgk.Kernel | None = None
     prehistory_root_y0: jax.Array | None = None
     include_field_initial_cov: bool | None = None
-    allow_flat_per_series: bool = False
+    allowed_offset_modes: tuple[str, ...] = ("hierarchical", "none")
 
 
 class _PreparedFieldFit(NamedTuple):
@@ -3420,27 +3431,45 @@ class _PreparedFieldFit(NamedTuple):
     field_path: str
     extras: tuple[tuple[str, ProductionTerm], ...]
     op: DCTResponseOperator
-    solver: ExactLinearSolver
     offset_mode: Literal["hierarchical", "flat_per_series", "none"]
-    global_offset_prior_sd: float
-    lab_offset_prior_sd: float
     prehistory_root_y0: jax.Array | None
     x_nuis: jax.Array
     mu_nuis: jax.Array
     root_nuis: jax.Array
     u_nuis: jax.Array
-    inv_sig: jax.Array
-    log_norm_d: jax.Array
-    nuis_shift: jax.Array | float
+
+    @property
+    def solver(self) -> ExactLinearSolver:
+        """Exact linear solver used to evaluate non-field production terms."""
+        return (
+            self.model.solver
+            if isinstance(self.model.solver, ExactLinearSolver)
+            else ExactLinearSolver()
+        )
+
+    @property
+    def inv_sig(self) -> jax.Array:
+        """Inverse per-observation noise standard deviations ``1 / sigma``."""
+        return 1.0 / self.ds.sigma_flat
+
+    @property
+    def log_norm_d(self) -> jax.Array:
+        """Gaussian data normalization constant ``0.5 * N * ln(2*pi) + sum(ln sigma)``."""
+        return 0.5 * self.ds.n_obs * math.log(2.0 * math.pi) + jnp.sum(
+            jnp.log(self.ds.sigma_flat)
+        )
+
+    @property
+    def nuis_shift(self) -> jax.Array | float:
+        """Prior-mean nuisance contribution ``X_nuis @ mu_nuis`` (or ``0.0`` if empty)."""
+        return self.x_nuis @ self.mu_nuis if self.x_nuis.shape[1] else 0.0
 
 
 def _validate_offset_mode(
     offset_mode: str | None,
-    *,
-    allow_flat: bool = False,
+    allowed: tuple[str, ...] = ("hierarchical", "none"),
 ) -> Literal["hierarchical", "flat_per_series", "none"]:
-    """Validate ``offset_mode`` against the allowed modes for the caller."""
-    allowed = ("hierarchical", "flat_per_series", "none") if allow_flat else ("hierarchical", "none")
+    """Validate ``offset_mode`` against the caller's ``allowed`` modes."""
     if offset_mode not in allowed:
         raise ValueError(
             f"offset_mode must be {', '.join(repr(m) for m in allowed)}, got {offset_mode!r}."
@@ -3458,13 +3487,20 @@ def _build_field_fit_workspace(
     """Build operator and QR-whitened nuisance state for a validated ``RadiocarbonModel``."""
     if not isinstance(model, RadiocarbonModel):
         raise TypeError(f"Expected RadiocarbonModel, got {type(model)!r}.")
-    eff_mode = _validate_offset_mode(nuisance.offset_mode, allow_flat=nuisance.allow_flat_per_series)
+    eff_mode = _validate_offset_mode(nuisance.offset_mode, nuisance.allowed_offset_modes)
     eff_inc_init = (
-        True if nuisance.include_field_initial_cov is None else bool(nuisance.include_field_initial_cov)
+        True
+        if nuisance.include_field_initial_cov is None
+        else bool(nuisance.include_field_initial_cov)
     )
     field, field_path, extras = _extract_field_and_extras(model.production)
     op, _ = _ensure_matching_operator(
-        operator, model.cbm, ds, field, q_std=model.q_std, alpha_unit=model.alpha_unit
+        operator,
+        model.cbm,
+        ds,
+        field,
+        q_std=model.q_std,
+        alpha_unit=model.alpha_unit,
     )
     eff_root_y0 = _resolve_effective_prehistory_root_y0(
         model.cbm,
@@ -3474,7 +3510,9 @@ def _build_field_fit_workspace(
         prehistory_kernel=nuisance.prehistory_kernel,
         include_field_initial_cov=eff_inc_init,
     )
-    whiten_mode: Literal["hierarchical", "none"] = "hierarchical" if eff_mode == "hierarchical" else "none"
+    whiten_mode: Literal["hierarchical", "none"] = (
+        "hierarchical" if eff_mode == "hierarchical" else "none"
+    )
     x_nuis, mu_nuis, root_nuis, u_nuis = _build_offset_whitening(
         ds,
         op.box_activity_ratios,
@@ -3484,10 +3522,6 @@ def _build_field_fit_workspace(
         prehistory_root_y0=eff_root_y0,
         init_state_basis=op.init_state_basis,
     )
-    solver = model.solver if isinstance(model.solver, ExactLinearSolver) else ExactLinearSolver()
-    inv_sig = 1.0 / ds.sigma_flat
-    log_norm_d = 0.5 * ds.n_obs * math.log(2.0 * math.pi) + jnp.sum(jnp.log(ds.sigma_flat))
-    nuis_shift = x_nuis @ mu_nuis if x_nuis.shape[1] else 0.0
     return _PreparedFieldFit(
         model=model,
         ds=ds,
@@ -3495,30 +3529,23 @@ def _build_field_fit_workspace(
         field_path=field_path,
         extras=extras,
         op=op,
-        solver=solver,
         offset_mode=eff_mode,
-        global_offset_prior_sd=nuisance.global_offset_prior_sd,
-        lab_offset_prior_sd=nuisance.lab_offset_prior_sd,
         prehistory_root_y0=eff_root_y0,
         x_nuis=x_nuis,
         mu_nuis=mu_nuis,
         root_nuis=root_nuis,
         u_nuis=u_nuis,
-        inv_sig=inv_sig,
-        log_norm_d=log_norm_d,
-        nuis_shift=nuis_shift,
     )
 
 
-def _prepare_field_fit(
+def _prepare_whitened_field(
     model_or_result: RadiocarbonModel | IFTFieldFitResult,
     dataset: Dataset | TreeRingSeries | None,
     nuisance: _FieldNuisanceConfig,
     *,
     operator: DCTResponseOperator | None = None,
-    fit_if_model: bool = False,
 ) -> _PreparedFieldFit:
-    """Resolve ``RadiocarbonModel`` or ``IFTFieldFitResult`` into a whitened fit workspace."""
+    """Resolve ``RadiocarbonModel`` or ``IFTFieldFitResult`` into a whitened workspace without fitting."""
     if not isinstance(model_or_result, (IFTFieldFitResult, RadiocarbonModel)):
         raise TypeError(
             f"Expected RadiocarbonModel or IFTFieldFitResult, got {type(model_or_result)!r}."
@@ -3554,7 +3581,9 @@ def _prepare_field_fit(
             offset_mode=eff_mode_res,
             global_offset_prior_sd=fit_res.global_offset_prior_sd,
             lab_offset_prior_sd=fit_res.lab_offset_prior_sd,
-            prehistory_kernel=inh_kern if nuisance.prehistory_kernel is None else nuisance.prehistory_kernel,
+            prehistory_kernel=(
+                inh_kern if nuisance.prehistory_kernel is None else nuisance.prehistory_kernel
+            ),
             prehistory_root_y0=root_arg,
             include_field_initial_cov=eff_inc_init,
         )
@@ -3563,30 +3592,55 @@ def _prepare_field_fit(
 
     eff_mode = "hierarchical" if nuisance.offset_mode is None else nuisance.offset_mode
     eff_inc_init = (
-        True if nuisance.include_field_initial_cov is None else bool(nuisance.include_field_initial_cov)
+        True
+        if nuisance.include_field_initial_cov is None
+        else bool(nuisance.include_field_initial_cov)
     )
     resolved = nuisance._replace(offset_mode=eff_mode, include_field_initial_cov=eff_inc_init)
-    if not fit_if_model:
-        return _build_field_fit_workspace(model_or_result, ds, resolved, operator=operator)
-    _validate_offset_mode(eff_mode, allow_flat=nuisance.allow_flat_per_series)
+    return _build_field_fit_workspace(model_or_result, ds, resolved, operator=operator)
+
+
+def _prepare_fitted_field(
+    model_or_result: RadiocarbonModel | IFTFieldFitResult,
+    dataset: Dataset | TreeRingSeries | None,
+    nuisance: _FieldNuisanceConfig,
+) -> _PreparedFieldFit:
+    """Fit ``RadiocarbonModel`` if needed, then build a whitened diagnostic workspace."""
+    if not isinstance(model_or_result, (IFTFieldFitResult, RadiocarbonModel)):
+        raise TypeError(
+            f"Expected RadiocarbonModel or IFTFieldFitResult, got {type(model_or_result)!r}."
+        )
+    if dataset is None:
+        raise ValueError("dataset must be provided.")
+    if isinstance(model_or_result, IFTFieldFitResult):
+        return _prepare_whitened_field(model_or_result, dataset, nuisance)
+
+    ds = _as_dataset(dataset)
+    eff_mode = "hierarchical" if nuisance.offset_mode is None else nuisance.offset_mode
+    _validate_offset_mode(eff_mode, nuisance.allowed_offset_modes)
+    eff_inc_init = (
+        True
+        if nuisance.include_field_initial_cov is None
+        else bool(nuisance.include_field_initial_cov)
+    )
     fit_mode: Literal["hierarchical", "none"] = "none" if eff_mode == "none" else "hierarchical"
     fit_res = fit_ift_field(
         model_or_result,
         ds,
         offset_mode=fit_mode,
-        global_offset_prior_sd=resolved.global_offset_prior_sd,
-        lab_offset_prior_sd=resolved.lab_offset_prior_sd,
-        operator=operator,
-        prehistory_kernel=resolved.prehistory_kernel,
-        prehistory_root_y0=resolved.prehistory_root_y0,
+        global_offset_prior_sd=nuisance.global_offset_prior_sd,
+        lab_offset_prior_sd=nuisance.lab_offset_prior_sd,
+        prehistory_kernel=nuisance.prehistory_kernel,
+        prehistory_root_y0=nuisance.prehistory_root_y0,
         include_field_initial_cov=eff_inc_init,
     )
-    return _build_field_fit_workspace(
-        fit_res.model,
-        ds,
-        resolved._replace(prehistory_kernel=None, prehistory_root_y0=fit_res.prehistory_root_y0),
-        operator=fit_res.operator,
+    resolved = nuisance._replace(
+        offset_mode=eff_mode,
+        prehistory_kernel=None,
+        prehistory_root_y0=fit_res.prehistory_root_y0,
+        include_field_initial_cov=eff_inc_init,
     )
+    return _build_field_fit_workspace(fit_res.model, ds, resolved, operator=fit_res.operator)
 
 
 def fit_ift_field(
@@ -4198,19 +4252,21 @@ def log_evidence(
     ):
         return model_or_result.log_evidence
 
-    prep = _prepare_field_fit(
+    prep = _prepare_whitened_field(
         model_or_result,
         dataset,
         _FieldNuisanceConfig(
-            offset_mode=offset_mode, global_offset_prior_sd=global_offset_prior_sd,
-            lab_offset_prior_sd=lab_offset_prior_sd, prehistory_kernel=prehistory_kernel,
+            offset_mode=offset_mode,
+            global_offset_prior_sd=global_offset_prior_sd,
+            lab_offset_prior_sd=lab_offset_prior_sd,
+            prehistory_kernel=prehistory_kernel,
             include_field_initial_cov=include_field_initial_cov,
         ),
         operator=operator,
     )
-    model, ds, field, field_path, extras = (
-        prep.model, prep.ds, prep.field, prep.field_path, prep.extras
-    )
+    model = prep.model
+    ds = prep.ds
+    field, field_path, extras = prep.field, prep.field_path, prep.extras
     op, solver, u_nuis, inv_sig = prep.op, prep.solver, prep.u_nuis, prep.inv_sig
     d_obs, log_norm_d, nuis_shift = ds.d14c_flat, prep.log_norm_d, prep.nuis_shift
 
@@ -4437,24 +4493,32 @@ def laplace_samples(
         raise ValueError(f"n_samples must be >= 1, got {n_samples}.")
     key = jax.random.PRNGKey(0) if rng_key is None else rng_key
 
-    prep = _prepare_field_fit(
+    prep = _prepare_fitted_field(
         model_or_result,
         dataset,
         _FieldNuisanceConfig(
-            offset_mode=offset_mode, global_offset_prior_sd=global_offset_prior_sd,
-            lab_offset_prior_sd=lab_offset_prior_sd, prehistory_kernel=prehistory_kernel,
+            offset_mode=offset_mode,
+            global_offset_prior_sd=global_offset_prior_sd,
+            lab_offset_prior_sd=lab_offset_prior_sd,
+            prehistory_kernel=prehistory_kernel,
             include_field_initial_cov=include_field_initial_cov,
         ),
-        fit_if_model=True,
     )
-    model, ds, field, extras, op, solver = (
-        prep.model, prep.ds, prep.field, prep.extras, prep.op, prep.solver
-    )
-    eff_offset_mode, lab_offset_prior_sd, eff_root_y0 = (
-        prep.offset_mode, prep.lab_offset_prior_sd, prep.prehistory_root_y0
+    model = prep.model
+    ds = prep.ds
+    field, extras, op, solver = prep.field, prep.extras, prep.op, prep.solver
+    eff_offset_mode, eff_root_y0 = prep.offset_mode, prep.prehistory_root_y0
+    eff_lab_sd = (
+        model_or_result.lab_offset_prior_sd
+        if isinstance(model_or_result, IFTFieldFitResult)
+        else lab_offset_prior_sd
     )
     x_nuis, mu_nuis, root_nuis, u_nuis, inv_sig = (
-        prep.x_nuis, prep.mu_nuis, prep.root_nuis, prep.u_nuis, prep.inv_sig
+        prep.x_nuis,
+        prep.mu_nuis,
+        prep.root_nuis,
+        prep.u_nuis,
+        prep.inv_sig,
     )
     extra_exc = _eval_extra_terms_d14c(
         model.cbm, solver, ds, extras, model.q_std, model.alpha_unit, op.steady_unit_response
@@ -4498,7 +4562,7 @@ def laplace_samples(
         d14c_pred_draws = pred_no_off_draws + w_nuis_draws @ x_nuis.T
         out["d14c_pred"] = d14c_pred_draws
 
-        has_lab = eff_offset_mode == "hierarchical" and lab_offset_prior_sd > 0.0 and ds.n_series > 0
+        has_lab = eff_offset_mode == "hierarchical" and eff_lab_sd > 0.0 and ds.n_series > 0
         n_off = (1 + (ds.n_series if has_lab else 0)) if eff_offset_mode == "hierarchical" else 0
         if eff_root_y0 is not None and k_nuis > n_off:
             init_draws = w_std_draws[:, n_off:] @ eff_root_y0.T
@@ -4533,8 +4597,7 @@ def error_scale(
     under the marginal Gaussian covariance of field modes and hierarchical baseline
     offsets (or explicit unpenalized ``"flat_per_series"`` projection if requested).
     For linear :class:`GaussianField` models the marginal covariance is exact and the
-    scalar fixed point is solved numerically to ``rtol`` (verified against a dense MVN
-    derivative oracle in ``tests/test_pkg7_fit_setup.py``); for nonlinear
+    scalar fixed point is solved numerically to ``rtol``; for nonlinear
     :class:`LogGaussianField` models the covariance uses the Gauss–Newton tangent
     linearization around the MAP estimate ``z_hat``.
 
@@ -4544,19 +4607,21 @@ def error_scale(
     * ``by_series=True``: returns ``dict[series.name, s_b]`` via monotone block
       fixed-point iteration ``beta_b <- N_{b,eff} / (chi_b^2(beta) + gamma_b(beta)/beta_b)``.
     """
-    prep = _prepare_field_fit(
+    prep = _prepare_fitted_field(
         model_or_result,
         dataset,
         _FieldNuisanceConfig(
-            offset_mode=offset_mode, global_offset_prior_sd=global_offset_prior_sd,
-            lab_offset_prior_sd=lab_offset_prior_sd, prehistory_kernel=prehistory_kernel,
-            include_field_initial_cov=include_field_initial_cov, allow_flat_per_series=True,
+            offset_mode=offset_mode,
+            global_offset_prior_sd=global_offset_prior_sd,
+            lab_offset_prior_sd=lab_offset_prior_sd,
+            prehistory_kernel=prehistory_kernel,
+            include_field_initial_cov=include_field_initial_cov,
+            allowed_offset_modes=("hierarchical", "flat_per_series", "none"),
         ),
-        fit_if_model=True,
     )
-    model, ds, field, extras, op, solver = (
-        prep.model, prep.ds, prep.field, prep.extras, prep.op, prep.solver
-    )
+    model = prep.model
+    ds = prep.ds
+    field, extras, op, solver = prep.field, prep.extras, prep.op, prep.solver
     eff_offset_mode, u_nuis = prep.offset_mode, prep.u_nuis
     extra_exc = _eval_extra_terms_d14c(
         model.cbm, solver, ds, extras, model.q_std, model.alpha_unit, op.steady_unit_response
@@ -6729,28 +6794,23 @@ def _optimize_single_kernel_with_cbm(
     )
 
 
-def _should_optimize_cbm(
+def _resolve_subspace_cbm(
     cbm: CarbonBoxModel,
     cfg: _GPSetupConfig,
     *,
     optimize_cbm: bool,
-) -> bool:
-    """Validate ``optimize_cbm`` options and return True when ``SubspaceCBM`` optimization applies."""
+) -> SubspaceCBM | None:
+    """Validate ``optimize_cbm`` options and return narrowed ``SubspaceCBM`` or ``None``."""
     if not optimize_cbm:
-        return False
+        return None
     _check_positive_concrete("cbm_prior_sd", cfg.cbm_prior_sd)
     if not isinstance(cbm, SubspaceCBM):
-        warnings.warn(
-            "optimize_cbm=True requires a SubspaceCBM; proceeding with fixed CBM.",
-            UserWarning,
-            stacklevel=3,
-        )
-        return False
+        return None
     if cfg.field_kind != "gaussian":
         raise NotImplementedError(
             "optimize_cbm=True is currently supported for field_kind='gaussian'."
         )
-    return True
+    return cbm
 
 
 def _build_cbm_opt_spec(
@@ -6762,15 +6822,28 @@ def _build_cbm_opt_spec(
 ) -> tuple[_CBMKernelOptSpec, LinearizedDCTOperator]:
     """Build linearized DCT operator and problem spec for joint CBM + kernel optimization."""
     lin_op0 = build_linearized_dct_operator(
-        cbm, ds, pad_years=cfg.pad_years, n_grid=cfg.n_grid, q_std=cfg.q_std
+        cbm,
+        ds,
+        pad_years=cfg.pad_years,
+        n_grid=cfg.n_grid,
+        q_std=cfg.q_std,
     )
     spec = _CBMKernelOptSpec(
-        label=candidate.label, build_kernel_fn=candidate.build_kernel_fn,
-        prior_fn=candidate.prior_fn, phi0=candidate.phi0, cbm=cbm, ds=ds,
-        extra_production=cfg.extra_production, optimize_spike=cfg.optimize_spike,
-        spike_priors=cfg.spike_priors, spike_log_fluence_prior=cfg.spike_log_fluence_prior,
-        cbm_prior_sd=float(cfg.cbm_prior_sd), offset_mode=cfg.offset_mode,
-        multi_start=cfg.multi_start, q_std=cfg.q_std, rng_key=rng_key,
+        label=candidate.label,
+        build_kernel_fn=candidate.build_kernel_fn,
+        prior_fn=candidate.prior_fn,
+        phi0=candidate.phi0,
+        cbm=cbm,
+        ds=ds,
+        extra_production=cfg.extra_production,
+        optimize_spike=cfg.optimize_spike,
+        spike_priors=cfg.spike_priors,
+        spike_log_fluence_prior=cfg.spike_log_fluence_prior,
+        cbm_prior_sd=float(cfg.cbm_prior_sd),
+        offset_mode=cfg.offset_mode,
+        multi_start=cfg.multi_start,
+        q_std=cfg.q_std,
+        rng_key=rng_key,
         prehistory_kernel=cfg.prehistory_kernel,
         include_field_initial_cov=bool(cfg.include_field_initial_cov),
     )
@@ -6822,7 +6895,7 @@ def _run_precomputed_kernel_opt(
     )
 
 
-def optimize_gp_kernel(  # shape-exempt(carbon): public kernel optimizer adding optimize_cbm and cbm_prior_sd keyword options
+def optimize_gp_kernel(
     cbm: CarbonBoxModel,
     dataset: Dataset | TreeRingSeries,
     kernel: str | SpectralKernel = "matern32",
@@ -6868,20 +6941,38 @@ def optimize_gp_kernel(  # shape-exempt(carbon): public kernel optimizer adding 
         kernel, zero_mode=zm, hyperprior_override=hyperprior
     )
     label = kernel if isinstance(kernel, str) else type(kernel).__name__
-    candidate = _KernelCandidate(label, cache_tag, build_fn, prior_fn, phi0)
+    candidate = _KernelCandidate(
+        label=label,
+        cache_tag=cache_tag,
+        build_kernel_fn=build_fn,
+        prior_fn=prior_fn,
+        phi0=phi0,
+    )
     cfg = _GPSetupConfig(
-        field_kind=field_kind, extra_production=extra_production,
-        optimize_spike=optimize_spike, spike_priors=spike_priors,
-        spike_log_fluence_prior=spike_log_fluence_prior, cbm_prior_sd=cbm_prior_sd,
+        field_kind=field_kind,
+        extra_production=extra_production,
+        optimize_spike=optimize_spike,
+        spike_priors=spike_priors,
+        spike_log_fluence_prior=spike_log_fluence_prior,
+        cbm_prior_sd=cbm_prior_sd,
         prehistory_kernel=prehistory_kernel,
         include_field_initial_cov=bool(include_field_initial_cov),
-        multi_start=multi_start, n_grid=n_grid, pad_years=pad_years,
-        offset_mode=offset_mode, q_std=q_std,
+        multi_start=multi_start,
+        n_grid=n_grid,
+        pad_years=pad_years,
+        offset_mode=offset_mode,
+        q_std=q_std,
     )
-    if _should_optimize_cbm(cbm, cfg, optimize_cbm=optimize_cbm):
-        assert isinstance(cbm, SubspaceCBM)
-        spec_opt, lin_op0 = _build_cbm_opt_spec(cbm, ds, cfg, candidate, key)
+    sub_cbm = _resolve_subspace_cbm(cbm, cfg, optimize_cbm=optimize_cbm)
+    if sub_cbm is not None:
+        spec_opt, lin_op0 = _build_cbm_opt_spec(sub_cbm, ds, cfg, candidate, key)
         return _optimize_single_kernel_with_cbm(spec_opt, lin_op0)
+    if optimize_cbm:
+        warnings.warn(
+            "optimize_cbm=True requires a SubspaceCBM; proceeding with fixed CBM.",
+            UserWarning,
+            stacklevel=2,
+        )
     setup = _prepare_gp_kernel_setup(cbm, ds, cfg)
     return _run_precomputed_kernel_opt(setup, cfg, candidate, key)
 
@@ -7000,7 +7091,7 @@ def _select_gp_kernels_with_cbm(
     return results, lin_op_shared.t_grid, subkeys[-1]
 
 
-def select_gp_kernel(  # shape-exempt(carbon): public kernel selector adding optimize_cbm and cbm_prior_sd keyword options
+def select_gp_kernel(
     cbm: CarbonBoxModel,
     dataset: Dataset | TreeRingSeries,
     candidates: Sequence[str | SpectralKernel] | Mapping[str, str | SpectralKernel] | None = None,
@@ -7056,30 +7147,43 @@ def select_gp_kernel(  # shape-exempt(carbon): public kernel selector adding opt
         raise ValueError("candidates must contain at least one kernel.")
 
     cfg = _GPSetupConfig(
-        field_kind=field_kind, extra_production=extra_production,
-        optimize_spike=optimize_spike, spike_priors=spike_priors,
-        spike_log_fluence_prior=spike_log_fluence_prior, cbm_prior_sd=cbm_prior_sd,
+        field_kind=field_kind,
+        extra_production=extra_production,
+        optimize_spike=optimize_spike,
+        spike_priors=spike_priors,
+        spike_log_fluence_prior=spike_log_fluence_prior,
+        cbm_prior_sd=cbm_prior_sd,
         prehistory_kernel=prehistory_kernel,
         include_field_initial_cov=bool(include_field_initial_cov),
-        multi_start=multi_start, n_grid=n_grid, pad_years=pad_years,
-        offset_mode=offset_mode, q_std=q_std,
+        multi_start=multi_start,
+        n_grid=n_grid,
+        pad_years=pad_years,
+        offset_mode=offset_mode,
+        q_std=q_std,
     )
-    if _should_optimize_cbm(cbm, cfg, optimize_cbm=optimize_cbm):
-        assert isinstance(cbm, SubspaceCBM)
+    sub_cbm = _resolve_subspace_cbm(cbm, cfg, optimize_cbm=optimize_cbm)
+    if sub_cbm is not None:
         ref_build, ref_prior, _, ref_phi0, ref_tag = _kernel_builders_from_spec(
             "matern32", zero_mode=False
         )
-        base_spec, lin_op0 = _build_cbm_opt_spec(
-            cbm,
-            ds,
-            cfg,
-            _KernelCandidate("_ref_matern32", ref_tag, ref_build, ref_prior, ref_phi0),
-            key,
+        ref_candidate = _KernelCandidate(
+            label="_ref_matern32",
+            cache_tag=ref_tag,
+            build_kernel_fn=ref_build,
+            prior_fn=ref_prior,
+            phi0=ref_phi0,
         )
+        base_spec, lin_op0 = _build_cbm_opt_spec(sub_cbm, ds, cfg, ref_candidate, key)
         results, t_grid_out, sample_key = _select_gp_kernels_with_cbm(
             cand_items, base_spec, lin_op0, hyperprior, hyperpriors
         )
     else:
+        if optimize_cbm:
+            warnings.warn(
+                "optimize_cbm=True requires a SubspaceCBM; proceeding with fixed CBM.",
+                UserWarning,
+                stacklevel=2,
+            )
         subkeys = jax.random.split(key, len(cand_items) + 1)
         sample_key = subkeys[-1]
         setup = _prepare_gp_kernel_setup(cbm, ds, cfg)
@@ -7099,11 +7203,14 @@ def select_gp_kernel(  # shape-exempt(carbon): public kernel selector adding opt
                 raise TypeError(
                     f"Candidate {label!r} must be a str or SpectralKernel, got {type(spec_item)!r}."
                 ) from exc
-            results.append(
-                _run_precomputed_kernel_opt(
-                    setup, cfg, _KernelCandidate(label, cache_tag, build_fn, prior_fn, phi0), subkeys[idx]
-                )
+            cand = _KernelCandidate(
+                label=label,
+                cache_tag=cache_tag,
+                build_kernel_fn=build_fn,
+                prior_fn=prior_fn,
+                phi0=phi0,
             )
+            results.append(_run_precomputed_kernel_opt(setup, cfg, cand, subkeys[idx]))
 
     ranked = tuple(
         sorted(
