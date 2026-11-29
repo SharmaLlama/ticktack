@@ -2372,7 +2372,7 @@ def plot_field_draws(  # shape-exempt(carbon): existing public plotting API move
 ) -> tuple[Figure, np.ndarray]:
     """Plot 3 individual field draws on top and ``n_faint`` realizations (draw 1 bold) below.
 
-    Radiocarbon 1D counterpart of ``virgil.plotting.plot_field_draws``:
+    Supports two input layouts:
 
     * **Single field**: top row shows draws 1, 2, and 3 in three panels; bottom panel
       spans all columns showing ``n_faint`` (default 50) faint realizations with draw 1
@@ -2488,7 +2488,7 @@ def plot_evidence_grid(  # shape-exempt(carbon): existing public plotting API mo
 ) -> tuple[Figure, Axes]:
     """Plot annotated 2D ``(sigma, length_yr)`` ``Delta ln Z`` heatmap with white ``x`` at peak.
 
-    Inspired by ``virgil/docs/imaging_gp.md``: renders ``Delta ln Z = ln Z - max ln Z``
+    Renders ``Delta ln Z = ln Z - max ln Z``
     (or raw ``ln Z`` when ``delta=False``), formats logarithmic or linear axes cleanly,
     annotates cell values on compact grids (``<= 100`` cells), and marks the empirical-Bayes
     optimum ``(best_length_yr, best_sigma)`` with a high-contrast white ``x``.
