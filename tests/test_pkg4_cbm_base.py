@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -61,19 +68,17 @@ def _leaf_names(tree: CarbonBoxModel) -> list[str]:
 
 
 def test_shared_base_methods_and_dead_helper_removal() -> None:
-    """All CBM subclasses inherit shared methods cleanly without leaking Perron hooks."""
+    """All CBM subclasses inherit shared methods cleanly and delegate through CBMChart."""
     assert not hasattr(cbm_mod, "_concrete_array")
     assert not hasattr(cbm_mod, "_calibrate_effective_deep_sink")
+    assert not hasattr(cbm_mod, "_PerronCBM")
 
-    # Every concrete CBM inherits CarbonBoxModel.rate_matrix_K.
+    # Every concrete CBM inherits CarbonBoxModel.rate_matrix_K and production_vector.
     for cls in (FixedCBM, BalancedCBM, SubspaceCBM, ReversibleCBM, OpenCBM, EffectiveCBM):
         assert cls.rate_matrix_K is CarbonBoxModel.rate_matrix_K
-
-    # All prod_weights-backed CBMs inherit CarbonBoxModel.production_vector.
-    for cls in (FixedCBM, BalancedCBM, SubspaceCBM, ReversibleCBM, OpenCBM):
         assert cls.production_vector is CarbonBoxModel.production_vector
 
-    # Perron charts share _PerronChart methods; SubspaceCBM retains _PerronCBM until Wave 5.
+    # Perron charts share _PerronChart methods; SubspaceCBM and EffectiveCBM wrap charts.
     for chart_cls in (cbm_mod.BalancedChart, cbm_mod.OpenChart):
         assert issubclass(chart_cls, cbm_mod._PerronChart)
         assert chart_cls.edge_log_rates is cbm_mod._PerronChart.edge_log_rates
@@ -81,11 +86,16 @@ def test_shared_base_methods_and_dead_helper_removal() -> None:
         assert chart_cls._perron_simplex is cbm_mod._PerronChart._perron_simplex
         assert chart_cls.reservoir_masses is cbm_mod._PerronChart.reservoir_masses
         assert chart_cls.relative_reservoir_masses is cbm_mod._PerronChart.relative_reservoir_masses
-    assert issubclass(SubspaceCBM, cbm_mod._PerronCBM)
+
+    topo_asym = _asymmetric_3box_topology()
+    sub = SubspaceCBM(topo_asym, np.zeros((5,)), np.ones((5, 2)) * 0.1, 8.0)
+    eff = EffectiveCBM(K=3)
+    assert isinstance(sub.chart, cbm_mod.SubspaceChart)
+    assert isinstance(eff.chart, cbm_mod.EffectiveChart)
+    assert eff.prod_weights == pytest.approx((0.70, 0.30))
 
     for cls in (FixedCBM, ReversibleCBM, EffectiveCBM):
         assert not hasattr(cls, "_perron_simplex")
-    assert not hasattr(EffectiveCBM(K=3), "prod_weights")
 
 
 def test_abstract_base_raises_not_implemented() -> None:

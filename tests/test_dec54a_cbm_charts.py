@@ -25,6 +25,7 @@ from ticktack.cbm import (  # noqa: E402
     CBMChart,
     CarbonBoxModel,
     EffectiveCBM,
+    EffectiveChart,
     FixedCBM,
     FixedChart,
     OpenCBM,
@@ -32,6 +33,7 @@ from ticktack.cbm import (  # noqa: E402
     ReversibleCBM,
     ReversibleChart,
     SubspaceCBM,
+    SubspaceChart,
     Topology,
 )
 from ticktack.fisher import cbm_fisher_spectrum  # noqa: E402
@@ -948,6 +950,8 @@ def test_reversible_scale_gauge_docstrings_and_getattr_leafwrapper_guard() -> No
         BalancedChart,
         ReversibleChart,
         OpenChart,
+        EffectiveChart,
+        SubspaceChart,
     ):
         doc = obj.__doc__ or ""
         assert "Parameters" in doc or "Attributes" in doc
@@ -965,8 +969,9 @@ def test_reversible_scale_gauge_docstrings_and_getattr_leafwrapper_guard() -> No
     )
     shift = 1.73
     rev_scaled = rev0.set("log_masses", rev0.log_masses + shift).set(
-        "log_sym_fluxes", rev0.log_sym_fluxes + shift
+        "log_sym_fluxes", rev_scaled_flux := rev0.log_sym_fluxes + shift
     )
+    del rev_scaled_flux
     np.testing.assert_allclose(rev_scaled.edge_rates(), rev0.edge_rates(), rtol=1e-14, atol=1e-15)
     np.testing.assert_allclose(rev_scaled.matrix_A(), rev0.matrix_A(), rtol=1e-14, atol=1e-15)
     np.testing.assert_allclose(
@@ -979,23 +984,31 @@ def test_reversible_scale_gauge_docstrings_and_getattr_leafwrapper_guard() -> No
         rev_scaled.steady_state_d14c(), rev0.steady_state_d14c(), rtol=1e-12, atol=1e-12
     )
 
-    # Thread 10: _LeafWrapper(None) inside eqx.tree_at / zodiax .set() on chartless subclasses
+    # Thread 10: _LeafWrapper(None) inside eqx.tree_at / zodiax .set() on both chart-backed and chartless subclasses
+    class _ChartlessCBM(CarbonBoxModel):
+        theta: jax.Array
+
+        def __init__(self) -> None:
+            self.topology = topo_sym
+            self.decay_rate = 1.2e-4
+            self.theta = jnp.asarray(1.5, dtype=jnp.float64)
+
     eff = EffectiveCBM(K=3)
     sub = SubspaceCBM(_asym_3box_topo(), [-0.6, -2.5, -1.9, -3.7, -5.8], np.ones((5, 2)) * 0.2, 8.3)
+    bare_dyn = _ChartlessCBM()
     eff2 = eff.set("log_k_strat_to_trop", jnp.asarray(-0.55, dtype=jnp.float64))
     sub2 = sub.set("alpha", jnp.array([0.15, -0.25], dtype=jnp.float64))
     assert float(eff2.log_k_strat_to_trop) == pytest.approx(-0.55)
     np.testing.assert_allclose(sub2.alpha, [0.15, -0.25])
 
-    # Prove sensitivity: Equinox _LeafWrapper has a '.leaf' attribute; without isinstance(chart, CBMChart),
-    # accessing m.leaf inside eqx.tree_at's where callable leaked _LeafWrapper(None).leaf instead of AttributeError.
-    for chartless, target_fn, repl in [
+    for target_obj, target_fn, repl in [
         (eff, lambda m: m.log_k_strat_to_trop, jnp.asarray(-0.5)),
         (sub, lambda m: m.alpha, jnp.zeros((2,))),
+        (bare_dyn, lambda m: m.theta, jnp.asarray(2.0)),
     ]:
-        assert eqx.tree_at(target_fn, chartless, repl) is not None
+        assert eqx.tree_at(target_fn, target_obj, repl) is not None
         with pytest.raises(AttributeError, match="leaf"):
-            eqx.tree_at(lambda m: m.leaf, chartless, repl)
+            eqx.tree_at(lambda m: m.leaf, target_obj, repl)
 
 
 def test_effective_param_specs_jit_open_sink_guards_and_fixed_validation() -> None:
@@ -1395,3 +1408,404 @@ def test_claude_gate5_exact_box_matching_default_prod_kirchhoff_msg_and_kind_dep
             ],
             chart="balanced",
         )
+
+
+def test_topology_mammillary_one_box_and_effective_chart_invariants() -> None:
+    """Decision 5.4 Part 2: Topology.{mammillary, one_box}, CarbonBoxModel.{effective, one_box, from_flux_matrix}, and EffectiveChart."""
+    import warnings
+
+    with pytest.raises(ValueError, match="K >= 2"):
+        Topology.mammillary(1)
+    with pytest.raises(ValueError, match="non-empty"):
+        Topology.one_box("   ")
+
+    t_mam4 = Topology.mammillary(4)
+    assert t_mam4.box_names == ("Stratosphere", "Troposphere", "Sink_1", "Sink_2")
+    assert t_mam4.edges_src == (0, 1, 1, 2, 1, 3)
+    assert t_mam4.edges_dst == (1, 0, 2, 1, 3, 1)
+
+    # 1-box constructors & ParameterSpace round-trip
+    c1_open = CarbonBoxModel.one_box(mass=512.0, sink_rate=0.091, name="Atmosphere", chart="open")
+    assert type(c1_open) is CarbonBoxModel and isinstance(c1_open.chart, OpenChart)
+    assert c1_open.topology.box_names == ("Atmosphere",)
+    assert float(c1_open.reservoir_masses()[0]) == pytest.approx(512.0, rel=1e-14)
+    assert float(c1_open.sink_rates()[0]) == pytest.approx(0.091, rel=1e-14)
+    assert float(c1_open.steady_state_d14c()[0]) == pytest.approx(0.0, abs=1e-13)
+    rm1 = RadiocarbonModel(c1_open, SteadyProduction(1.78))
+    ps1 = ParameterSpace(rm1, list(c1_open.param_specs(prior_sd=0.4)))
+    assert ps1.n_params == 1
+    np.testing.assert_allclose(ps1.unconstrain(rm1), [math.log(0.091)], rtol=1e-14)
+
+    c1_fix = CarbonBoxModel.one_box(mass=512.0, sink_rate=0.0, chart="fixed")
+    assert isinstance(c1_fix.chart, FixedChart) and c1_fix.param_specs() == ()
+    with pytest.raises(ValueError, match="mass"):
+        CarbonBoxModel.one_box(mass=0.0)
+    with pytest.raises(ValueError, match="sink_rate"):
+        CarbonBoxModel.one_box(mass=500.0, sink_rate=0.0, chart="open")
+    with pytest.raises(ValueError, match="sink_rate"):
+        CarbonBoxModel.one_box(mass=500.0, sink_rate=-0.1, chart="fixed")
+    with pytest.raises(ValueError, match="chart"):
+        CarbonBoxModel.one_box(chart="balanced")  # type: ignore[arg-type]
+
+    # CarbonBoxModel.from_flux_matrix parity with FixedCBM.from_flux_matrix
+    f_mat = np.array([[0.0, 45.0, 0.0], [45.0, 0.0, 60.0], [0.0, 60.0, 0.0]])
+    cbm_fm = CarbonBoxModel.from_flux_matrix(
+        ["Stratosphere", "Troposphere", "Ocean"], [90.0, 510.0, 3200.0], f_mat
+    )
+    fcbm_fm = FixedCBM.from_flux_matrix(
+        ["Stratosphere", "Troposphere", "Ocean"], [90.0, 510.0, 3200.0], f_mat
+    )
+    assert type(cbm_fm) is CarbonBoxModel and isinstance(cbm_fm.chart, FixedChart)
+    np.testing.assert_allclose(cbm_fm.matrix_A(), fcbm_fm.matrix_A(), rtol=0.0, atol=0.0)
+
+    # EffectiveChart rejected on non-mammillary topology
+    with pytest.raises(ValueError, match="mammillary"):
+        CarbonBoxModel(_asym_3box_topo(), EffectiveChart(K=3))
+
+    # EffectiveChart at generic asymmetric non-nominal inputs (K=2, 3, 4)
+    for K, kup, tau_p in [
+        (2, None, None),
+        (3, [-1.42], [2.17]),
+        (4, [-1.31, -2.08], [1.93, 0.87]),
+    ]:
+        cbm_e = CarbonBoxModel.effective(
+            K=K,
+            eta_strat=0.63,
+            trop_mass=518.4,
+            target_r_ref=1.287,
+            q_std=1.81,
+            log_k_strat_to_trop=-0.61,
+            log_k_trop_to_strat=-2.39,
+            log_k_trop_to_sinks=kup,
+            sink_tau_params=tau_p,
+        )
+        assert type(cbm_e) is CarbonBoxModel and isinstance(cbm_e.chart, EffectiveChart)
+        assert cbm_e.is_detailed_balance is True and cbm_e.is_subspace is False
+        assert cbm_e.n_parameters == 2 * K - 2
+        assert float(jnp.max(jnp.abs(cbm_e.kirchhoff_residual()))) < 1e-13
+
+        # Detailed balance M_i k_{i->j} == M_j k_{j->i}: M^{-1/2} K M^{1/2} is symmetric
+        m_vec = np.asarray(cbm_e.reservoir_masses())
+        sym_k = np.diag(m_vec**-0.5) @ np.asarray(cbm_e.rate_matrix_K()) @ np.diag(m_vec**0.5)
+        np.testing.assert_allclose(sym_k, sym_k.T, rtol=1e-13, atol=1e-14)
+        eigvals = np.linalg.eigvals(np.asarray(cbm_e.matrix_A()))
+        np.testing.assert_allclose(eigvals.imag, 0.0, atol=1e-13)
+        assert np.all(eigvals.real < 0.0)
+
+        # R_ref calibration & steady_state_d14c[1] == 0
+        assert float(cbm_e.reference_specific_activity(q_std=1.81)) == pytest.approx(1.287, rel=1e-12)
+        assert float(cbm_e.steady_state_d14c(q_std=1.81)[1]) == pytest.approx(0.0, abs=1e-12)
+        if K > 3:
+            assert np.all(np.diff(np.asarray(cbm_e.sink_timescales())) > 0.0)
+
+        # Prior centring: center="nominal" stays invariant after .set(), while center="current" tracks current leaves
+        shifted = cbm_e.set("log_k_strat_to_trop", jnp.asarray(-0.22, dtype=jnp.float64))
+        sp_nom = shifted.param_specs(rate_sd=0.35, tau_sd=0.55, center="nominal")
+        sp_cur = shifted.param_specs(rate_sd=0.35, tau_sd=0.55, center="current")
+        assert float(sp_nom[0].prior_mean) == pytest.approx(math.log(45.0 / 88.5), rel=1e-14)
+        assert float(sp_cur[0].prior_mean) == pytest.approx(-0.22, rel=1e-14)
+        with pytest.raises(ValueError, match="center"):
+            cbm_e.param_specs(prior_sd=0.35, center="bogus")
+
+        # Concrete (q_std, alpha_unit) mismatch emits UserWarning; matching q_std does not
+        with pytest.warns(UserWarning, match="calibrated"):
+            _ = cbm_e.steady_state_c14(q_std=2.35)
+        with pytest.warns(UserWarning, match="calibrated"):
+            _ = cbm_e.to_subspace(n_modes=1).reference_specific_activity(q_std=2.35)
+        with warnings.catch_warnings(record=True) as clean_w:
+            warnings.simplefilter("always")
+            _ = cbm_e.steady_state_c14(q_std=1.81)
+        assert not [w for w in clean_w if issubclass(w.category, UserWarning)]
+
+        # eqx.filter_grad vs central finite differences across interior and softplus barrier regimes
+        w_vec = jnp.linspace(1.15, -0.75, K, dtype=jnp.float64)
+
+        def _obj_eff(m: CarbonBoxModel) -> jax.Array:
+            return jnp.sum(w_vec * m.steady_state_d14c(q_std=1.81)) + 0.03 * jnp.sum(m.reservoir_masses())
+
+        barrier_m = (
+            cbm_e.set("log_k_trop_to_sinks", jnp.full((K - 2,), -9.5, dtype=jnp.float64))
+            if K > 2
+            else cbm_e.set("log_k_trop_to_strat", jnp.asarray(4.0, dtype=jnp.float64))
+        )
+        for test_m in (cbm_e, barrier_m):
+            g_ad = eqx.filter_grad(_obj_eff)(test_m)
+            dyn, stat = eqx.partition(test_m, eqx.is_inexact_array)
+            lvs, tdef = jax.tree_util.tree_flatten(dyn)
+            glvs = jax.tree_util.tree_leaves(eqx.filter(g_ad, eqx.is_inexact_array))
+            eps = 1e-6
+            for idx, (lv, ga) in enumerate(zip(lvs, glvs)):
+                fl = np.asarray(lv, dtype=np.float64).reshape(-1)
+                fd = np.empty_like(fl)
+                for j in range(fl.size):
+                    vp, vm = fl.copy(), fl.copy()
+                    vp[j] += eps
+                    vm[j] -= eps
+                    lp, lm = list(lvs), list(lvs)
+                    lp[idx] = jnp.asarray(vp.reshape(lv.shape), dtype=jnp.float64)
+                    lm[idx] = jnp.asarray(vm.reshape(lv.shape), dtype=jnp.float64)
+                    fp = float(_obj_eff(eqx.combine(tdef.unflatten(lp), stat)))
+                    fm = float(_obj_eff(eqx.combine(tdef.unflatten(lm), stat)))
+                    fd[j] = (fp - fm) / (2.0 * eps)
+                np.testing.assert_allclose(np.asarray(ga).reshape(-1), fd, rtol=1e-5, atol=1e-6)
+
+
+def test_universal_subspace_chart_partition_projection_and_linearized_dct() -> None:
+    """Decision 5.4 Part 2: universal SubspaceChart, zero Equinox warnings, m=0 freeze, and LinearizedDCTOperator."""
+    import warnings
+    from ticktack.data import TreeRingSeries
+    from ticktack.fields import build_linearized_dct_operator
+
+    topo_sym = _sym_3box_topo()
+    solver = ExactLinearSolver()
+    t_s = jnp.arange(772.0, 779.0, dtype=jnp.float64) + 0.25
+    t_e = t_s + 0.45
+    sigma = jnp.full(t_s.shape, 1.3, dtype=jnp.float64)
+    prod = SteadyProduction(1.78) + MiyakeSpike(774.6, 0.25, 6.5, profile="boxcar")
+
+    base_models = [
+        load_preset("Guttler15", chart="balanced"),
+        load_preset("Brehm21", chart="balanced", tie_symmetric_edges=True),
+        load_preset("Miyake17", chart="open"),
+        CarbonBoxModel(
+            topo_sym, ReversibleChart(topo_sym, np.log([91.0, 520.0, 3100.0]), np.log([46.0, 64.0]))
+        ),
+        CarbonBoxModel.effective(K=3, eta_strat=0.67, trop_mass=512.0, q_std=1.78),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for bm in base_models:
+            trop_box = bm.topology.trop_box_indices[0]
+            # Identity active-basis subspace (spectrum_or_basis=None)
+            sub_id = bm.to_subspace()
+            assert sub_id.is_subspace is True
+            assert sub_id.is_detailed_balance is bm.is_detailed_balance
+            assert len(jax.tree_util.tree_leaves(eqx.filter(sub_id, eqx.is_inexact_array))) == 1
+            d14c_jit = eqx.filter_jit(lambda m: m.steady_state_d14c(q_std=1.78))(sub_id)
+            np.testing.assert_allclose(d14c_jit, bm.steady_state_d14c(q_std=1.78), rtol=1e-12, atol=1e-11)
+
+            # n_modes=0 freezes base chart and returns empty () param_specs
+            sub_zero = bm.to_subspace(n_modes=0)
+            assert sub_zero.n_modes == 0 and sub_zero.param_specs(prior_sd=1.0) == ()
+            rm_z = RadiocarbonModel(sub_zero, prod, q_std=1.78)
+            ps_z = ParameterSpace(
+                rm_z, [*sub_zero.param_specs(prior_sd=1.0), ParamSpec("production.spike.fluence", "exp", math.log(6.5), 0.4)]
+            )
+            assert ps_z.n_params == 1
+
+            # Fisher-projected 2-mode subspace at generic non-zero alpha + unproject() + FD grad
+            spec_f = cbm_fisher_spectrum(
+                lambda c, box=trop_box: solver.predict_d14c(c, prod, t_s, t_e, box_indices=box, q_std=1.78),
+                bm,
+                sigma,
+                prior_cbm_sd=0.35,
+            )
+            sub_f = bm.to_subspace(spec_f, n_modes=2, alpha=np.array([0.23, -0.31]))
+            unp = sub_f.unproject()
+            assert type(unp) is CarbonBoxModel and unp.is_subspace is False
+            np.testing.assert_allclose(sub_f.matrix_A(), unp.matrix_A(), rtol=1e-14, atol=1e-15)
+
+            # Re-projecting an already subspace-backed CBM materializes cleanly
+            sub_re = sub_f.to_subspace(n_modes=1)
+            np.testing.assert_allclose(sub_re.matrix_A(), unp.matrix_A(), rtol=1e-14, atol=1e-15)
+
+            def _loss_sub(m: CarbonBoxModel, box: int = trop_box) -> jax.Array:
+                return jnp.sum(solver.predict_d14c(m, prod, t_s, t_e, box_indices=box, q_std=1.78) ** 2)
+
+            g_alpha = np.asarray(eqx.filter_grad(_loss_sub)(sub_f).alpha)
+            a0 = np.asarray(sub_f.alpha)
+            eps = 1e-4
+            fd_a = np.array(
+                [
+                    (
+                        8.0
+                        * (
+                            float(_loss_sub(sub_f.with_alpha(a0 + eps * np.eye(2)[k])))
+                            - float(_loss_sub(sub_f.with_alpha(a0 - eps * np.eye(2)[k])))
+                        )
+                        - (
+                            float(_loss_sub(sub_f.with_alpha(a0 + 2.0 * eps * np.eye(2)[k])))
+                            - float(_loss_sub(sub_f.with_alpha(a0 - 2.0 * eps * np.eye(2)[k])))
+                        )
+                    )
+                    / (12.0 * eps)
+                    for k in range(2)
+                ]
+            )
+            np.testing.assert_allclose(g_alpha, fd_a, rtol=1e-7, atol=1e-8)
+            assert np.linalg.norm(g_alpha) > 0.0
+
+    with pytest.raises(TypeError, match="SubspaceChart"):
+        base_models[0].with_alpha([0.1])
+    with pytest.raises(TypeError, match="SubspaceChart"):
+        base_models[0].unproject()
+
+    # SubspaceCBM compatibility with fields.build_linearized_dct_operator
+    b_g15 = load_preset("Guttler15", chart="balanced")
+    sp_g15 = cbm_fisher_spectrum(
+        lambda c: solver.predict_d14c(c, prod, t_s, t_e, box_indices=1, q_std=1.78),
+        b_g15,
+        sigma,
+        prior_cbm_sd=0.35,
+    )
+    scbm = SubspaceCBM.from_fisher(b_g15, sp_g15, n_modes=2)
+    series_sub = TreeRingSeries(
+        years=np.arange(772, 779, dtype=np.float64),
+        d14c=np.zeros(7),
+        sigma_d14c=np.full(7, 1.3),
+        hemisphere="north",
+    )
+    op = build_linearized_dct_operator(scbm, series_sub, pad_years=2.0, dt_target=1.0, q_std=1.78)
+    assert op.n_modes == 2 and op.dw_dalpha.shape[0] == 2 and len(op.subspace_basis_digest) == 64
+
+
+def test_effective_chart_scipy_expm_oracle_subseasonal_spike_recovery() -> None:
+    """Independent SciPy expm LTI oracle + fit_map recovery of CarbonBoxModel.effective(K=3) & sub-seasonal MiyakeSpike."""
+    import scipy.linalg as spl
+    from ticktack.constants import ALPHA_ATOMS_CM2_S_TO_KG_YR, DEFAULT_Q_STD
+    from ticktack.data import Dataset, TreeRingSeries
+    from ticktack.fitting import fit_map
+    from ticktack.likelihood import LinearMarginalConfig
+
+    def _scipy_boxcar_window_d14c(
+        A: np.ndarray,
+        b: np.ndarray,
+        masses: np.ndarray,
+        trop_idx: int,
+        q_std: float,
+        t_start: float,
+        duration: float,
+        fluence: float,
+        t_a: np.ndarray,
+        t_b: np.ndarray,
+    ) -> np.ndarray:
+        n = A.shape[0]
+        y_ss = np.linalg.solve(-A, ALPHA_ATOMS_CM2_S_TO_KG_YR * q_std * b)
+        r_ref = y_ss[trop_idx] / masses[trop_idx]
+        q_pulse = ALPHA_ATOMS_CM2_S_TO_KG_YR * (fluence / duration)
+        t_0, t_1 = t_start, t_start + duration
+
+        def _int_expm(h: float) -> np.ndarray:
+            if h <= 0.0:
+                return np.zeros((n, n), dtype=np.float64)
+            blk = np.zeros((2 * n, 2 * n), dtype=np.float64)
+            blk[:n, :n] = A * h
+            blk[:n, n:] = np.eye(n) * h
+            return spl.expm(blk)[:n, n:]
+
+        def _phi2_vec(h: float) -> np.ndarray:
+            if h <= 0.0:
+                return np.zeros((n,), dtype=np.float64)
+            blk = np.zeros((n + 2, n + 2), dtype=np.float64)
+            blk[:n, :n] = A * h
+            blk[:n, n] = b * h
+            blk[n, n + 1] = h
+            return spl.expm(blk)[:n, n + 1]
+
+        y_at_t1 = q_pulse * (_int_expm(duration) @ b)
+        cum_to_t1 = q_pulse * _phi2_vec(duration)
+
+        def _antideriv(t_up: float) -> np.ndarray:
+            if t_up <= t_0:
+                return np.zeros((n,), dtype=np.float64)
+            if t_up <= t_1:
+                return q_pulse * _phi2_vec(t_up - t_0)
+            return cum_to_t1 + _int_expm(t_up - t_1) @ y_at_t1
+
+        out = np.empty(len(t_a), dtype=np.float64)
+        for k, (a_k, b_k) in enumerate(zip(t_a, t_b)):
+            dy_avg = (_antideriv(float(b_k)) - _antideriv(float(a_k))) / float(b_k - a_k)
+            out[k] = 1000.0 * (((y_ss[trop_idx] + dy_avg[trop_idx]) / masses[trop_idx]) / r_ref - 1.0)
+        return out
+
+    cbm_true = CarbonBoxModel.effective(
+        K=3,
+        log_k_strat_to_trop=math.log(0.62),
+        log_k_trop_to_strat=math.log(0.105),
+        log_k_trop_to_sinks=[math.log(0.31)],
+        sink_tau_params=[math.log(14.5)],
+    )
+    spike_true = MiyakeSpike(t_start=774.42, duration=0.03, fluence=6.8, profile="boxcar")
+    prod_true = SteadyProduction(DEFAULT_Q_STD) + spike_true
+
+    # Earlywood [y+0.25, y+0.50] and latewood [y+0.50, y+0.75] sub-annual windows across 771..792 CE
+    years = np.repeat(np.arange(771, 793, dtype=np.float64), 2)
+    t_a = years + np.tile([0.25, 0.50], 22)
+    t_b = years + np.tile([0.50, 0.75], 22)
+
+    d14c_oracle = _scipy_boxcar_window_d14c(
+        np.asarray(cbm_true.matrix_A()),
+        np.asarray(cbm_true.production_vector()),
+        np.asarray(cbm_true.reservoir_masses()),
+        1,
+        DEFAULT_Q_STD,
+        774.42,
+        0.03,
+        6.8,
+        t_a,
+        t_b,
+    )
+    solver = ExactLinearSolver()
+    d14c_tt = np.asarray(
+        solver.predict_d14c(cbm_true, prod_true, jnp.asarray(t_a), jnp.asarray(t_b), box_indices=1)
+    )
+    np.testing.assert_allclose(d14c_tt, d14c_oracle, rtol=1e-13, atol=1e-10)
+
+    # Synthetic observations + Fisher spectrum + joint MAP recovery from nominal EffectiveChart(K=3)
+    rng = np.random.default_rng(5402)
+    sigma_val = 0.25
+    sigma_arr = np.full_like(d14c_oracle, sigma_val)
+    y_obs = d14c_oracle + rng.normal(0.0, sigma_val, size=d14c_oracle.shape)
+    ds = Dataset(
+        [
+            TreeRingSeries(
+                years=years,
+                d14c=y_obs,
+                sigma_d14c=sigma_arr,
+                hemisphere="north",
+                calendar="astronomical_ce",
+                year_convention="explicit_bounds",
+                t_starts=t_a,
+                t_ends=t_b,
+                name="oracle_774_subannual",
+            )
+        ]
+    )
+
+    cbm_init = CarbonBoxModel.effective(K=3)
+    spike_init = MiyakeSpike(t_start=774.55, duration=0.03, fluence=5.5, profile="boxcar")
+    model_init = RadiocarbonModel(cbm_init, SteadyProduction(DEFAULT_Q_STD) + spike_init)
+
+    spec_eff = cbm_fisher_spectrum(
+        lambda c: solver.predict_d14c(c, model_init.production, jnp.asarray(t_a), jnp.asarray(t_b), box_indices=1),
+        cbm_init,
+        jnp.asarray(sigma_arr),
+        prior_cbm_sd=0.5,
+    )
+    assert spec_eff.eigenvalues.shape == (4,) and float(spec_eff.d_eff) > 2.5
+
+    ps = ParameterSpace(
+        model_init,
+        [
+            *cbm_init.param_specs(rate_sd=0.6, tau_sd=0.8),
+            ParamSpec("production.spike.t_start", "identity", 774.55, 0.5),
+            ParamSpec("production.spike.fluence", "exp", math.log(5.5), 0.5),
+        ],
+    )
+    fit_res = fit_map(model_init, ds, ps, cfg=LinearMarginalConfig(offset_mode="none"))
+    assert fit_res.converged
+
+    pred_map = np.asarray(fit_res.model.predict_d14c(ds))
+    raw_chi2_over_n = float(np.mean(((y_obs - pred_map) / sigma_arr) ** 2))
+    assert 0.4 < raw_chi2_over_n < 1.6
+
+    rec_spike = fit_res.model.get("production.spike")
+    assert float(rec_spike.t_start) == pytest.approx(774.42, abs=0.05)
+    assert float(rec_spike.fluence) == pytest.approx(6.8, rel=0.06)
+    assert float(np.max(np.abs(pred_map - d14c_oracle))) < 0.6
+
+    # Calling param_specs() on the fitted MAP CBM keeps nominal prior means (never double-uses data)
+    for sb, sa in zip(cbm_init.param_specs(rate_sd=0.6, tau_sd=0.8), fit_res.model.cbm.param_specs(rate_sd=0.6, tau_sd=0.8)):
+        np.testing.assert_allclose(sb.prior_mean, sa.prior_mean, rtol=0.0, atol=0.0)
+
