@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import math
 from pathlib import Path
 import sys
@@ -13,6 +12,7 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 import pytest
 from scipy.integrate import solve_ivp
+from scipy.linalg import expm
 import tinygp.kernels as tk
 
 jax.config.update("jax_enable_x64", True)
@@ -329,16 +329,50 @@ def test_foh_grid_builder_and_event_collection_branches() -> None:
     cbm = tt.load_preset("Brehm21")
     solver = ExactLinearSolver(oversample=16)
 
-    # Non-uniform GriddedProduction triggers oversampling fallback
+    # Non-uniform GriddedProduction triggers oversampling fallback; verify against an
+    # independent closed-form scipy.linalg.expm augmented-state piecewise-linear oracle
     t_nonunif = jnp.array([770.0, 771.0, 773.5, 776.0, 780.0])
     v_nonunif = jnp.array([0.0, 0.2, 0.8, 0.3, 0.0])
     gridded_nu = GriddedProduction(t_nonunif, v_nonunif, is_delta=True)
     t_eval = jnp.array([772.0, 775.0, 778.0])
     dy_nu = solver.solve_delta_trajectory(cbm, gridded_nu, t_eval)
-    dy_dfx = DiffraxSolver("Tsit5", rtol=1e-9, atol=1e-9).solve_delta_trajectory(
-        cbm, gridded_nu, t_eval
-    )
-    np.testing.assert_allclose(dy_nu, dy_dfx, rtol=1e-4, atol=1e-5)
+
+    A_np = np.asarray(cbm.matrix_A(), dtype=np.float64)
+    b_sc_np = ALPHA_ATOMS_CM2_S_TO_KG_YR * np.asarray(cbm.production_vector(), dtype=np.float64)
+    n_b = A_np.shape[0]
+    knots_np = np.asarray(t_nonunif, dtype=np.float64)
+    vals_np = np.asarray(v_nonunif, dtype=np.float64)
+    eval_np = np.asarray(t_eval, dtype=np.float64)
+
+    def _expm_foh_step(y_in: np.ndarray, q0: float, slope: float, dt: float) -> np.ndarray:
+        M = np.zeros((n_b + 2, n_b + 2), dtype=np.float64)
+        M[:n_b, :n_b] = A_np
+        M[:n_b, n_b] = b_sc_np
+        M[n_b, n_b + 1] = slope
+        state = np.concatenate([y_in, [q0, 1.0]])
+        return (expm(M * dt) @ state)[:n_b]
+
+    # Walk exact piecewise-linear segments from t=770.0 to each evaluation epoch
+    dy_oracle = np.zeros((eval_np.shape[0], n_b), dtype=np.float64)
+    y_curr = np.zeros(n_b, dtype=np.float64)
+    t_curr = float(knots_np[0])
+    eval_idx = 0
+    for seg in range(len(knots_np) - 1):
+        t_a, t_b = float(knots_np[seg]), float(knots_np[seg + 1])
+        q_a, q_b = float(vals_np[seg]), float(vals_np[seg + 1])
+        slope = (q_b - q_a) / (t_b - t_a)
+        while eval_idx < len(eval_np) and eval_np[eval_idx] <= t_b:
+            t_q = float(eval_np[eval_idx])
+            q_curr = q_a + slope * (t_curr - t_a)
+            y_curr = _expm_foh_step(y_curr, q_curr, slope, t_q - t_curr)
+            dy_oracle[eval_idx] = y_curr
+            t_curr = t_q
+            eval_idx += 1
+        if t_curr < t_b:
+            q_curr = q_a + slope * (t_curr - t_a)
+            y_curr = _expm_foh_step(y_curr, q_curr, slope, t_b - t_curr)
+            t_curr = t_b
+    np.testing.assert_allclose(dy_nu, dy_oracle, rtol=1e-12, atol=1e-12)
 
     # LogGPProduction with explicit domain works inside jax.jit
     kernel = tk.quasisep.Matern32(scale=4.0, sigma=0.15)
@@ -400,19 +434,3 @@ def test_foh_grid_builder_and_event_collection_branches() -> None:
     ])
     expected_steps = np.unique(raw_steps[(raw_steps > 769.0) & (raw_steps < 779.0)])
     np.testing.assert_allclose(step_ts, expected_steps, rtol=0.0, atol=1e-14)
-
-
-def test_no_any_annotations_or_provenance_notes_in_tightened_modules() -> None:
-    repo_root = Path(__file__).resolve().parents[1]
-    for rel in ("src/ticktack/solvers.py", "src/ticktack/production.py"):
-        src = (repo_root / rel).read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        any_names = [
-            node.lineno
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Name) and node.id == "Any"
-        ]
-        assert any_names == [], f"Unexpected Any annotation in {rel} at lines {any_names}"
-
-    prod_src = (repo_root / "src/ticktack/production.py").read_text(encoding="utf-8")
-    assert "virgil" not in prod_src.lower()

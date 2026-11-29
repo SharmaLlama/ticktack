@@ -750,7 +750,7 @@ class Dataset(zdx.Base):
         self.series = items
         self.name = str(name)
         try:
-            all_ts, all_te, _ = self.padded_subwindows()
+            all_ts, all_te = self._padded_bounds()
             m_max = int(all_ts.shape[1])
             all_ts_np = np.asarray(all_ts, dtype=np.float64).reshape(-1)
             all_te_np = np.asarray(all_te, dtype=np.float64).reshape(-1)
@@ -765,8 +765,22 @@ class Dataset(zdx.Base):
                 )
             else:
                 self._uniq_subwindows = None
-        except Exception:
+        except (jax.errors.TracerArrayConversionError, jax.errors.ConcretizationTypeError):
             self._uniq_subwindows = None
+
+    def _padded_bounds(self) -> tuple[jax.Array, jax.Array]:
+        """Return ``(all_ts, all_te)`` edge-padded to ``(N_tot, M_max)`` without weights."""
+        if not self.series:
+            empty = jnp.zeros((0, 0), dtype=jnp.float64)
+            return empty, empty
+        m_max = max(int(s.sub_t_starts.shape[1]) for s in self.series)
+        ts_parts, te_parts = [], []
+        for s in self.series:
+            ts_s, te_s = s.sub_t_starts, s.sub_t_ends
+            pad_k = m_max - int(ts_s.shape[1])
+            ts_parts.append(jnp.pad(ts_s, ((0, 0), (0, pad_k)), mode="edge") if pad_k else ts_s)
+            te_parts.append(jnp.pad(te_s, ((0, 0), (0, pad_k)), mode="edge") if pad_k else te_s)
+        return jnp.concatenate(ts_parts, axis=0), jnp.concatenate(te_parts, axis=0)
 
     def padded_subwindows(self) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Return ``(all_ts, all_te, all_w)`` padded to ``(N_tot, M_max)``.
@@ -788,28 +802,17 @@ class Dataset(zdx.Base):
             quadrature weights summing to ``1.0`` per row, with ``0.0`` on
             trailing padded columns.
         """
+        all_ts, all_te = self._padded_bounds()
         if not self.series:
-            empty = jnp.zeros((0, 0), dtype=jnp.float64)
-            return empty, empty, empty
-        m_max = max(int(s.sub_t_starts.shape[1]) for s in self.series)
-        ts_parts, te_parts, w_parts = [], [], []
+            return all_ts, all_te, all_ts
+        m_max = int(all_ts.shape[1])
+        w_parts = []
         for s in self.series:
             n_s, m_s = s.sub_t_starts.shape
             w_s = jnp.broadcast_to(jnp.asarray(s.seasonal_weights.weights, dtype=jnp.float64), (n_s, m_s))
             pad_k = m_max - m_s
-            if pad_k:
-                ts_parts.append(jnp.pad(s.sub_t_starts, ((0, 0), (0, pad_k)), mode="edge"))
-                te_parts.append(jnp.pad(s.sub_t_ends, ((0, 0), (0, pad_k)), mode="edge"))
-                w_parts.append(jnp.pad(w_s, ((0, 0), (0, pad_k))))
-            else:
-                ts_parts.append(s.sub_t_starts)
-                te_parts.append(s.sub_t_ends)
-                w_parts.append(w_s)
-        return (
-            jnp.concatenate(ts_parts, axis=0),
-            jnp.concatenate(te_parts, axis=0),
-            jnp.concatenate(w_parts, axis=0),
-        )
+            w_parts.append(jnp.pad(w_s, ((0, 0), (0, pad_k))) if pad_k else w_s)
+        return all_ts, all_te, jnp.concatenate(w_parts, axis=0)
 
     @property
     def n_series(self) -> int:

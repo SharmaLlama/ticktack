@@ -979,6 +979,16 @@ class AbstractSolver(zdx.Base):
         )
         return y_ss[None, :] + dy
 
+    def _uses_time_varying_masses(self, cbm: CarbonBoxModel) -> bool:
+        """Whether ``predict_d14c`` must integrate instantaneous ``M_c(t)`` dilution."""
+        return False
+
+    def _predict_suess_d14c_windows(
+        self, prob: _ODEProblem, a_flat: jax.Array, b_flat: jax.Array,
+        w_2d: jax.Array | None, suess_params: _SuessParams,
+    ) -> jax.Array:
+        raise NotImplementedError
+
     def predict_d14c(
         self,
         cbm: CarbonBoxModel,
@@ -999,13 +1009,11 @@ class AbstractSolver(zdx.Base):
         """Predict seasonal-window ``Delta14C`` (``permil``) normalized to global ``R_ref``."""
         if relative_to not in ("standard", "ambient"):
             raise ValueError(f"relative_to must be 'standard' or 'ambient'; got {relative_to!r}.")
-        if isinstance(self, _AdaptiveODESolver) and (
-            self.has_time_varying_masses or _cbm_has_nonautonomous_masses(cbm)
-        ):
+        if self._uses_time_varying_masses(cbm):
             a_flat, b_flat, w_2d, _, _ = _flatten_windows(t_starts, t_ends, sub_weights)
             suess_params = _prepare_suess_params(cbm, q_std, alpha_unit, delta_global, relative_to)
             prob = _ODEProblem(cbm, production, q_std, alpha_unit, t0, y0)
-            d14c_win = self._predict_suess_d14c_windows(prob, (a_flat, b_flat, w_2d), suess_params)
+            d14c_win = self._predict_suess_d14c_windows(prob, a_flat, b_flat, w_2d, suess_params)
             return _select_boxes(d14c_win, box_indices) + jnp.asarray(delta_lab, dtype=jnp.float64)
         dy_binned = self.solve_delta_binned(
             cbm,
@@ -1593,7 +1601,6 @@ _ODERHSArgs = tuple[
     CarbonBoxModel, ProductionTerm, jax.Array, jax.Array, jax.Array, jax.Array, ArrayLike
 ]
 _SuessParams = tuple[jax.Array, jax.Array, jax.Array]
-_WindowTriple = tuple[jax.Array, jax.Array, jax.Array | None]
 _StateT = TypeVar("_StateT")
 _ArgsT = TypeVar("_ArgsT")
 _ParamsT = TypeVar("_ParamsT")
@@ -1750,10 +1757,8 @@ class _AdaptiveODESolver(AbstractSolver):
     def has_time_varying_masses(self) -> bool:
         return self.masses_fn is not None or self.matrix_A_fn is not None
 
-    def _predict_suess_d14c_windows(
-        self, prob: _ODEProblem, windows: _WindowTriple, suess_params: _SuessParams
-    ) -> jax.Array:
-        raise NotImplementedError
+    def _uses_time_varying_masses(self, cbm: CarbonBoxModel) -> bool:
+        return self.has_time_varying_masses or _cbm_has_nonautonomous_masses(cbm)
 
 
 class DiffraxSolver(_AdaptiveODESolver):
@@ -1881,9 +1886,9 @@ class DiffraxSolver(_AdaptiveODESolver):
         return _unpack_cumulative_windows(Y_sorted, ivp.inv_order, a_flat, b_flat, w_2d)
 
     def _predict_suess_d14c_windows(
-        self, prob: _ODEProblem, windows: _WindowTriple, suess_params: _SuessParams
+        self, prob: _ODEProblem, a_flat: jax.Array, b_flat: jax.Array,
+        w_2d: jax.Array | None, suess_params: _SuessParams,
     ) -> jax.Array:
-        a_flat, b_flat, w_2d = windows
         all_bounds = jnp.concatenate([a_flat, b_flat])
         ivp = _prepare_ode_ivp(
             prob.cbm, prob.production, all_bounds,
@@ -2086,26 +2091,24 @@ class ModaxSolver(_AdaptiveODESolver):
     ) -> jax.Array:
         a_flat, b_flat, w_2d, _, _ = _flatten_windows(t_starts, t_ends, sub_weights)
         prob = _ODEProblem(cbm, production, q_std, alpha_unit, t0, y0)
-        return self._eval_gl16_trajectory_windows(prob, (a_flat, b_flat, w_2d))
+        _, dy_quad = self._eval_gl16_dy_quad(prob, a_flat, b_flat)
+        return _gl16_reduce_windows(dy_quad, a_flat.shape[0], w_2d)
 
-    def _eval_gl16_trajectory_windows(
-        self,
-        prob: _ODEProblem,
-        windows: _WindowTriple,
-        suess_params: _SuessParams | None = None,
-    ) -> jax.Array:
-        a_flat, b_flat, w_2d = windows
+    def _eval_gl16_dy_quad(
+        self, prob: _ODEProblem, a_flat: jax.Array, b_flat: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
         quad_t = _gl16_window_nodes(a_flat, b_flat)
         dy_quad = self.solve_delta_trajectory(
             prob.cbm, prob.production, quad_t,
             q_std=prob.q_std, alpha_unit=prob.alpha_unit, t0=prob.t0, y0=prob.y0,
         )
-        if suess_params is not None:
-            mt_quad = jax.vmap(lambda ti: self._masses_at(prob.cbm, ti))(quad_t)
-            dy_quad = _suess_instantaneous_d14c(dy_quad, mt_quad, suess_params)
-        return _gl16_reduce_windows(dy_quad, a_flat.shape[0], w_2d)
+        return quad_t, dy_quad
 
     def _predict_suess_d14c_windows(
-        self, prob: _ODEProblem, windows: _WindowTriple, suess_params: _SuessParams
+        self, prob: _ODEProblem, a_flat: jax.Array, b_flat: jax.Array,
+        w_2d: jax.Array | None, suess_params: _SuessParams,
     ) -> jax.Array:
-        return self._eval_gl16_trajectory_windows(prob, windows, suess_params)
+        quad_t, dy_quad = self._eval_gl16_dy_quad(prob, a_flat, b_flat)
+        mt_quad = jax.vmap(lambda ti: self._masses_at(prob.cbm, ti))(quad_t)
+        inst_d14c = _suess_instantaneous_d14c(dy_quad, mt_quad, suess_params)
+        return _gl16_reduce_windows(inst_d14c, a_flat.shape[0], w_2d)
