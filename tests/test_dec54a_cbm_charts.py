@@ -1518,8 +1518,8 @@ def test_topology_mammillary_one_box_and_effective_chart_invariants() -> None:
 
         # Prior centring: center="nominal" retains pre-fit constructor values after .set(), while center="current" tracks current leaves
         shifted = cbm_e.set("log_k_strat_to_trop", jnp.asarray(-0.22, dtype=jnp.float64))
-        sp_nom = shifted.param_specs(rate_sd=0.35, tau_sd=0.55, center="nominal")
-        sp_cur = shifted.param_specs(rate_sd=0.35, tau_sd=0.55, center="current")
+        sp_nom = shifted.param_specs(prior_sd=0.35, tau_sd=0.55, center="nominal")
+        sp_cur = shifted.param_specs(prior_sd=0.35, tau_sd=0.55, center="current")
         assert float(sp_nom[0].prior_mean) == pytest.approx(-0.61, rel=1e-14)
         assert float(sp_cur[0].prior_mean) == pytest.approx(-0.22, rel=1e-14)
         def_shifted = CarbonBoxModel.effective(K=K).set(
@@ -1552,26 +1552,30 @@ def test_topology_mammillary_one_box_and_effective_chart_invariants() -> None:
             if K > 2
             else cbm_e.set("log_k_trop_to_strat", jnp.asarray(4.0, dtype=jnp.float64))
         )
+        with pytest.warns(UserWarning, match="feasibility barrier"):
+            _ = barrier_m.reference_specific_activity(q_std=1.81)
         for test_m in (cbm_e, barrier_m):
             g_ad = eqx.filter_grad(_obj_eff)(test_m)
             dyn, stat = eqx.partition(test_m, eqx.is_inexact_array)
             lvs, tdef = jax.tree_util.tree_flatten(dyn)
             glvs = jax.tree_util.tree_leaves(eqx.filter(g_ad, eqx.is_inexact_array))
             eps = 1e-6
-            for idx, (lv, ga) in enumerate(zip(lvs, glvs)):
-                fl = np.asarray(lv, dtype=np.float64).reshape(-1)
-                fd = np.empty_like(fl)
-                for j in range(fl.size):
-                    vp, vm = fl.copy(), fl.copy()
-                    vp[j] += eps
-                    vm[j] -= eps
-                    lp, lm = list(lvs), list(lvs)
-                    lp[idx] = jnp.asarray(vp.reshape(lv.shape), dtype=jnp.float64)
-                    lm[idx] = jnp.asarray(vm.reshape(lv.shape), dtype=jnp.float64)
-                    fp = float(_obj_eff(eqx.combine(tdef.unflatten(lp), stat)))
-                    fm = float(_obj_eff(eqx.combine(tdef.unflatten(lm), stat)))
-                    fd[j] = (fp - fm) / (2.0 * eps)
-                np.testing.assert_allclose(np.asarray(ga).reshape(-1), fd, rtol=1e-5, atol=1e-6)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                for idx, (lv, ga) in enumerate(zip(lvs, glvs)):
+                    fl = np.asarray(lv, dtype=np.float64).reshape(-1)
+                    fd = np.empty_like(fl)
+                    for j in range(fl.size):
+                        vp, vm = fl.copy(), fl.copy()
+                        vp[j] += eps
+                        vm[j] -= eps
+                        lp, lm = list(lvs), list(lvs)
+                        lp[idx] = jnp.asarray(vp.reshape(lv.shape), dtype=jnp.float64)
+                        lm[idx] = jnp.asarray(vm.reshape(lv.shape), dtype=jnp.float64)
+                        fp = float(_obj_eff(eqx.combine(tdef.unflatten(lp), stat)))
+                        fm = float(_obj_eff(eqx.combine(tdef.unflatten(lm), stat)))
+                        fd[j] = (fp - fm) / (2.0 * eps)
+                    np.testing.assert_allclose(np.asarray(ga).reshape(-1), fd, rtol=1e-5, atol=1e-6)
 
 
 def test_universal_subspace_chart_partition_projection_and_linearized_dct() -> None:
@@ -1832,7 +1836,7 @@ def test_effective_chart_scipy_expm_oracle_subseasonal_spike_recovery() -> None:
     ps = ParameterSpace(
         model_init,
         [
-            *cbm_init.param_specs(rate_sd=0.6, tau_sd=0.8),
+            *cbm_init.param_specs(prior_sd=0.6, tau_sd=0.8),
             ParamSpec("production.spike.t_start", "identity", 774.55, 0.5),
             ParamSpec("production.spike.fluence", "exp", math.log(5.5), 0.5),
         ],
@@ -1850,7 +1854,7 @@ def test_effective_chart_scipy_expm_oracle_subseasonal_spike_recovery() -> None:
     assert float(np.max(np.abs(pred_map - d14c_oracle))) < 0.6
 
     # Calling param_specs() on the fitted MAP CBM keeps nominal prior means (never double-uses data)
-    for sb, sa in zip(cbm_init.param_specs(rate_sd=0.6, tau_sd=0.8), fit_res.model.cbm.param_specs(rate_sd=0.6, tau_sd=0.8)):
+    for sb, sa in zip(cbm_init.param_specs(prior_sd=0.6, tau_sd=0.8), fit_res.model.cbm.param_specs(prior_sd=0.6, tau_sd=0.8)):
         np.testing.assert_allclose(sb.prior_mean, sa.prior_mean, rtol=0.0, atol=0.0)
 
 
@@ -2332,6 +2336,49 @@ def test_carbon_round5_review_regressions() -> None:
     ]:
         with pytest.raises(ValueError):
             bad_preset_decay()
+
+    # 10. Gate-5 Claude review regressions: feasibility warning on unreachable target_r_ref,
+    #     rejecting target_r_ref with explicit deep_sink_rate, single prior_sd rate keyword,
+    #     named deep_sink_mode, and field-name lookup on SubspaceChart Perron properties.
+    eff_infeas = CarbonBoxModel.effective(K=3, log_k_trop_to_sinks=[-9.5])
+    with pytest.warns(UserWarning, match="feasibility barrier"):
+        r_sat = float(eff_infeas.reference_specific_activity())
+    assert r_sat != pytest.approx(GUTTLER15_R_REF_KG_PER_GTC, rel=1e-2)
+    eff_lo = CarbonBoxModel.effective(K=3, log_k_trop_to_strat=4.0)
+    with pytest.warns(UserWarning, match="feasibility barrier"):
+        r_lo = float(eff_lo.reference_specific_activity())
+    assert r_lo != pytest.approx(GUTTLER15_R_REF_KG_PER_GTC, rel=1e-2)
+    for bad_exp_cal in [
+        lambda: CarbonBoxModel.effective(K=3, deep_sink_rate=0.0, target_r_ref=1.2),
+        lambda: EffectiveCBM(K=3, deep_sink_rate=0.0, target_r_ref=1.2),
+        lambda: EffectiveChart(K=3, deep_sink_rate=0.0).with_calibration(target_r_ref=1.2),
+        lambda: EffectiveChart(K=3, deep_sink_rate=0.02).with_calibration(q_std=2.1),
+    ]:
+        with pytest.raises(ValueError, match="deep_sink_mode"):
+            bad_exp_cal()
+
+    assert EffectiveChart(K=3).deep_sink_mode == "calibrated"
+    assert EffectiveChart(K=3, deep_sink_rate=0.0).deep_sink_mode == "frozen_zero"
+    assert EffectiveChart(K=3, deep_sink_rate=0.02).deep_sink_mode == "explicit"
+    with pytest.raises(TypeError):
+        EffectiveCBM(K=3).param_specs(rate_sd=0.35)  # type: ignore[call-arg]
+
+    from ticktack.cbm import _PerronChart
+
+    class _ReversedPerronChart(_PerronChart):
+        log_total_mass: jax.Array
+        log_rates_free: jax.Array
+
+        def __init__(self, topo: Topology, m_tot: float, rates: ArrayLike):
+            self._init_perron(topo)
+            self.log_total_mass = jnp.asarray(m_tot, dtype=jnp.float64).reshape(())
+            self.log_rates_free = jnp.asarray(rates, dtype=jnp.float64)
+            self._validate_topology(topo)
+
+    rev_p = _ReversedPerronChart(topo_sym, 7.25, [-0.4, -1.1, 0.3, -0.8])
+    sub_rev_p = SubspaceChart(rev_p, np.eye(4, 2))
+    assert sub_rev_p.base_log_total_mass == pytest.approx(7.25, rel=1e-14)
+    np.testing.assert_allclose(sub_rev_p.base_log_rates_free, [-0.4, -1.1, 0.3, -0.8], rtol=1e-14)
 
 
 

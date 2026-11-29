@@ -29,8 +29,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import copy
 import dataclasses
+import itertools
 import math
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, NamedTuple
 import warnings
 
 import equinox as eqx
@@ -40,7 +41,7 @@ from jax.typing import ArrayLike
 import numpy as np
 import zodiax as zdx
 
-from ._utils import _concrete_scalar_f64
+from ._utils import _concrete, _concrete_scalar_f64
 from .constants import (
     ALPHA_ATOMS_CM2_S_TO_KG_YR, DECAY_CAMBRIDGE, DEFAULT_Q_STD,
     GUTTLER15_R_REF_KG_PER_GTC, GUTTLER15_TROP_MASS_GTC)
@@ -80,6 +81,14 @@ def _make_spec(prefix: str, leaf: str, bijector: str, mean: Any, sd: float) -> A
     stripped = str(prefix).strip().rstrip(".")
     path = f"{stripped}.{leaf}" if stripped else leaf
     return ParamSpec(path, bijector, mean, sd)  # type: ignore[arg-type]
+
+
+def _prior_mean(center: str, nominal: Any, current: Any) -> Any:
+    if center not in ("nominal", "current"):
+        raise ValueError(f"center must be 'nominal' or 'current', got {center!r}.")
+    if center == "nominal" and nominal is not None:
+        return nominal if isinstance(nominal, float) else np.asarray(nominal, dtype=np.float64)
+    return current
 
 
 def tarjan_scc(
@@ -183,9 +192,7 @@ def _tie_matrix_from_groups(
                 raise ValueError(f"Edge index {idx} appears in multiple symmetric_edge_groups.")
             covered.add(idx)
         by_anchor[min(g_list)] = g_list
-    cols = [
-        by_anchor[e] if e in by_anchor else [e]
-        for e in range(n_edges) if e not in covered or e in by_anchor]
+    cols = [by_anchor.get(e, [e]) for e in range(n_edges) if e not in covered or e in by_anchor]
     mat = np.zeros((n_edges, len(cols)), dtype=np.float64)
     for col_idx, edge_list in enumerate(cols):
         mat[edge_list, col_idx] = 1.0
@@ -203,9 +210,8 @@ def _build_tie_matrix(
         if arr.ndim != 2 or arr.shape[0] != n_edges or not np.all(np.isfinite(arr)):
             raise ValueError(f"tie_matrix must be finite ({n_edges}, p_free), got {arr.shape}.")
         return tuple(tuple(float(v) for v in row) for row in arr)
-    if symmetric_edge_groups is None:
-        return None
-    return _tie_matrix_from_groups(n_edges, symmetric_edge_groups)
+    return None if symmetric_edge_groups is None else _tie_matrix_from_groups(
+        n_edges, symmetric_edge_groups)
 
 
 def _resolve_topology_hemispheres(
@@ -241,10 +247,9 @@ def _validate_topology_edges(
 def _resolve_topo_indices(
     indices: Sequence[int] | None, names: tuple[str, ...], defaults: frozenset[str], label: str
 ) -> tuple[int, ...]:
-    if indices is None:
-        out = tuple(i for i, b in enumerate(names) if _norm_box_token(b) in defaults)
-    else:
-        out = tuple(int(i) for i in indices)
+    out = (
+        tuple(i for i, b in enumerate(names) if _norm_box_token(b) in defaults)
+        if indices is None else tuple(int(i) for i in indices))
     if not out or any(i < 0 or i >= len(names) for i in out) or len(set(out)) != len(out):
         raise ValueError(f"{label} must be unique and non-empty in [0, {len(names)}), got {out}.")
     return out
@@ -338,13 +343,12 @@ class Topology(eqx.Module):
         matches = [
             idx for idx, (bname, bhemi) in enumerate(zip(self.box_names, self.hemispheres))
             if bname.strip().lower() == t_name
-            and (t_hemi is None or not self.is_hemispheric or t_hemi == "none" or bhemi == t_hemi)
-        ]
+            and (t_hemi in (None, "none") or not self.is_hemispheric or bhemi == t_hemi)]
         if len(matches) == 1:
             return matches[0]
         if not matches:
             raise KeyError(f"No box matching name={name!r}, hemisphere={hemisphere!r}.")
-        raise ValueError(f"Ambiguous box {name!r}; specify hemisphere ('north' or 'south').")
+        raise ValueError(f"Ambiguous box lookup: {name!r}; specify hemisphere ('north'/'south').")
 
     @classmethod
     def from_spec(cls, spec: Any, *, check_scc: bool = True) -> Topology:
@@ -462,11 +466,6 @@ def _require_int(val: Any, name: str) -> int:
     if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
         raise ValueError(f"{name} must be an integer (not bool/float), got {val!r}.")
     return int(val)
-
-
-def _check_center(center: str) -> None:
-    if center not in ("nominal", "current"):
-        raise ValueError(f"center must be 'nominal' or 'current', got {center!r}.")
 
 
 def _is_bool_like(val: Any) -> bool:
@@ -865,12 +864,10 @@ class BalancedChart(_PerronChart):
     def param_specs(
         self, prefix: str = "cbm", *, prior_sd: float | None = None,
         center: Literal["nominal", "current"] = "nominal") -> tuple[Any, ...]:
-        _check_center(center)
+        mean = _prior_mean(center, self._nominal_rates, self.log_rates_free)
         if self.log_rates_free.size == 0:
             return ()
         sd = _require_prior_sd(prior_sd)
-        use_nom = center == "nominal" and self._nominal_rates is not None
-        mean = np.asarray(self._nominal_rates, dtype=np.float64) if use_nom else self.log_rates_free
         return (_make_spec(prefix, "log_rates_free", "identity", mean, sd),)
 
     @classmethod
@@ -982,12 +979,10 @@ class ReversibleChart(CBMChart):
         self, prefix: str = "cbm", *, prior_sd: float | None = None, include_masses: bool = True,
         center: Literal["nominal", "current"] = "nominal") -> tuple[Any, ...]:
         """Return ``ParamSpec`` entries (``include_masses=False`` holds inventories/mass ratios fixed)."""
-        _check_center(center)
-        specs: list[Any] = []
         nm, nf = self._nominal_leaves
-        use_nom = center == "nominal" and nm is not None and nf is not None
-        lm = np.asarray(nm, dtype=np.float64) if use_nom else self.log_masses
-        lf = np.asarray(nf, dtype=np.float64) if use_nom else self.log_sym_fluxes
+        lm = _prior_mean(center, nm, self.log_masses)
+        lf = _prior_mean(center, nf, self.log_sym_fluxes)
+        specs: list[Any] = []
         if include_masses and self.log_masses.size > 0:
             sd_m = _require_prior_sd(prior_sd)
             specs.append(_make_spec(prefix, "log_masses", "identity", lm, sd_m))
@@ -1068,12 +1063,10 @@ class OpenChart(_PerronChart):
     def param_specs(
         self, prefix: str = "cbm", *, prior_sd: float | None = None, sink_sd: float | None = None,
         center: Literal["nominal", "current"] = "nominal") -> tuple[Any, ...]:
-        _check_center(center)
-        specs: list[Any] = []
         nr, ns = self._nominal_leaves
-        use_nom = center == "nominal" and nr is not None and ns is not None
-        lr = np.asarray(nr, dtype=np.float64) if use_nom else self.log_rates_free
-        ls = np.asarray(ns, dtype=np.float64) if use_nom else self.log_sink_rates
+        lr = _prior_mean(center, nr, self.log_rates_free)
+        ls = _prior_mean(center, ns, self.log_sink_rates)
+        specs: list[Any] = []
         if self.log_rates_free.size > 0:
             sd_r = _require_prior_sd(prior_sd)
             specs.append(_make_spec(prefix, "log_rates_free", "identity", lr, sd_r))
@@ -1094,10 +1087,9 @@ class OpenChart(_PerronChart):
         if isinstance(s_jax, jax.core.Tracer):
             raise ValueError("OpenChart.from_masses_and_fluxes() requires concrete sink_rates.")
         s_np = np.asarray(s_jax, dtype=np.float64)
-        if open_box_indices is None:
-            open_idx = tuple(int(i) for i in np.flatnonzero(s_np > 0.0))
-        else:
-            open_idx = tuple(int(i) for i in open_box_indices)
+        open_idx = (
+            tuple(int(i) for i in np.flatnonzero(s_np > 0.0))
+            if open_box_indices is None else tuple(int(i) for i in open_box_indices))
         _validate_open_indices(open_idx, topology.n_boxes)
         if np.any(s_np[list(open_idx)] <= 0.0):
             raise ValueError("sink_rates must be strictly positive (> 0) on all open_box_indices.")
@@ -1114,19 +1106,39 @@ class OpenChart(_PerronChart):
             symmetric_edge_groups=symmetric_edge_groups)
 
 
-def _nominal_effective_leaves(
-    n_sinks: int, trop_mass: float) -> tuple[float, float, np.ndarray, np.ndarray]:
+# Güttler et al. (2015) nominal atmosphere/sink scales and smooth barrier widths for EffectiveChart
+_EFF_NOM_STRAT_FLUX_GTC_YR: float = 45.0
+_EFF_NOM_STRAT_MASS_GTC: float = 88.5
+_EFF_NOM_SINK_UPTAKE_GTC_YR: float = 180.0
+_EFF_NOM_SINK_WEIGHT_MIN: float = 0.35
+_EFF_NOM_TAU0_YR: float = 8.0
+_EFF_NOM_TAU_RATIO: float = 5.5
+_EFF_BARRIER_LO_FRAC: float = 1e-6
+_EFF_BARRIER_HI_FRAC: float = 1e-3
+_EFF_BARRIER_HI_CAP: float = 0.999
+DeepSinkMode = Literal["calibrated", "frozen_zero", "explicit"]
+
+
+class _EffectiveNominals(NamedTuple):
+    k_strat_to_trop: float
+    k_trop_to_strat: float
+    k_trop_to_sinks: tuple[float, ...]
+    sink_tau_params: tuple[float, ...]
+    log_deep_sink_rate: float | None = None
+
+
+def _nominal_effective_leaves(n_sinks: int, trop_mass: float) -> _EffectiveNominals:
     """Compute canonical ``Guttler15``-inspired nominal prior means for ``EffectiveChart``."""
-    nom_k01 = math.log(45.0 / 88.5)
-    nom_k10 = math.log(45.0 / float(trop_mass))
+    nom_k01 = math.log(_EFF_NOM_STRAT_FLUX_GTC_YR / _EFF_NOM_STRAT_MASS_GTC)
+    nom_k10 = math.log(_EFF_NOM_STRAT_FLUX_GTC_YR / float(trop_mass))
     if n_sinks == 0:
-        empty = np.zeros((0,), dtype=np.float64)
-        return nom_k01, nom_k10, empty, empty
-    w = np.geomspace(1.0, 0.35, n_sinks)
-    nom_kup = np.log((180.0 * (w / np.sum(w))) / float(trop_mass))
-    log_taus = math.log(8.0) + np.arange(n_sinks) * math.log(5.5)
+        return _EffectiveNominals(nom_k01, nom_k10, (), ())
+    w = np.geomspace(1.0, _EFF_NOM_SINK_WEIGHT_MIN, n_sinks)
+    kup = np.log((_EFF_NOM_SINK_UPTAKE_GTC_YR * (w / np.sum(w))) / float(trop_mass))
+    log_taus = math.log(_EFF_NOM_TAU0_YR) + np.arange(n_sinks) * math.log(_EFF_NOM_TAU_RATIO)
     incs = [float(d) if d > 20.0 else math.log(math.expm1(float(d))) for d in np.diff(log_taus)]
-    return nom_k01, nom_k10, nom_kup, np.array([log_taus[0], *incs], dtype=np.float64)
+    return _EffectiveNominals(
+        nom_k01, nom_k10, tuple(float(x) for x in kup), (float(log_taus[0]), *incs))
 
 
 def _cal_val(val: float | None, cur: float, name: str) -> float:
@@ -1141,16 +1153,15 @@ def _snap_nom(arr: jax.Array, fallback: Any = None) -> Any:
 
 
 def _resolve_deep_sink_init(
-    deep_sink_rate: ArrayLike | None) -> tuple[bool, bool, jax.Array | None, float | None]:
+    deep_sink_rate: ArrayLike | None) -> tuple[DeepSinkMode, jax.Array | None]:
     if deep_sink_rate is None:
-        return True, False, None, None
+        return "calibrated", None
     ds_v = _concrete_scalar_f64(deep_sink_rate, "deep_sink_rate", owner="EffectiveChart")
     if ds_v < 0.0:
         raise ValueError(f"deep_sink_rate must be finite and >= 0, got {ds_v!r}.")
     if ds_v == 0.0:
-        return False, True, None, None
-    log_ds = math.log(ds_v)
-    return False, False, jnp.asarray(log_ds, dtype=jnp.float64), log_ds
+        return "frozen_zero", None
+    return "explicit", jnp.asarray(math.log(ds_v), dtype=jnp.float64)
 
 
 class EffectiveChart(CBMChart):
@@ -1172,8 +1183,10 @@ class EffectiveChart(CBMChart):
     trop_mass : float, optional
         Fixed tropospheric ``12C`` inventory in ``GtC`` (default ``GUTTLER15_TROP_MASS_GTC``).
     deep_sink_rate : ArrayLike, optional
-        Explicit non-negative deep-sink rate in ``yr^-1`` (positive values stored in unconstrained
-        log space as ``log_deep_sink_rate``; ``0.0`` freezes a closed zero sink; ``None`` calibrates).
+        Explicit non-negative deep-sink rate in ``yr^-1``. Passing ``0.0`` (frozen closed sink) or
+        ``> 0`` (stored in unconstrained log space as ``log_deep_sink_rate``) fixes the sink rate
+        directly without calibrating to ``target_r_ref``; ``None`` (default) calibrates to
+        ``target_r_ref`` (emitting a ``UserWarning`` on concrete infeasible targets).
     """
 
     is_detailed_balance: ClassVar[bool] = True
@@ -1185,13 +1198,12 @@ class EffectiveChart(CBMChart):
     K: int = eqx.field(static=True)
     eta_strat: float = eqx.field(static=True)
     trop_mass: float = eqx.field(static=True)
-    calibrate_deep_sink: bool = eqx.field(static=True)
-    _zero_deep_sink: bool = eqx.field(static=True)
+    deep_sink_mode: DeepSinkMode = eqx.field(static=True)
     target_r_ref: float = eqx.field(static=True)
     q_std_cal: float = eqx.field(static=True)
     alpha_unit_cal: float = eqx.field(static=True)
     prod_weights: tuple[float, ...] = eqx.field(static=True)
-    _nominal_leaves: tuple[Any, ...] = eqx.field(static=True)
+    _nominals: _EffectiveNominals = eqx.field(static=True)
 
     def __init__(
         self, K: int = 3, *, log_k_strat_to_trop: ArrayLike | None = None,
@@ -1205,47 +1217,52 @@ class EffectiveChart(CBMChart):
         if not (0.0 < eta_f < 1.0):
             raise ValueError(f"eta_strat must lie strictly in (0, 1), got {eta_strat!r}.")
         m_trop_f = _require_pos_scalar(trop_mass, "trop_mass", owner="EffectiveChart")
-        nom_k01, nom_k10, nom_kup, nom_tau = _nominal_effective_leaves(k_int - 2, m_trop_f)
+        nom = _nominal_effective_leaves(k_int - 2, m_trop_f)
 
-        self.K = k_int
-        self.eta_strat = eta_f
-        self.trop_mass = m_trop_f
+        self.K, self.eta_strat, self.trop_mass = k_int, eta_f, m_trop_f
         self.target_r_ref = float(GUTTLER15_R_REF_KG_PER_GTC)
         self.q_std_cal = float(DEFAULT_Q_STD)
         self.alpha_unit_cal = float(ALPHA_ATOMS_CM2_S_TO_KG_YR)
         self.prod_weights = (eta_f, 1.0 - eta_f)
-        k01_in = nom_k01 if log_k_strat_to_trop is None else log_k_strat_to_trop
-        k10_in = nom_k10 if log_k_trop_to_strat is None else log_k_trop_to_strat
-        kup_in = nom_kup if log_k_trop_to_sinks is None else log_k_trop_to_sinks
-        tau_in = nom_tau if sink_tau_params is None else sink_tau_params
+        k01_in = nom.k_strat_to_trop if log_k_strat_to_trop is None else log_k_strat_to_trop
+        k10_in = nom.k_trop_to_strat if log_k_trop_to_strat is None else log_k_trop_to_strat
+        kup_in = nom.k_trop_to_sinks if log_k_trop_to_sinks is None else log_k_trop_to_sinks
+        tau_in = nom.sink_tau_params if sink_tau_params is None else sink_tau_params
         self.log_k_strat_to_trop = _f64(k01_in, "log_k_strat_to_trop").reshape(())
         self.log_k_trop_to_strat = _f64(k10_in, "log_k_trop_to_strat").reshape(())
         self.log_k_trop_to_sinks = _f64(kup_in, "log_k_trop_to_sinks")
         self.sink_tau_params = _f64(tau_in, "sink_tau_params")
-        cal, z_ds, log_ds, nom_ds = _resolve_deep_sink_init(deep_sink_rate)
-        self.calibrate_deep_sink = cal
-        self._zero_deep_sink = z_ds
-        self.log_deep_sink_rate = log_ds
+        self.deep_sink_mode, self.log_deep_sink_rate = _resolve_deep_sink_init(deep_sink_rate)
         self._validate_leaves()
-        self._nominal_leaves = (
-            _snap_nom(self.log_k_strat_to_trop, nom_k01),
-            _snap_nom(self.log_k_trop_to_strat, nom_k10),
-            _snap_nom(self.log_k_trop_to_sinks, nom_kup),
-            _snap_nom(self.sink_tau_params, nom_tau), nom_ds)
+        nom_ds = None if self.log_deep_sink_rate is None else _snap_nom(self.log_deep_sink_rate)
+        self._nominals = _EffectiveNominals(
+            _snap_nom(self.log_k_strat_to_trop, nom.k_strat_to_trop),
+            _snap_nom(self.log_k_trop_to_strat, nom.k_trop_to_strat),
+            _snap_nom(self.log_k_trop_to_sinks, nom.k_trop_to_sinks),
+            _snap_nom(self.sink_tau_params, nom.sink_tau_params), nom_ds)
+
+    @property
+    def calibrate_deep_sink(self) -> bool:
+        return self.deep_sink_mode == "calibrated"
 
     def with_calibration(
         self, *, target_r_ref: float | None = None, q_std: float | None = None,
         alpha_unit: float | None = None) -> EffectiveChart:
         """Return a copy of ``self`` with updated positive finite ``R_ref`` calibration constants."""
+        if (target_r_ref, q_std, alpha_unit) == (None, None, None):
+            return self
+        if not self.calibrate_deep_sink:
+            raise ValueError(
+                f"Cannot set R_ref calibration when deep_sink_mode={self.deep_sink_mode!r}; "
+                "omit deep_sink_rate to calibrate.")
         r_v = _cal_val(target_r_ref, self.target_r_ref, "target_r_ref")
         q_v = _cal_val(q_std, self.q_std_cal, "q_std")
         a_v = _cal_val(alpha_unit, self.alpha_unit_cal, "alpha_unit")
         if (r_v, q_v, a_v) == (self.target_r_ref, self.q_std_cal, self.alpha_unit_cal):
             return self
         out = copy.copy(self)
-        object.__setattr__(out, "target_r_ref", r_v)
-        object.__setattr__(out, "q_std_cal", q_v)
-        object.__setattr__(out, "alpha_unit_cal", a_v)
+        for k, v in (("target_r_ref", r_v), ("q_std_cal", q_v), ("alpha_unit_cal", a_v)):
+            object.__setattr__(out, k, v)
         return out
 
     def _validate_leaves(self) -> None:
@@ -1255,19 +1272,17 @@ class EffectiveChart(CBMChart):
             raise ValueError("log_k_strat_to_trop and log_k_trop_to_strat must be scalar ().")
         if np.shape(self.log_k_trop_to_sinks) != (n_s,) or np.shape(self.sink_tau_params) != (n_s,):
             raise ValueError(f"log_k_trop_to_sinks and sink_tau_params must have shape ({n_s},).")
-        if (self.calibrate_deep_sink or self._zero_deep_sink) != (self.log_deep_sink_rate is None):
-            raise ValueError(
-                "log_deep_sink_rate must be None iff calibrate_deep_sink or _zero_deep_sink.")
+        if (self.deep_sink_mode == "explicit") != (self.log_deep_sink_rate is not None):
+            raise ValueError("log_deep_sink_rate requires deep_sink_mode == 'explicit'.")
         if self.log_deep_sink_rate is not None and np.shape(self.log_deep_sink_rate) != ():
             raise ValueError("log_deep_sink_rate must have scalar shape ().")
 
     def _validate_topology(self, topology: Topology) -> None:
         super()._validate_topology(topology)
         exp = Topology.mammillary(self.K)
-        got = (
-            topology.n_boxes, topology.edges_src, topology.edges_dst,
-            topology.prod_box_indices, topology.trop_box_indices)
-        if got != (self.K, exp.edges_src, exp.edges_dst, (0, 1), (1,)):
+        got = (topology.n_boxes, topology.edges_src, topology.edges_dst)
+        if got != (self.K, exp.edges_src, exp.edges_dst) or (
+            topology.prod_box_indices, topology.trop_box_indices) != ((0, 1), (1,)):
             raise ValueError(f"EffectiveChart(K={self.K}) requires Topology.mammillary({self.K}).")
 
     @property
@@ -1304,63 +1319,67 @@ class EffectiveChart(CBMChart):
 
     def _calibrate_deep_sink(self, decay_rate: float) -> jax.Array:
         lam = jnp.asarray(decay_rate, dtype=jnp.float64)
-        k01 = jnp.exp(self.log_k_strat_to_trop)
-        k10 = jnp.exp(self.log_k_trop_to_strat)
+        k01, k10 = jnp.exp(self.log_k_strat_to_trop), jnp.exp(self.log_k_trop_to_strat)
         rhs_top = (1.0 - self.eta_strat) + self.eta_strat * k01 / (lam + k01)
-        cal_q = self.alpha_unit_cal * self.q_std_cal
-        target_denom = rhs_top * cal_q / (self.trop_mass * self.target_r_ref)
+        target_denom = rhs_top * (self.alpha_unit_cal * self.q_std_cal) / (
+            self.trop_mass * self.target_r_ref)
         strat_term = lam * k10 / (lam + k01)
-        # Smooth C^infty lower positivity barrier (k_deep >= 0) floored at 1e-6 * DECAY_CAMBRIDGE
-        # so both radioactive and stable-tracer (decay_rate == 0) calibrations stay finite.
-        eps_lo = jnp.maximum(1e-6 * lam, 1e-6 * DECAY_CAMBRIDGE)
+        # Smooth C^infty lower positivity barrier (k_deep >= 0) floored at DECAY_CAMBRIDGE scale
+        eps_lo = _EFF_BARRIER_LO_FRAC * jnp.maximum(lam, DECAY_CAMBRIDGE)
         if self.K == 2:
-            return eps_lo * jax.nn.softplus((target_denom - lam - strat_term) / eps_lo)
-        k_up_all = jnp.exp(self.log_k_trop_to_sinks)
-        inv_taus = jnp.exp(-self.log_sink_timescales())
-        other_sinks = jnp.sum(k_up_all[:-1] * lam / (lam + inv_taus[:-1])) if self.K > 3 else 0.0
-        needed_last = target_denom - lam - strat_term - other_sinks
-        k_up = k_up_all[-1]
-        # Smooth C^infty upper saturation barrier keeping eff_needed < k_up without pole crossing
-        # (matches k_up - needed_last to machine precision for needed_last <= 0.95 * k_up).
-        eps_hi = 1e-3 * k_up
-        den = eps_hi + eps_hi * jax.nn.softplus((0.999 * k_up - needed_last) / eps_hi)
-        raw_k = ((k_up - den) * (lam + inv_taus[-1]) - k_up * lam) / den
+            raw_k = target_denom - lam - strat_term
+            infeas = (c_rk := _concrete(raw_k)) is not None and float(c_rk) <= 0.0
+        else:
+            k_up_all = jnp.exp(self.log_k_trop_to_sinks)
+            inv_taus = jnp.exp(-self.log_sink_timescales())
+            other = jnp.sum(k_up_all[:-1] * lam / (lam + inv_taus[:-1])) if self.K > 3 else 0.0
+            needed_last = target_denom - lam - strat_term - other
+            k_up = k_up_all[-1]
+            # Smooth C^infty upper saturation barrier keeping eff_needed < k_up without pole
+            eps_hi = _EFF_BARRIER_HI_FRAC * k_up
+            den = eps_hi + eps_hi * jax.nn.softplus(
+                (_EFF_BARRIER_HI_CAP * k_up - needed_last) / eps_hi)
+            raw_k = ((k_up - den) * (lam + inv_taus[-1]) - k_up * lam) / den
+            c_nl, c_ku, c_rk = _concrete(needed_last), _concrete(k_up), _concrete(raw_k)
+            infeas = c_nl is not None and c_ku is not None and c_rk is not None and (
+                float(c_nl) >= _EFF_BARRIER_HI_CAP * float(c_ku) or float(c_rk) <= 0.0)
+        if infeas:
+            warnings.warn(
+                f"EffectiveChart(K={self.K}) deep-sink calibration hit feasibility barrier for "
+                f"target_r_ref={self.target_r_ref:.4f} kg/GtC; reference_specific_activity() will "
+                "deviate from target_r_ref (increase sink uptake rate or adjust target_r_ref).",
+                UserWarning, stacklevel=3)
         return eps_lo * jax.nn.softplus(raw_k / eps_lo)
 
     def sink_rates(self, topology: Topology, decay_rate: float = DECAY_CAMBRIDGE) -> jax.Array:
         out = jnp.zeros((topology.n_boxes,), dtype=jnp.float64)
         if self.calibrate_deep_sink:
             return out.at[-1].set(self._calibrate_deep_sink(decay_rate))
-        if self._zero_deep_sink or self.log_deep_sink_rate is None:
+        if self.deep_sink_mode == "frozen_zero" or self.log_deep_sink_rate is None:
             return out
         return out.at[-1].set(jnp.exp(jnp.asarray(self.log_deep_sink_rate, dtype=jnp.float64)))
 
     def param_specs(
-        self, prefix: str = "cbm", *, prior_sd: float | None = None, rate_sd: float | None = None,
+        self, prefix: str = "cbm", *, prior_sd: float | None = None,
         tau_sd: float | None = None, sink_sd: float | None = None,
         center: Literal["nominal", "current"] = "nominal") -> tuple[Any, ...]:
         """Return ``ParamSpec`` entries (``center='nominal'`` retains pre-fit constructor values)."""
-        _check_center(center)
-        sd_r = _require_prior_sd(prior_sd if rate_sd is None else rate_sd, "prior_sd (or rate_sd)")
-        if center == "nominal":
-            m_k01, m_k10, nk, nt, n_ds = self._nominal_leaves
-            m_kup, m_tau = np.asarray(nk, dtype=np.float64), np.asarray(nt, dtype=np.float64)
-        else:
-            m_k01, m_k10 = self.log_k_strat_to_trop, self.log_k_trop_to_strat
-            m_kup, m_tau, n_ds = self.log_k_trop_to_sinks, self.sink_tau_params, None
+        sd_r, nom = _require_prior_sd(prior_sd, "prior_sd"), self._nominals
+        m_k01 = _prior_mean(center, nom.k_strat_to_trop, self.log_k_strat_to_trop)
+        m_k10 = _prior_mean(center, nom.k_trop_to_strat, self.log_k_trop_to_strat)
         specs: list[Any] = [
             _make_spec(prefix, "log_k_strat_to_trop", "identity", m_k01, sd_r),
-            _make_spec(prefix, "log_k_trop_to_strat", "identity", m_k10, sd_r),
-        ]
+            _make_spec(prefix, "log_k_trop_to_strat", "identity", m_k10, sd_r)]
         if self.K > 2:
             sd_t = _require_prior_sd(prior_sd if tau_sd is None else tau_sd, "prior_sd (or tau_sd)")
+            m_kup = _prior_mean(center, nom.k_trop_to_sinks, self.log_k_trop_to_sinks)
+            m_tau = _prior_mean(center, nom.sink_tau_params, self.sink_tau_params)
             specs.append(_make_spec(prefix, "log_k_trop_to_sinks", "identity", m_kup, sd_r))
             specs.append(_make_spec(prefix, "sink_tau_params", "identity", m_tau, sd_t))
-        if self._zero_deep_sink and sink_sd is not None:
+        if self.deep_sink_mode == "frozen_zero" and sink_sd is not None:
             raise ValueError("deep_sink_rate=0.0 is frozen; pass deep_sink_rate > 0 for sink_sd.")
         if self.log_deep_sink_rate is not None:
-            use_nom = center == "nominal" and n_ds is not None
-            m_ds: Any = n_ds if use_nom else self.log_deep_sink_rate
+            m_ds = _prior_mean(center, nom.log_deep_sink_rate, self.log_deep_sink_rate)
             raw_s = prior_sd if sink_sd is None else sink_sd
             sd_s = _require_prior_sd(raw_s, "prior_sd (or sink_sd)")
             specs.append(_make_spec(prefix, "log_deep_sink_rate", "identity", m_ds, sd_s))
@@ -1425,16 +1444,12 @@ class SubspaceChart(CBMChart):
             raise ValueError(f"basis shape {basis_arr.shape} != ({len(act_idx)}, n_modes).")
         m_modes = int(basis_arr.shape[1])
         self.n_modes = m_modes
-        self.alpha = (
-            jnp.zeros((m_modes,), dtype=jnp.float64)
-            if alpha is None else jnp.asarray(alpha, dtype=jnp.float64))
+        self.alpha = jnp.zeros((m_modes,), jnp.float64) if alpha is None else _f64(alpha, "alpha")
         self.theta_0 = tuple(float(v) for v in full_arr[list(act_idx)])
         self.basis_rows = tuple(tuple(float(v) for v in row) for row in basis_arr)
         self._full_theta_0 = tuple(float(v) for v in full_arr)
-        self._active_indices = act_idx
-        self._leaf_shapes = leaf_shapes
-        self._treedef = treedef
-        self._static_chart = static_chart
+        self._active_indices, self._leaf_shapes = act_idx, leaf_shapes
+        self._treedef, self._static_chart = treedef, static_chart
         self._validate_leaves()
 
     def _validate_leaves(self) -> None:
@@ -1451,10 +1466,15 @@ class SubspaceChart(CBMChart):
         b_mat = np.asarray(self.basis_rows).reshape(len(self._active_indices), self.n_modes)
         return SubspaceChart(cal_base, b_mat, alpha=self.alpha)
 
-    def _require_perron_base(self) -> _PerronChart:
-        if isinstance(self._static_chart, _PerronChart):
-            return self._static_chart
-        raise AttributeError(f"{type(self._static_chart).__name__} is not a Perron chart.")
+    def _unflatten_base(self, flat: Any) -> CBMChart:
+        offs = [0, *itertools.accumulate(math.prod(s) for s in self._leaf_shapes)]
+        lvs = [flat[a:b].reshape(s) for a, b, s in zip(offs, offs[1:], self._leaf_shapes)]
+        return eqx.combine(jax.tree_util.tree_unflatten(self._treedef, lvs), self._static_chart)
+
+    def _anchor_perron(self) -> Any:
+        if not isinstance(self._static_chart, _PerronChart):
+            raise AttributeError(f"{type(self._static_chart).__name__} is not a Perron chart.")
+        return self._unflatten_base(np.asarray(self._full_theta_0, dtype=np.float64))
 
     @property
     def is_detailed_balance(self) -> bool:  # type: ignore[override]
@@ -1470,19 +1490,14 @@ class SubspaceChart(CBMChart):
 
     @property
     def base_log_rates_free(self) -> tuple[float, ...]:
-        self._require_perron_base()
-        return self._full_theta_0[: math.prod(self._leaf_shapes[0])]
+        return tuple(float(v) for v in self._anchor_perron().log_rates_free)
 
     @property
     def base_log_total_mass(self) -> float:
-        base = self._require_perron_base()
-        if len(self._leaf_shapes) >= 2 and self._leaf_shapes[1] == ():
-            return float(self._full_theta_0[math.prod(self._leaf_shapes[0])])
-        return float(base.log_total_mass)  # type: ignore[attr-defined]
+        return float(self._anchor_perron().log_total_mass)
 
     def with_alpha(self, alpha: ArrayLike) -> SubspaceChart:
-        alpha_arr = jnp.asarray(alpha, dtype=jnp.float64)
-        out = eqx.tree_at(lambda c: c.alpha, self, alpha_arr)
+        out = eqx.tree_at(lambda c: c.alpha, self, _f64(alpha, "alpha"))
         out._validate_leaves()
         return out
 
@@ -1494,17 +1509,10 @@ class SubspaceChart(CBMChart):
                 len(self._active_indices), self.n_modes)
             theta_act = theta_act + b_mat @ jnp.asarray(self.alpha, dtype=jnp.float64)
         if len(self._active_indices) == len(self._full_theta_0):
-            theta_full = theta_act
-        else:
-            act_i = np.asarray(self._active_indices, dtype=np.int64)
-            theta_full = jnp.asarray(self._full_theta_0, dtype=jnp.float64).at[act_i].set(theta_act)
-        rebuilt: list[jax.Array] = []
-        offset = 0
-        for shape in self._leaf_shapes:
-            sz = math.prod(shape)
-            rebuilt.append(theta_full[offset : offset + sz].reshape(shape))
-            offset += sz
-        return eqx.combine(jax.tree_util.tree_unflatten(self._treedef, rebuilt), self._static_chart)
+            return self._unflatten_base(theta_act)
+        act_i = np.asarray(self._active_indices, dtype=np.int64)
+        full = jnp.asarray(self._full_theta_0, dtype=jnp.float64).at[act_i].set(theta_act)
+        return self._unflatten_base(full)
 
     def _validate_topology(self, topology: Topology) -> None:
         self._validate_leaves()
@@ -1780,9 +1788,7 @@ class CarbonBoxModel(_ValidatedCBMBase):
             raise TypeError(f"chart must be a CBMChart, got {type(chart).__name__}.")
         decay_val = _require_decay_rate(decay_rate)
         chart._validate_topology(topology)
-        self.topology = topology
-        self.chart = chart
-        self.decay_rate = decay_val
+        self.topology, self.chart, self.decay_rate = topology, chart, decay_val
 
     def set(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
         """Update model or chart leaves via ``zodiax``, casting numeric leaves to ``float64`` JAX arrays."""
@@ -1801,7 +1807,6 @@ class CarbonBoxModel(_ValidatedCBMBase):
                 k == "chart" or (isinstance(k, (list, tuple)) and "chart" in k) for k in roots)
             if isinstance(self.chart, CBMChart) and not chart_replaced:
                 _check_chart_leaf_shapes(self.chart, coerced)
-            coerced._validate_leaves()
             coerced._validate_topology(updated.topology)
             exp_cls = updated._expected_chart_cls
             if exp_cls is not None and not isinstance(coerced, exp_cls):
@@ -1901,6 +1906,11 @@ class CarbonBoxModel(_ValidatedCBMBase):
 
     def flux_matrix(self) -> jax.Array:
         """Steady-state gross ``12C`` flux matrix ``F[src, dst]`` in ``GtC yr^-1``, shape ``(n_boxes, n_boxes)``."""
+        base = self._base_chart()
+        if isinstance(base, ReversibleChart) and self.topology.n_edges > 0:
+            s, d = np.asarray(self.topology.edges_src), np.asarray(self.topology.edges_dst)
+            z = jnp.zeros((self.n_boxes, self.n_boxes), dtype=jnp.float64)
+            return z.at[s, d].set(base.edge_fluxes())
         off_diag = jnp.transpose(self.rate_matrix_K()) * self.reservoir_masses()[:, None]
         return jnp.where(jnp.eye(self.n_boxes, dtype=bool), 0.0, off_diag)
 
@@ -2029,9 +2039,7 @@ class CarbonBoxModel(_ValidatedCBMBase):
             :class:`SubspaceCBM` when projecting ``BalancedChart``, else :class:`CarbonBoxModel`
             wrapping :class:`SubspaceChart` (raises ``ValueError`` on ``FixedChart``).
         """
-        chart = self._require_chart()
-        base = self._base_chart()
-        assert base is not None
+        chart, base = self._require_chart(), self._base_chart()
         if isinstance(base, FixedChart):
             raise ValueError("to_subspace() cannot wrap FixedChart; call .to_balanced() first.")
         sub_chart = SubspaceChart(
@@ -2099,7 +2107,7 @@ class CarbonBoxModel(_ValidatedCBMBase):
             Dot-separated Zodiax path prefix (default ``"cbm"``; ``""`` emits bare leaf names).
         **kwargs : Any
             Chart-specific prior standard deviations in unconstrained log/mode units (``prior_sd``,
-            ``rate_sd``, ``tau_sd``, ``sink_sd``) and options (``include_masses``, ``center``).
+            ``tau_sd``, ``sink_sd``) and options (``include_masses``, ``center``).
 
         Returns
         -------
@@ -2153,7 +2161,9 @@ class CarbonBoxModel(_ValidatedCBMBase):
         decay_rate : float, optional
             Radiocarbon decay constant ``lambda_14`` in ``yr^-1`` (default ``DECAY_CAMBRIDGE``).
         target_r_ref, q_std, alpha_unit : float, optional
-            Optional calibration constants in ``kg GtC^-1``, ``atoms cm^-2 s^-1``, and ``kg yr^-1``.
+            Calibration constants in ``kg GtC^-1``, ``atoms cm^-2 s^-1``, and ``kg yr^-1`` when
+            ``deep_sink_rate`` is ``None`` (passing explicit ``deep_sink_rate`` fixes the sink rate
+            directly without calibrating to ``target_r_ref`` and rejects calibration overrides).
         **chart_kwargs : Any
             Forwarded to :class:`EffectiveChart` (``log_k_*``, ``sink_tau_params``, ``eta_strat``,
             ``trop_mass`` in ``GtC``, and ``deep_sink_rate`` in ``yr^-1``).
@@ -2259,9 +2269,10 @@ class CarbonBoxModel(_ValidatedCBMBase):
         topo = Topology(
             box_names, src_idx.tolist(), dst_idx.tolist(),
             hemispheres=hemispheres, prod_box_indices=p_idx, check_scc=check_scc)
-        flx = F[src_idx, dst_idx]
-        chart = FixedChart(topo, masses, flx, prod_weights=prod_coefficients, sink_rates=sink_rates)
-        return CarbonBoxModel(topo, chart, decay_rate=decay_rate)
+        c = FixedChart(
+            topo, masses, F[src_idx, dst_idx], prod_weights=prod_coefficients,
+            sink_rates=sink_rates)
+        return CarbonBoxModel(topo, c, decay_rate=decay_rate)
 
     @classmethod
     def from_boxes(
@@ -2375,8 +2386,7 @@ class FixedCBM(CarbonBoxModel):
             box_names, masses, flux_matrix, hemispheres=hemispheres,
             prod_coefficients=prod_coefficients, sink_rates=sink_rates,
             decay_rate=decay_rate, check_scc=check_scc)
-        assert m.chart is not None
-        return _wrap_chart(cls, m.topology, m.chart, m.decay_rate)
+        return _wrap_chart(cls, m.topology, m.chart, m.decay_rate)  # type: ignore[arg-type]
 
     @classmethod
     def from_spec(cls, spec: Any, *, decay_rate: float = DECAY_CAMBRIDGE) -> FixedCBM:
@@ -2556,7 +2566,11 @@ class OpenCBM(CarbonBoxModel):
 
 
 class EffectiveCBM(CarbonBoxModel):
-    """Minimal gauge-free ``K``-box mammillary CBM wrapping :class:`EffectiveChart`.
+    """Thin backwards-compatibility subclass wrapper around :meth:`CarbonBoxModel.effective`.
+
+    Per Decision 5.3/5.4, :class:`CarbonBoxModel` (via :meth:`CarbonBoxModel.effective`) is the
+    primary ``ticktack 2.0`` interface; :class:`EffectiveCBM` is retained as a convenience subclass
+    wrapper delegating directly to :class:`Topology` (``mammillary(K)``) and :class:`EffectiveChart`.
 
     Parameters
     ----------
@@ -2564,41 +2578,38 @@ class EffectiveCBM(CarbonBoxModel):
         Total reservoir count ``K >= 2`` (``Stratosphere``, ``Troposphere``, and ``K - 2`` sinks; default ``3``).
     log_k_strat_to_trop, log_k_trop_to_strat : ArrayLike, optional
         Scalar log atmosphere exchange rates in ``ln(yr^-1)``.
-    log_k_trop_to_sinks : ArrayLike, optional
-        Log uptake rates from ``Troposphere`` into the ``K - 2`` sinks in ``ln(yr^-1)``, shape ``(K - 2,)``.
-    sink_tau_params : ArrayLike, optional
-        Ordered timescale parameters mapping via cumulative ``softplus`` to ``ln tau_j`` (``tau_j`` in ``yr``), shape ``(K - 2,)``.
+    log_k_trop_to_sinks, sink_tau_params : ArrayLike, optional
+        Log uptake rates (``ln(yr^-1)``) and ordered timescale parameters, shape ``(K - 2,)``.
     eta_strat : float, optional
         Cosmic-ray stratospheric production fraction in ``(0, 1)`` (default ``0.70``).
     trop_mass : float, optional
         Fixed tropospheric ``12C`` inventory in ``GtC`` (default ``GUTTLER15_TROP_MASS_GTC``).
+    target_r_ref, q_std, alpha_unit : float, optional
+        Optional calibration constants in ``kg GtC^-1``, ``atoms cm^-2 s^-1``, and ``kg yr^-1``.
     deep_sink_rate : ArrayLike, optional
-        Explicit non-negative open deep-sink loss rate in ``yr^-1``; ``None`` (default) calibrates smoothly to ``target_r_ref``.
-    target_r_ref : float, optional
-        Target global tropospheric specific activity ``R_ref`` in ``kg GtC^-1`` (default ``GUTTLER15_R_REF_KG_PER_GTC``).
+        Explicit non-negative deep-sink rate in ``yr^-1`` (``None`` calibrates to ``target_r_ref``).
     decay_rate : float, optional
         Radiocarbon decay constant ``lambda_14`` in ``yr^-1`` (default ``DECAY_CAMBRIDGE``).
-    q_std : float, optional
-        Reference cosmic-ray production rate ``Q_std`` in ``atoms cm^-2 s^-1`` (default ``DEFAULT_Q_STD``).
-    alpha_unit : float, optional
-        Conversion factor from ``atoms cm^-2 s^-1`` to ``kg yr^-1`` (default ``ALPHA_ATOMS_CM2_S_TO_KG_YR``).
     """
 
     _expected_chart_cls = EffectiveChart
 
     def __init__(
         self, K: int = 3, *, log_k_strat_to_trop: ArrayLike | None = None,
-        log_k_trop_to_strat: ArrayLike | None = None, log_k_trop_to_sinks: ArrayLike | None = None,
+        log_k_trop_to_strat: ArrayLike | None = None,
+        log_k_trop_to_sinks: ArrayLike | None = None,
         sink_tau_params: ArrayLike | None = None, eta_strat: float = 0.70,
-        trop_mass: float = GUTTLER15_TROP_MASS_GTC, deep_sink_rate: ArrayLike | None = None,
-        target_r_ref: float = GUTTLER15_R_REF_KG_PER_GTC, decay_rate: float = DECAY_CAMBRIDGE,
-        q_std: float = DEFAULT_Q_STD, alpha_unit: float = ALPHA_ATOMS_CM2_S_TO_KG_YR):
-        chart = EffectiveChart(
-            K=K, log_k_strat_to_trop=log_k_strat_to_trop, log_k_trop_to_strat=log_k_trop_to_strat,
+        trop_mass: float = GUTTLER15_TROP_MASS_GTC, target_r_ref: float | None = None,
+        deep_sink_rate: ArrayLike | None = None, decay_rate: float = DECAY_CAMBRIDGE,
+        q_std: float | None = None, alpha_unit: float | None = None):
+        m = CarbonBoxModel.effective(
+            K=K, log_k_strat_to_trop=log_k_strat_to_trop,
+            log_k_trop_to_strat=log_k_trop_to_strat,
             log_k_trop_to_sinks=log_k_trop_to_sinks, sink_tau_params=sink_tau_params,
-            eta_strat=eta_strat, trop_mass=trop_mass, deep_sink_rate=deep_sink_rate
-        ).with_calibration(target_r_ref=target_r_ref, q_std=q_std, alpha_unit=alpha_unit)
-        super().__init__(Topology.mammillary(K), chart, decay_rate=decay_rate)
+            eta_strat=eta_strat, trop_mass=trop_mass, deep_sink_rate=deep_sink_rate,
+            decay_rate=decay_rate, target_r_ref=target_r_ref, q_std=q_std,
+            alpha_unit=alpha_unit)
+        super().__init__(m.topology, m.chart, decay_rate=m.decay_rate)  # type: ignore[arg-type]
 
 
 class SubspaceCBM(CarbonBoxModel):
@@ -2646,8 +2657,7 @@ class SubspaceCBM(CarbonBoxModel):
 
     def to_balanced_cbm(self) -> BalancedCBM:
         """Convert the current subspace point into an equivalent :class:`BalancedCBM`."""
-        bal = self._base_chart()
-        assert isinstance(bal, BalancedChart)
+        bal: Any = self._base_chart()
         return _wrap_chart(BalancedCBM, self.topology, bal, self.decay_rate)
 
     @classmethod

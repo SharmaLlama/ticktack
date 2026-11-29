@@ -513,10 +513,8 @@ def load_preset(
     spec = get_preset_spec(
         name, legacy_v1_units=legacy_v1_units,
         miyake17_closure=miyake17_closure, decay_rate=eff_decay)
-    model = _build_preset_model(cbm_mod, spec, eff_kind, eff_decay, tie_symmetric_edges)
-    if use_chart:
-        return cbm_mod.CarbonBoxModel(model.topology, model.chart, decay_rate=model.decay_rate)
-    return model
+    m = _build_preset_model(cbm_mod, spec, eff_kind, eff_decay, tie_symmetric_edges)
+    return cbm_mod.CarbonBoxModel(m.topology, m.chart, decay_rate=m.decay_rate) if use_chart else m
 
 
 def _build_preset_model(
