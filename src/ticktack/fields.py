@@ -1981,71 +1981,113 @@ def build_dct_response_matrix(
 
 
 def _is_subspace_cbm(cbm: Any) -> bool:
-    """Return True for :class:`SubspaceCBM` or any CBM carrying ``is_subspace=True``."""
-    return bool(getattr(cbm, "is_subspace", False)) or isinstance(cbm, SubspaceCBM)
-
-
-def _cbm_with_alpha(cbm: Any, alpha_val: jax.Array) -> Any:
-    """Return ``cbm`` updated at subspace coordinates ``alpha_val``."""
-    return (
-        cbm.with_alpha(alpha_val)
-        if hasattr(cbm, "with_alpha")
-        else eqx.tree_at(lambda c: c.alpha, cbm, alpha_val)
+    """Return True for :class:`SubspaceCBM` or any ``CarbonBoxModel`` carrying ``is_subspace`` and ``alpha``."""
+    return isinstance(cbm, CarbonBoxModel) and (
+        isinstance(cbm, SubspaceCBM)
+        or (bool(getattr(cbm, "is_subspace", False)) and hasattr(cbm, "alpha"))
     )
+
+
+def _subspace_n_modes(cbm: CarbonBoxModel) -> int:
+    """Return subspace dimension ``m`` from ``cbm.alpha`` without requiring ``.n_modes``."""
+    return int(np.shape(cbm.alpha)[0])
+
+
+def _cbm_with_alpha(cbm: CarbonBoxModel, alpha_val: jax.Array) -> CarbonBoxModel:
+    """Return ``cbm`` updated at subspace coordinates ``alpha_val``."""
+    base_with_alpha = getattr(CarbonBoxModel, "with_alpha", None)
+    cls_with_alpha = getattr(type(cbm), "with_alpha", None)
+    if cls_with_alpha is not None and (
+        getattr(cbm, "chart", None) is not None or cls_with_alpha is not base_with_alpha
+    ):
+        return cbm.with_alpha(alpha_val)
+    return eqx.tree_at(lambda c: c.alpha, cbm, alpha_val)
+
+
+def _hash_cbm_static_header(h: Any, cbm: CarbonBoxModel) -> None:
+    """Append class, topology, production weights, and decay rate of ``cbm`` to SHA-256 ``h``."""
+    topo = cbm.topology
+    h.update(
+        f"cls={type(cbm).__module__}.{type(cbm).__qualname__};"
+        f"nb={topo.n_boxes};ne={topo.n_edges};"
+        f"src={topo.edges_src};dst={topo.edges_dst};"
+        f"trop={topo.trop_box_indices};prod={topo.prod_box_indices};"
+        f"pw={cbm.prod_weights};decay={cbm.decay_rate:.16e};".encode("utf-8")
+    )
+
+
+def _probe_custom_subspace_digest(cbm: CarbonBoxModel) -> str:
+    """Fingerprint a custom subspace ``CarbonBoxModel`` across ``0`` and all ``m`` unit basis axes."""
+    if any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree_util.tree_leaves(cbm)):
+        return ""
+    m_modes = _subspace_n_modes(cbm)
+    eye_m = jnp.eye(m_modes, dtype=jnp.float64)
+    probes: list[tuple[str, CarbonBoxModel]] = [
+        ("z", _cbm_with_alpha(cbm, jnp.zeros((m_modes,), dtype=jnp.float64))),
+        *(
+            (f"e{k}", _cbm_with_alpha(cbm, eye_m[k] * 0.03125))
+            for k in range(m_modes)
+        ),
+    ]
+    h = hashlib.sha256()
+    _hash_cbm_static_header(h, cbm)
+    h.update(f"m={m_modes};".encode("utf-8"))
+    for tag, cand in probes:
+        a_np = _concrete(cand.matrix_A())
+        b_np = _concrete(cand.production_vector())
+        m_np = _concrete(cand.relative_reservoir_masses())
+        if a_np is None or b_np is None or m_np is None:
+            return ""
+        h.update(f";{tag}:".encode("utf-8"))
+        for arr in (a_np, b_np, m_np):
+            h.update(np.ascontiguousarray(np.round(np.asarray(arr, dtype=np.float64), 13)).tobytes())
+    return h.hexdigest()
 
 
 def _compute_subspace_basis_digest(cbm: CarbonBoxModel) -> str:
     """Deterministic SHA-256 fingerprint of a subspace CBM's static basis & topology."""
+    chart = getattr(cbm, "chart", None)
     if (
-        hasattr(cbm, "base_log_rates_free")
-        and hasattr(cbm, "basis_rows")
-        and hasattr(cbm, "base_log_total_mass")
+        chart is not None
+        and hasattr(chart, "_full_theta_0")
+        and hasattr(chart, "_active_indices")
+        and hasattr(chart, "basis_rows")
     ):
+        t0_np = _concrete(chart._full_theta_0)
+        act_np = _concrete(chart._active_indices)
+        b_np = _concrete(chart.basis_rows)
+        if t0_np is None or act_np is None or b_np is None:
+            return ""
         h = hashlib.sha256()
-        topo = cbm.topology
-        h.update(
-            f"nb={topo.n_boxes};ne={topo.n_edges};"
-            f"src={topo.edges_src};dst={topo.edges_dst};"
-            f"trop={topo.trop_box_indices};prod={topo.prod_box_indices};"
-            f"pw={cbm.prod_weights};decay={cbm.decay_rate:.16e};"
-            f"lmt={cbm.base_log_total_mass:.16e};".encode("utf-8")
-        )
+        _hash_cbm_static_header(h, cbm)
+        h.update(f"chart_tree={jax.tree_util.tree_structure(chart)!r};".encode("utf-8"))
+        h.update(np.ascontiguousarray(np.asarray(t0_np, dtype=np.float64)).tobytes())
+        h.update(np.ascontiguousarray(np.asarray(act_np, dtype=np.int64)).tobytes())
+        h.update(np.ascontiguousarray(np.asarray(b_np, dtype=np.float64)).tobytes())
+        for leaf in jax.tree_util.tree_leaves(getattr(chart, "base_chart", None)):
+            leaf_np = _concrete(leaf)
+            if leaf_np is None:
+                return ""
+            h.update(np.ascontiguousarray(np.asarray(leaf_np, dtype=np.float64)).tobytes())
+        return h.hexdigest()
+
+    if isinstance(cbm, SubspaceCBM):
+        h = hashlib.sha256()
+        _hash_cbm_static_header(h, cbm)
+        h.update(f"lmt={cbm.base_log_total_mass:.16e};".encode("utf-8"))
         h.update(
             np.ascontiguousarray(np.asarray(cbm.base_log_rates_free, dtype=np.float64)).tobytes()
         )
         h.update(
             np.ascontiguousarray(np.asarray(cbm.basis_rows, dtype=np.float64)).tobytes()
         )
-        if getattr(cbm, "tie_matrix_rows", None) is not None:
+        if cbm.tie_matrix_rows is not None:
             h.update(
                 np.ascontiguousarray(np.asarray(cbm.tie_matrix_rows, dtype=np.float64)).tobytes()
             )
         return h.hexdigest()
 
-    m_modes = int(np.shape(cbm.alpha)[0])
-    cbm_zero = _cbm_with_alpha(cbm, jnp.zeros((m_modes,), dtype=jnp.float64))
-    dig_zero = _compute_cbm_digest(cbm_zero)
-    h = hashlib.sha256()
-    h.update(f"cls={type(cbm).__module__}.{type(cbm).__qualname__};m={m_modes};z={dig_zero};".encode("utf-8"))
-    for tag, cand in (
-        ("z", cbm_zero),
-        (
-            "p",
-            _cbm_with_alpha(
-                cbm, jnp.arange(1, m_modes + 1, dtype=jnp.float64) * 0.03125
-            )
-            if m_modes > 0
-            else cbm_zero,
-        ),
-    ):
-        a_np = _concrete(cand.matrix_A())
-        b_np = _concrete(cand.production_vector())
-        if a_np is None or b_np is None:
-            return ""
-        h.update(f";{tag}:".encode("utf-8"))
-        h.update(np.ascontiguousarray(np.round(np.asarray(a_np, dtype=np.float64), 13)).tobytes())
-        h.update(np.ascontiguousarray(np.round(np.asarray(b_np, dtype=np.float64), 13)).tobytes())
-    return h.hexdigest()
+    return _probe_custom_subspace_digest(cbm)
 
 
 class LinearizedDCTOperator(zdx.Base):
@@ -3277,7 +3319,6 @@ class _FieldSolveState(NamedTuple):
 
 def _reconstruct_nuisance_and_initial_state(
     prep: _PreparedFieldFit,
-    fitted_model: RadiocarbonModel,
     solve: _FieldSolveState,
     pred_no_off: jax.Array,
 ) -> tuple[
@@ -3338,6 +3379,7 @@ def _reconstruct_nuisance_and_initial_state(
         cov_y0 = 0.5 * (cov_y0 + cov_y0.T)
         init_sd = jnp.sqrt(jnp.maximum(jnp.diag(cov_y0), 0.0))
 
+        fitted_model = solve.fitted_model
         cbm = fitted_model.cbm
         y_ss = cbm.steady_state_c14(q_std=fitted_model.q_std, alpha_unit=fitted_model.alpha_unit)
         trop_idx = jnp.asarray(cbm.topology.trop_box_indices, dtype=jnp.int32)
@@ -3652,17 +3694,6 @@ def _spike_from_unconstrained(spike: MiyakeSpike, u_sp: jax.Array) -> MiyakeSpik
     )
 
 
-def _set_model_spike(
-    model: RadiocarbonModel, sp_path: str, u_sp: jax.Array
-) -> RadiocarbonModel:
-    """Update ``(t_start, duration, fluence)`` at ``sp_path`` inside ``model``."""
-    return (
-        model.set(f"{sp_path}.t_start", u_sp[0])
-        .set(f"{sp_path}.duration", jnp.exp(u_sp[1]))
-        .set(f"{sp_path}.fluence", jnp.exp(u_sp[2]))
-    )
-
-
 def _make_spike_d14c_evaluator(
     prep: _PreparedFieldFit,
     spike_template: MiyakeSpike,
@@ -3799,7 +3830,7 @@ def _build_ift_fit_result(
         init_sd,
         init_d14c_mean,
         init_d14c_sd,
-    ) = _reconstruct_nuisance_and_initial_state(prep, fitted_model, solve, pred_no_off)
+    ) = _reconstruct_nuisance_and_initial_state(prep, solve, pred_no_off)
     z_norm_sq = solve.z_hat @ solve.z_hat
     s_sq = jnp.square(solve.s_vals)
     half_logdet_field = 0.5 * jnp.sum(jnp.log1p(s_sq))
@@ -3933,8 +3964,8 @@ def _fit_varproj_spike_field(
     x_raw_opt = -(r_fixed_raw + prep.inv_sig * eval_sp(u_sp_opt))
     x_eff, j_eff, half_logdet_nuis = _whiten_vec_and_mat_qr(x_raw_opt, j_raw, prep.u_nuis)
     z_hat, s_vals, vt_svd, chi2_eff = _wiener_solve_from_svd(x_eff, j_eff)
-    fitted_model = _set_model_spike(
-        model.set(f"{prep.field_path}.latent", z_hat), sp_path, u_sp_opt
+    fitted_model = model.set(f"{prep.field_path}.latent", z_hat).set(
+        sp_path, _spike_from_unconstrained(sp_term, u_sp_opt)
     )
     solve = _FieldSolveState(
         fitted_model=fitted_model, z_hat=z_hat, j_raw_at_z=j_raw, s_vals=s_vals,
@@ -3991,7 +4022,10 @@ def _fit_log_gaussian_lm_field(
 
     fitted_model = model.set(f"{prep.field_path}.latent", z_hat)
     if spike_entry is not None:
-        fitted_model = _set_model_spike(fitted_model, sp_path, y_opt[n_z:])
+        _, sp_term = spike_entry
+        fitted_model = fitted_model.set(
+            sp_path, _spike_from_unconstrained(sp_term, y_opt[n_z:])
+        )
 
     fitted_field, _, fitted_extras = _extract_field_and_extras(fitted_model.production)
     extra_exc = _eval_prep_extras_d14c(prep, fitted_extras, model=fitted_model)
@@ -4021,7 +4055,7 @@ def _fit_log_gaussian_lm_field(
     return _build_ift_fit_result(prep, solve)
 
 
-def fit_ift_field(  # shape-exempt(carbon): existing public API preserving 13-parameter keyword signature
+def fit_ift_field(
     model: RadiocarbonModel,
     dataset: Dataset | TreeRingSeries,
     *,
@@ -4029,7 +4063,7 @@ def fit_ift_field(  # shape-exempt(carbon): existing public API preserving 13-pa
     global_offset_prior_sd: float = 200.0,
     lab_offset_prior_sd: float = 1.5,
     optimize_spike: bool = False,
-    spike_priors: Mapping[str, tuple[float, float]] | None = None,
+    spike_priors: Mapping[str, dist.Distribution | Sequence[float]] | None = None,
     max_steps: int = 50,
     tol: float = 1e-8,
     operator: DCTResponseOperator | None = None,
@@ -5818,12 +5852,10 @@ def _log_gaussian_ham_z(
     amp: jax.Array,
     ito_shift: jax.Array,
     x_t: jax.Array,
-    wg_q_pair: tuple[jax.Array, float],
+    wg_q: jax.Array,
 ) -> jax.Array:
-    """Whitened IFT Hamiltonian ``0.5 ||W_grid (Q(z) - q_0) - x_t||^2 + 0.5 ||z||^2``."""
-    wg_eff_u, q_std = wg_q_pair
-    q = q_std * jnp.exp(jnp.clip(idct2(amp * z_in) + ito_shift, -30.0, 30.0))
-    r_e = wg_eff_u @ (q - q_std) - x_t
+    """Whitened IFT Hamiltonian ``0.5 ||(q_0 W_grid) expm1(f(z)) - x_t||^2 + 0.5 ||z||^2``."""
+    r_e = wg_q @ jnp.expm1(jnp.clip(idct2(amp * z_in) + ito_shift, -30.0, 30.0)) - x_t
     return 0.5 * (r_e @ r_e) + 0.5 * (z_in @ z_in)
 
 
@@ -5880,11 +5912,11 @@ def _build_log_gaussian_hyper_fns(
     @jax.jit
     def _solve_inner_z(u_vec: jax.Array, z_init: jax.Array) -> jax.Array:
         amp, ito_shift, x_t, wg_eff_u, _, _ = _eval_lg_hyper_state(u_vec, setup, candidate, q_std)
-        wg_q = (wg_eff_u, q_std)
+        wg_q = q_std * wg_eff_u
 
         def _res_z(z_in: jax.Array, _: Any) -> jax.Array:
-            q = q_std * jnp.exp(jnp.clip(idct2(amp * z_in) + ito_shift, -30.0, 30.0))
-            return jnp.concatenate([wg_eff_u @ (q - q_std) - x_t, z_in], axis=0)
+            dq_rel = jnp.expm1(jnp.clip(idct2(amp * z_in) + ito_shift, -30.0, 30.0))
+            return jnp.concatenate([wg_q @ dq_rel - x_t, z_in], axis=0)
 
         sol_z = optx.least_squares(
             _res_z, optx.LevenbergMarquardt(rtol=1e-10, atol=1e-10), z_init, max_steps=60, throw=False
@@ -5915,14 +5947,15 @@ def _build_log_gaussian_hyper_fns(
         amp, ito_shift, x_t, wg_eff_u, half_ld_tot, lp_tot = _eval_lg_hyper_state(
             u_vec, setup, candidate, q_std
         )
-        wg_q = (wg_eff_u, q_std)
+        wg_q = q_std * wg_eff_u
         z_c = z_anchor
         for _ in range(2):
             g_z = jax.grad(_log_gaussian_ham_z, argnums=0)(z_c, amp, ito_shift, x_t, wg_q)
             k_zz = jax.hessian(_log_gaussian_ham_z, argnums=0)(z_c, amp, ito_shift, x_t, wg_q)
             z_c = z_c - jnp.linalg.solve(0.5 * (k_zz + k_zz.T), g_z)
-        q = q_std * jnp.exp(jnp.clip(idct2(amp * z_c) + ito_shift, -30.0, 30.0))
-        r_e = wg_eff_u @ (q - q_std) - x_t
+        f_clipped = jnp.clip(idct2(amp * z_c) + ito_shift, -30.0, 30.0)
+        r_e = wg_q @ jnp.expm1(f_clipped) - x_t
+        q = q_std * jnp.exp(f_clipped)
         j_e = dct2(wg_eff_u * q[None, :], axis=1) * amp[None, :]
         chol = jnp.linalg.cholesky(eye_g + j_e.T @ j_e)
         half_ld = jnp.sum(jnp.log(jnp.diag(chol)))
@@ -5985,7 +6018,12 @@ def _optimize_log_gaussian_kernel_precomputed(
         else setup.updated_extra
     )
     lgf_fin = LogGaussianField(
-        z_star_opt, op.t_start, op.t_end, kernel=kern_opt, q_mean=cfg.q_std, zero_mode=True
+        z_star_opt,
+        op.t_start,
+        op.t_end,
+        kernel=kern_opt,
+        q_mean=cfg.q_std,
+        zero_mode=getattr(kern_opt, "zero_mode", True),
     )
     prod_fin = lgf_fin if final_extra is None else (final_extra + lgf_fin)
     fit_res = fit_ift_field(
@@ -6137,7 +6175,7 @@ def _init_cbm_kernel_starts(
 ) -> tuple[jax.Array, _CBMSpikeOptMeta]:
     """Build multi-start array and spike metadata for CBM+kernel optimization."""
     n_k = int(spec.phi0.shape[0])
-    m_modes = int(spec.cbm.n_modes)
+    m_modes = _subspace_n_modes(spec.cbm)
     t0, t1 = lin_op.t_start, lin_op.t_end
     spike_orig, spike_name = _extract_spike_from_extra(spec.extra_production)
     spike_ref = spike_init_term if spike_init_term is not None else spike_orig
@@ -6347,7 +6385,7 @@ def _build_cbm_kernel_eval_vg(
 ) -> Callable[[np.ndarray, LinearizedDCTOperator], tuple[float, np.ndarray]]:
     """Build module-JIT-cached joint negative log-hyper-posterior + gradient evaluator."""
     n_k = int(spec.phi0.shape[0])
-    m_modes = int(spec.cbm.n_modes)
+    m_modes = _subspace_n_modes(spec.cbm)
     cbm_sd_f = float(spec.cbm_prior_sd)
     _, static_k = eqx.partition(spec.build_kernel_fn(spec.phi0), eqx.is_inexact_array)
     ctx = _make_cbm_nll_context(spec, lin_op0, spike_meta)
@@ -6403,7 +6441,7 @@ def _fit_exact_wiener_at_cbm_opt(
     spike_meta: _CBMSpikeOptMeta,
 ) -> tuple[SpectralKernel, CarbonBoxModel, IFTFieldFitResult, jax.Array, jax.Array]:
     """Build exact ``DCTResponseOperator`` and Wiener ``fit_ift_field`` at ``u_opt``."""
-    n_k, m_modes = int(spec.phi0.shape[0]), int(spec.cbm.n_modes)
+    n_k, m_modes = int(spec.phi0.shape[0]), _subspace_n_modes(spec.cbm)
     n_g, t0, t1 = active_lin_op.n_grid, active_lin_op.t_start, active_lin_op.t_end
     phi_opt = u_opt[:n_k]
     alpha_opt = u_opt[n_k : n_k + m_modes]
@@ -6457,7 +6495,7 @@ def _finalize_cbm_kernel_laplace(
     has_spike = spike_meta.has_spike
     opt_full_spike = spike_meta.opt_full_spike
     sp_mu_vec, sp_sd_vec = spike_meta.sp_mu_vec, spike_meta.sp_sd_vec
-    n_k, m_modes = int(spec.phi0.shape[0]), int(spec.cbm.n_modes)
+    n_k, m_modes = int(spec.phi0.shape[0]), _subspace_n_modes(spec.cbm)
     u_opt = jnp.asarray(best_u_np, dtype=jnp.float64)
     kern_opt, cbm_opt, fit_res, phi_opt, alpha_opt = _fit_exact_wiener_at_cbm_opt(
         spec, active_lin_op, u_opt, spike_meta
@@ -6542,7 +6580,7 @@ def _optimize_single_kernel_with_cbm(
     recenter_threshold: float = 1e-3,
 ) -> OptimizedKernelResult:
     """Jointly optimize ``(phi, cbm.alpha[, spike])`` with tangent-linear ``W_DCT(alpha)``."""
-    n_k, m_modes = int(spec.phi0.shape[0]), int(spec.cbm.n_modes)
+    n_k, m_modes = int(spec.phi0.shape[0]), _subspace_n_modes(spec.cbm)
     n_g, t0, t1 = lin_op.n_grid, lin_op.t_start, lin_op.t_end
     starts, spike_meta = _init_cbm_kernel_starts(
         spec, lin_op, alpha_init, spike_init_term
