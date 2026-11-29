@@ -5803,16 +5803,9 @@ def _build_optimized_kernel_result(
     )
 
 
-def _optimize_gaussian_kernel_precomputed(
-    setup: _PreparedGPSetup,
-    cfg: _GPSetupConfig,
-    candidate: _KernelCandidate,
-    starts: jax.Array,
-) -> OptimizedKernelResult:
-    """Optimize ``GaussianField`` hyperparameters using precomputed whitened Gram matrices."""
-    op, w = setup.op, setup.whitened
-    n_k = int(candidate.phi0.shape[0])
-    has_spike_amp = w.unit_spike_eff is not None
+def _build_gaussian_gram_stats(setup: _PreparedGPSetup) -> tuple[_PrecomputedGramStats, int]:
+    """Assemble whitened Gram sufficient statistics and dynamic pre-history rank for GP EB."""
+    w = setup.whitened
     if setup.dynamic_prehistory and w.init_eff is not None and w.pre_resolvents is not None:
         w_mat = jnp.concatenate([w.w_dct_eff, w.init_eff], axis=1)
         n_b_dyn = int(w.init_eff.shape[1])
@@ -5831,7 +5824,7 @@ def _optimize_gaussian_kernel_precomputed(
         x_dot_sp = jnp.asarray(0.0, dtype=jnp.float64)
         sp_sq = jnp.asarray(0.0, dtype=jnp.float64)
 
-    gram_stats = _PrecomputedGramStats(
+    stats = _PrecomputedGramStats(
         gram_mat=w_mat.T @ w_mat,
         wt_x_base=w_mat.T @ w.x_eff_base,
         x_base_sq=w.x_eff_base @ w.x_eff_base,
@@ -5844,6 +5837,20 @@ def _optimize_gaussian_kernel_precomputed(
         sp_prior_sd=jnp.asarray(float(setup.spike_log_fluence_prior[1]), dtype=jnp.float64),
         pre_resolvents=pre_res,
     )
+    return stats, n_b_dyn
+
+
+def _optimize_gaussian_kernel_precomputed(
+    setup: _PreparedGPSetup,
+    cfg: _GPSetupConfig,
+    candidate: _KernelCandidate,
+    starts: jax.Array,
+) -> OptimizedKernelResult:
+    """Optimize ``GaussianField`` hyperparameters using precomputed whitened Gram matrices."""
+    op = setup.op
+    n_k = int(candidate.phi0.shape[0])
+    has_spike_amp = setup.whitened.unit_spike_eff is not None
+    gram_stats, n_b_dyn = _build_gaussian_gram_stats(setup)
     jit_vg, jit_hess = _get_cached_gram_grad_fn(
         candidate, op.n_grid, op.dt, has_spike_amp=has_spike_amp, n_boxes_dyn=n_b_dyn
     )
