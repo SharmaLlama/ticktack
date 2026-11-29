@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import inspect
 import math
 import warnings
@@ -126,34 +127,46 @@ def test_fit_map_zero_dim_and_laplace_hessian_agreement() -> None:
         assert np.isclose(float(res0.log_posterior), lk_ref, rtol=0.0, atol=1e-12)
 
     # 2D BFGS MAP + exact log_likelihood consistency + fwd/rev/FD Laplace covariance agreement
-    res = ttf.fit_map(model, ds, pspace, cfg, method="BFGS", sigma_jitter=0.3, compute_linear_posterior=False)
-    lk_at_map = float(marginal_log_likelihood(res.model, ds, cfg, sigma_jitter=0.3))
-    lp_at_map = lk_at_map + float(pspace.log_prior_unconstrained(res.u_map))
-    assert np.isclose(float(res.log_likelihood), lk_at_map, rtol=1e-11, atol=1e-11)
-    assert np.isclose(float(res.log_posterior), lp_at_map, rtol=1e-11, atol=1e-11)
-
+    # in BOTH unconstrained and constrained spaces (ParamSpec.lognormal has non-zero exp Jacobian)
     spec = ttl._make_fast_unconstrained_loglike(model, ds, pspace, cfg, sigma_jitter=0.3)
-    cov_fwd = np.asarray(ttf._laplace_cov_fwd_jit(res.u_map, spec, 1e-6, "unconstrained"))
-    cov_rev = np.asarray(ttf._laplace_cov_rev_jit(res.u_map, spec, 1e-6, "unconstrained"))
-    assert np.allclose(cov_fwd, cov_rev, rtol=1e-10, atol=1e-12)
-    assert np.allclose(np.asarray(res.laplace_cov), cov_fwd, rtol=1e-10, atol=1e-12)
-
-    # Independent central-FD Hessian reference at an off-MAP asymmetric point
-    u_test = res.u_map + jnp.array([0.12, -0.09], dtype=jnp.float64)
     eps = 1e-5
     eye = jnp.eye(2, dtype=jnp.float64)
-    cols = [
-        (
-            ttf._neg_log_post_grad_jit(u_test + eps * eye[i], spec, "unconstrained")
-            - ttf._neg_log_post_grad_jit(u_test - eps * eye[i], spec, "unconstrained")
+    u_maps: dict[str, np.ndarray] = {}
+    for space in ("unconstrained", "constrained"):
+        res = ttf.fit_map(
+            model, ds, pspace, cfg, method="BFGS", map_space=space,
+            sigma_jitter=0.3, compute_linear_posterior=False,
         )
-        / (2.0 * eps)
-        for i in range(2)
-    ]
-    h_fd = jnp.column_stack(cols)
-    cov_fd = np.asarray(ttf._regularize_hessian_to_cov(h_fd, pspace.prior_sds, 1e-6))
-    cov_ad = np.asarray(ttf._laplace_cov_fwd_jit(u_test, spec, 1e-6, "unconstrained"))
-    assert np.allclose(cov_ad, cov_fd, rtol=1e-6, atol=1e-8)
+        lk_at_map = float(marginal_log_likelihood(res.model, ds, cfg, sigma_jitter=0.3))
+        lp_at_map = lk_at_map + float(
+            pspace.log_prior_unconstrained(res.u_map, target_space=space)
+        )
+        assert np.isclose(float(res.log_likelihood), lk_at_map, rtol=1e-11, atol=1e-11)
+        assert np.isclose(float(res.log_posterior), lp_at_map, rtol=1e-11, atol=1e-11)
+        u_maps[space] = np.asarray(res.u_map)
+
+        cov_fwd = np.asarray(ttf._laplace_cov_fwd_jit(res.u_map, spec, 1e-6, space))
+        cov_rev = np.asarray(ttf._laplace_cov_rev_jit(res.u_map, spec, 1e-6, space))
+        assert np.allclose(cov_fwd, cov_rev, rtol=1e-10, atol=1e-12)
+        assert np.allclose(np.asarray(res.laplace_cov), cov_fwd, rtol=1e-10, atol=1e-12)
+
+        # Independent central-FD Hessian reference at an off-MAP asymmetric point
+        u_test = res.u_map + jnp.array([0.12, -0.09], dtype=jnp.float64)
+        cols = [
+            (
+                ttf._neg_log_post_grad_jit(u_test + eps * eye[i], spec, space)
+                - ttf._neg_log_post_grad_jit(u_test - eps * eye[i], spec, space)
+            )
+            / (2.0 * eps)
+            for i in range(2)
+        ]
+        h_fd = jnp.column_stack(cols)
+        cov_fd = np.asarray(ttf._regularize_hessian_to_cov(h_fd, pspace.prior_sds, 1e-6))
+        cov_ad = np.asarray(ttf._laplace_cov_fwd_jit(u_test, spec, 1e-6, space))
+        assert np.allclose(cov_ad, cov_fd, rtol=1e-6, atol=1e-8)
+
+    # Non-trivial exp bijector shifts the constrained MAP away from the unconstrained MAP
+    assert not np.allclose(u_maps["unconstrained"], u_maps["constrained"], rtol=1e-4, atol=1e-4)
 
 
 # ---------------------------------------------------------------------------
@@ -178,6 +191,39 @@ def test_precondition_nuts_mass_matrix_asymmetric_dense_and_diag() -> None:
     _, inv_diag = tts._precondition_nuts_mass_matrix(cov_u, prior_sds, dense_mass=False)
     assert inv_diag is not None
     assert np.allclose(np.asarray(inv_diag[("z",)]), np.diag(mat), rtol=1e-12, atol=1e-12)
+
+
+def test_resolve_nuts_center_and_cov_handles_nonfinite_and_laplace_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-finite init_u skips Laplace evaluation, and Laplace errors warn and fall back cleanly."""
+    model, ds, pspace, cfg = _make_compact_spike_problem()
+    spec = ttl._make_fast_unconstrained_loglike(model, ds, pspace, cfg, None)
+
+    called = False
+
+    def _boom(*_args: object, **_kwargs: object) -> jax.Array:
+        nonlocal called
+        called = True
+        raise RuntimeError("synthetic Hessian failure")
+
+    monkeypatch.setattr(tts, "_laplace_covariance", _boom)
+
+    # Non-finite init_u must NOT invoke _laplace_covariance at NaN/inf coordinates
+    z_nan, cov_nan, _ = tts._resolve_nuts_center_and_cov(
+        spec, jax.random.PRNGKey(0), init_map=False,
+        init_u=jnp.array([jnp.nan, 0.0], dtype=jnp.float64), init_cov_u=None,
+    )
+    assert z_nan is None and cov_nan is None and not called
+
+    # Valid init_map=False path catches _laplace_covariance errors and emits RuntimeWarning
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        z_ok, cov_fb, _ = tts._resolve_nuts_center_and_cov(
+            spec, jax.random.PRNGKey(0), init_map=False, init_u=None, init_cov_u=None
+        )
+    assert called and z_ok is not None and cov_fb is None
+    assert any("Laplace covariance warm-start fallback" in str(w.message) for w in caught)
 
 
 def test_sample_nuts_decomposed_end_to_end() -> None:
@@ -292,7 +338,7 @@ def test_sample_smc_decomposed_zero_dim_and_modes() -> None:
 
 
 def test_is_subspace_cbm_decouples_from_hardcoded_subclass() -> None:
-    """_is_subspace_cbm accepts SubspaceCBM and duck-typed is_subspace=True CBMs."""
+    """_is_subspace_cbm and fit_subspace_cbm_gp's CBM guard accept SubspaceCBM and alpha-bearing is_subspace CBMs."""
     cbm = tt.load_preset("Miyake17", kind="balanced", miyake17_closure="closed_shallow")
     assert isinstance(cbm, BalancedCBM)
     assert not tts._is_subspace_cbm(cbm)
@@ -305,8 +351,22 @@ def test_is_subspace_cbm_decouples_from_hardcoded_subclass() -> None:
     )
     assert tts._is_subspace_cbm(sub)
 
+    class _NoAlphaSubspaceStub(BalancedCBM):
+        is_subspace: bool = True
+
+    bad_stub = _NoAlphaSubspaceStub(
+        cbm.topology,
+        log_rates_free=cbm.log_rates_free,
+        log_total_mass=cbm.log_total_mass,
+    )
+    assert not tts._is_subspace_cbm(bad_stub)
+
     class _ChartSubspaceStub(BalancedCBM):
         is_subspace: bool = True
+
+        @property
+        def alpha(self) -> jax.Array:
+            return jnp.zeros((2,), dtype=jnp.float64)
 
     stub = _ChartSubspaceStub(
         cbm.topology,
@@ -316,19 +376,22 @@ def test_is_subspace_cbm_decouples_from_hardcoded_subclass() -> None:
     assert not isinstance(stub, SubspaceCBM)
     assert tts._is_subspace_cbm(stub)
 
-    # fit_subspace_cbm_gp rejects plain BalancedCBM with TypeError, but accepts is_subspace=True
+    # fit_subspace_cbm_gp rejects plain BalancedCBM and alpha-less stubs at entry with TypeError
     _, ds, _, cfg = _make_compact_spike_problem()
-    plain_model = RadiocarbonModel(cbm, SteadyProduction())
-    with pytest.raises(TypeError, match="SubspaceCBM"):
-        tts.fit_subspace_cbm_gp(plain_model, ds, ParameterSpace(plain_model, []), cfg)
+    for rejected in (cbm, bad_stub):
+        rej_model = RadiocarbonModel(rejected, SteadyProduction())
+        with pytest.raises(TypeError, match="SubspaceCBM"):
+            tts.fit_subspace_cbm_gp(rej_model, ds, ParameterSpace(rej_model, []), cfg)
 
-    # With is_subspace=True and no GaussianField, passes CBM guard and hits the field check
+    # An alpha-bearing is_subspace=True CBM clears the CBM entry guard and reaches the GaussianField check
     stub_model = RadiocarbonModel(stub, SteadyProduction())
     with pytest.raises(ValueError, match="GaussianField"):
         tts.fit_subspace_cbm_gp(stub_model, ds, ParameterSpace(stub_model, []), cfg)
 
 
-def test_rule10_docstrings_reml_fisher_and_function_shapes() -> None:
+def test_rule10_docstrings_reml_fisher_and_function_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """No virgil provenance notes remain; REML Fisher works; sample_nuts/smc < 80 AST code lines."""
     for fn in (expected_fisher, regularized_inverse, plot_field_draws, plot_evidence_grid):
         doc = inspect.getdoc(fn) or ""
@@ -351,16 +414,20 @@ def test_rule10_docstrings_reml_fisher_and_function_shapes() -> None:
     assert float(spec.d_eff) >= 0.0
 
     # Verify sample_nuts and sample_smc AST code line counts are strictly < 80
-    sampling_path = Path(tts.__file__)
-    src = sampling_path.read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    # Use check_ratchets definition of AST code lines (no blanks, comments, docstrings)
+    # without mutating global sys.path
     import sys
-    repo_root = sampling_path.resolve().parents[2]
-    sys.path.insert(0, str(repo_root / ".github" / "scripts"))
-    from check_ratchets import code_line_numbers
 
-    code_lines = code_line_numbers(src)
+    repo_root = Path(__file__).resolve().parents[1]
+    script_path = repo_root / ".github" / "scripts" / "check_ratchets.py"
+    mod_spec = importlib.util.spec_from_file_location("_check_ratchets_local", script_path)
+    assert mod_spec is not None and mod_spec.loader is not None
+    ratchets_mod = importlib.util.module_from_spec(mod_spec)
+    monkeypatch.setitem(sys.modules, mod_spec.name, ratchets_mod)
+    mod_spec.loader.exec_module(ratchets_mod)
+
+    src = Path(tts.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    code_lines = ratchets_mod.code_line_numbers(src)
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name in ("sample_nuts", "sample_smc"):
             end_ln = node.end_lineno or node.lineno

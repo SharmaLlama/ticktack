@@ -1532,7 +1532,7 @@ def _build_reml_whitening_and_sb(
     return _eval_whitened
 
 
-def cbm_gp_fisher_spectrum(  # shape-exempt(carbon): public Fisher entry point preserving keyword options alongside cbm_fisher_spectrum
+def cbm_gp_fisher_spectrum(
     cbm: CarbonBoxModel,
     dataset: Dataset | TreeRingSeries,
     gp_or_field: SpectralKernel | GaussianField | GPProduction | None,
