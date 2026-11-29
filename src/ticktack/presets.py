@@ -276,7 +276,23 @@ def calibrate_miyake17_ms_sink_rate(
     *, decay_rate: float = _DECAY_CAMBRIDGE, target_r_ref_per_q_tilde: float | None = None,
     rate_scale: float = 1.0,
 ) -> float:
-    """Closed-form ``Marine surface`` deep-ocean loss rate ``k_sink`` for ``Miyake17``."""
+    """Closed-form ``Marine surface`` deep-ocean loss rate ``k_sink`` (``yr^-1``) for ``Miyake17``.
+
+    Parameters
+    ----------
+    decay_rate : float, optional
+        Radiocarbon decay constant ``lambda_14`` in ``yr^-1`` (default ``DECAY_CAMBRIDGE``).
+    target_r_ref_per_q_tilde : float, optional
+        Target unit-production tropospheric specific activity ``R_ref / (alpha_unit * Q_std)`` in
+        ``yr GtC^-1``; ``None`` matches ``Guttler15`` at ``decay_rate``.
+    rate_scale : float, optional
+        Multiplicative scaling applied to inter-box exchange rates (default ``1.0``).
+
+    Returns
+    -------
+    float
+        Calibrated open loss rate ``k_sink`` on ``Marine surface`` in ``yr^-1``.
+    """
     lam = float(decay_rate)
     m0, m1, m2, m3 = 112.5, 637.5, 900.0, 1600.0
     k01, k10 = 0.5 * rate_scale, (m0 * 0.5 * rate_scale) / m1
@@ -378,7 +394,25 @@ def load_preset_hdf5(
     name_or_path: str | Path, *, legacy_v1_units: bool = False,
     miyake17_closure: Miyake17Closure = "open_ocean_sink", decay_rate: float | None = None,
 ) -> PresetSpec:
-    """Load a :class:`PresetSpec` from a bundled preset name or ``.hd5`` file path."""
+    """Load a :class:`PresetSpec` from a bundled preset name or ``.hd5`` file path.
+
+    Parameters
+    ----------
+    name_or_path : str | Path
+        Bundled preset name (``"Guttler15"``, ``"Brehm21"``, ``"Buntgen18"``, ``"Miyake17"``) or
+        filesystem path to an HDF5 box-model file.
+    legacy_v1_units : bool, optional
+        If ``True``, retain legacy ``ticktack 1.x`` ``Miyake17`` flux inflation and zero sinks.
+    miyake17_closure : {"open_ocean_sink", "closed_shallow"}, optional
+        Closure mode applied when loading bundled v1 ``Miyake17.hd5`` with ``legacy_v1_units=False``.
+    decay_rate : float, optional
+        Radiocarbon decay constant ``lambda_14`` in ``yr^-1`` used when calibrating ``Miyake17``.
+
+    Returns
+    -------
+    PresetSpec
+        Immutable reservoir specification loaded from HDF5.
+    """
     with ExitStack() as stack:
         if isinstance(name_or_path, str) and name_or_path in PRESET_NAMES:
             default_name = name_or_path

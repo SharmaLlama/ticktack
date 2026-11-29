@@ -85,37 +85,23 @@ def _make_spec(prefix: str, leaf: str, bijector: str, mean: Any, sd: float) -> A
     return ParamSpec(path, bijector, mean, sd)  # type: ignore[arg-type]
 
 
-def _tarjan_dfs(
-    v: int, adj: list[list[int]],
-    state: tuple[list[int], list[int], list[bool], list[int], list[int]],
-    sccs: list[tuple[int, ...]],
-) -> None:
-    indices, lowlink, on_stack, stack, counter = state
-    indices[v] = lowlink[v] = counter[0]
-    counter[0] += 1
-    stack.append(v)
-    on_stack[v] = True
-    for w in adj[v]:
-        if indices[w] == -1:
-            _tarjan_dfs(w, adj, state, sccs)
-            lowlink[v] = min(lowlink[v], lowlink[w])
-        elif on_stack[w]:
-            lowlink[v] = min(lowlink[v], indices[w])
-    if lowlink[v] == indices[v]:
-        comp: list[int] = []
-        while True:
-            w = stack.pop()
-            on_stack[w] = False
-            comp.append(w)
-            if w == v:
-                break
-        sccs.append(tuple(sorted(comp)))
-
-
 def tarjan_scc(
     n_nodes: int, edges_src: Sequence[int], edges_dst: Sequence[int]
 ) -> list[tuple[int, ...]]:
-    """Compute strongly connected components of a directed graph via Tarjan's algorithm."""
+    """Compute strongly connected components of a directed graph via Tarjan's algorithm.
+
+    Parameters
+    ----------
+    n_nodes : int
+        Number of graph vertices ``n >= 1``.
+    edges_src, edges_dst : Sequence[int]
+        0-based source and destination vertex index sequences of equal length.
+
+    Returns
+    -------
+    list[tuple[int, ...]]
+        Strongly connected components in reverse topological order (sorted vertex indices).
+    """
     if n_nodes < 1:
         raise ValueError(f"n_nodes must be >= 1, got {n_nodes}.")
     if len(edges_src) != len(edges_dst):
@@ -123,11 +109,36 @@ def tarjan_scc(
     adj: list[list[int]] = [[] for _ in range(n_nodes)]
     for s, d in zip(edges_src, edges_dst):
         adj[int(s)].append(int(d))
-    state = ([-1] * n_nodes, [0] * n_nodes, [False] * n_nodes, [], [0])
+    indices, lowlink, on_stack = [-1] * n_nodes, [0] * n_nodes, [False] * n_nodes
+    stack: list[int] = []
     sccs: list[tuple[int, ...]] = []
+    counter = 0
+
+    def _visit(v: int) -> None:
+        nonlocal counter
+        indices[v] = lowlink[v] = counter
+        counter += 1
+        stack.append(v)
+        on_stack[v] = True
+        for w in adj[v]:
+            if indices[w] == -1:
+                _visit(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif on_stack[w]:
+                lowlink[v] = min(lowlink[v], indices[w])
+        if lowlink[v] == indices[v]:
+            comp: list[int] = []
+            while True:
+                w = stack.pop()
+                on_stack[w] = False
+                comp.append(w)
+                if w == v:
+                    break
+            sccs.append(tuple(sorted(comp)))
+
     for node in range(n_nodes):
-        if state[0][node] == -1:
-            _tarjan_dfs(node, adj, state, sccs)
+        if indices[node] == -1:
+            _visit(node)
     return sccs
 
 
@@ -318,7 +329,20 @@ class Topology(eqx.Module):
             raise ValueError(f"Topology is not strongly connected ({len(sccs)} SCCs: {desc}).")
 
     def box_index(self, name: str = "Troposphere", hemisphere: str | None = None) -> int:
-        """Resolve a reservoir index by box name and optional hemisphere."""
+        """Resolve a 0-based reservoir index by box name and optional hemisphere.
+
+        Parameters
+        ----------
+        name : str, optional
+            Case-insensitive reservoir name (default ``"Troposphere"``).
+        hemisphere : {"north", "south", "none"} | None, optional
+            Hemispheric tag disambiguating two-hemisphere topologies.
+
+        Returns
+        -------
+        int
+            Matching 0-based reservoir index in ``[0, n_boxes)``.
+        """
         t_name = name.strip().lower()
         t_hemi = _normalize_hemisphere(hemisphere) if hemisphere is not None else None
         matches = [
@@ -462,6 +486,16 @@ def _coerce_dynamic_leaves(module: eqx.Module) -> eqx.Module:
     return out
 
 
+def _check_chart_leaf_shapes(old_chart: CBMChart, new_chart: CBMChart) -> None:
+    for f in dataclasses.fields(old_chart):  # type: ignore[arg-type]
+        if f.metadata.get("static", False):
+            continue
+        old_v, new_v = getattr(old_chart, f.name), getattr(new_chart, f.name)
+        if (old_v is None) != (new_v is None) or (
+            old_v is not None and np.shape(old_v) != np.shape(new_v)):
+            raise ValueError(f"{f.name} shape {np.shape(new_v)} != {np.shape(old_v)}.")
+
+
 class CBMChart(zdx.Base):
     """Abstract coordinate chart mapping unconstrained JAX leaves to LTI box quantities.
 
@@ -482,14 +516,7 @@ class CBMChart(zdx.Base):
     def set(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
         """Update leaves via ``zodiax``, preserving ``float64`` JAX array shapes and invariants."""
         updated = _coerce_dynamic_leaves(super().set(parameters, values, **updates))
-        for f in dataclasses.fields(self):  # type: ignore[arg-type]
-            if f.metadata.get("static", False):
-                continue
-            old_v, new_v = getattr(self, f.name), getattr(updated, f.name)
-            if (old_v is None) != (new_v is None) or (
-                old_v is not None and np.shape(old_v) != np.shape(new_v)
-            ):
-                raise ValueError(f"{f.name} shape {np.shape(new_v)} != {np.shape(old_v)}.")
+        _check_chart_leaf_shapes(self, updated)
         updated._validate_leaves()
         return updated
 
@@ -1047,15 +1074,8 @@ def _resolve_deep_sink_init(
     deep_sink_rate: ArrayLike | None) -> tuple[bool, bool, jax.Array | None, float | None]:
     if deep_sink_rate is None:
         return True, False, None, None
-    if isinstance(deep_sink_rate, (bool, np.bool_)):
-        raise ValueError("deep_sink_rate must be numeric (not bool).")
-    ds_arr = jnp.asarray(deep_sink_rate, dtype=jnp.float64)
-    if ds_arr.shape != ():
-        raise ValueError("deep_sink_rate must have scalar shape ().")
-    if isinstance(ds_arr, jax.core.Tracer):
-        return False, False, jnp.log(ds_arr), None
     ds_v = _concrete_scalar_f64(deep_sink_rate, "deep_sink_rate", owner="EffectiveChart")
-    if not math.isfinite(ds_v) or ds_v < 0.0:
+    if ds_v < 0.0:
         raise ValueError(f"deep_sink_rate must be finite and >= 0, got {ds_v!r}.")
     if ds_v == 0.0:
         return False, True, None, None
@@ -1166,6 +1186,9 @@ class EffectiveChart(CBMChart):
             raise ValueError("log_k_strat_to_trop and log_k_trop_to_strat must be scalar ().")
         if np.shape(self.log_k_trop_to_sinks) != (n_s,) or np.shape(self.sink_tau_params) != (n_s,):
             raise ValueError(f"log_k_trop_to_sinks and sink_tau_params must have shape ({n_s},).")
+        if (self.calibrate_deep_sink or self._zero_deep_sink) != (self.log_deep_sink_rate is None):
+            raise ValueError(
+                "log_deep_sink_rate must be None iff calibrate_deep_sink or _zero_deep_sink.")
         if self.log_deep_sink_rate is not None and np.shape(self.log_deep_sink_rate) != ():
             raise ValueError("log_deep_sink_rate must have scalar shape ().")
 
@@ -1218,8 +1241,9 @@ class EffectiveChart(CBMChart):
         cal_q = self.alpha_unit_cal * self.q_std_cal
         target_denom = rhs_top * cal_q / (self.trop_mass * self.target_r_ref)
         strat_term = lam * k10 / (lam + k01)
-        # Smooth C^infty lower positivity barrier (k_deep >= 0) with transition width 1e-6 * lambda_14.
-        eps_lo = 1e-6 * lam
+        # Smooth C^infty lower positivity barrier (k_deep >= 0) floored at 1e-6 * DECAY_CAMBRIDGE
+        # so both radioactive and stable-tracer (decay_rate == 0) calibrations stay finite.
+        eps_lo = jnp.maximum(1e-6 * lam, 1e-6 * DECAY_CAMBRIDGE)
         if self.K == 2:
             return eps_lo * jax.nn.softplus((target_denom - lam - strat_term) / eps_lo)
         k_up_all = jnp.exp(self.log_k_trop_to_sinks)
@@ -1717,6 +1741,13 @@ class CarbonBoxModel(zdx.Base):
         object.__setattr__(updated, "decay_rate", _require_decay_rate(updated.decay_rate))
         if isinstance(updated.chart, CBMChart):
             coerced = _coerce_dynamic_leaves(updated.chart)
+            seq_t = (Mapping, list, tuple)
+            roots = list(updates) if updates else (
+                list(parameters) if isinstance(parameters, seq_t) else [parameters])
+            chart_replaced = any(
+                k == "chart" or (isinstance(k, (list, tuple)) and "chart" in k) for k in roots)
+            if isinstance(self.chart, CBMChart) and not chart_replaced:
+                _check_chart_leaf_shapes(self.chart, coerced)
             coerced._validate_leaves()
             coerced._validate_topology(updated.topology)
             exp_cls = updated._expected_chart_cls
@@ -2260,7 +2291,23 @@ def _spec_parts(spec: Any) -> tuple[Topology, Any, list[float]]:
 
 
 class FixedCBM(CarbonBoxModel):
-    """Carbon Box Model wrapping :class:`FixedChart`."""
+    """Carbon Box Model wrapping :class:`FixedChart` with directly specified physical inventories and fluxes.
+
+    Parameters
+    ----------
+    topology : Topology
+        Directed carbon-cycle reservoir graph metadata.
+    masses : ArrayLike
+        Strictly positive steady-state ``12C`` reservoir inventories ``M_0`` in ``GtC``, shape ``(n_boxes,)``.
+    edge_fluxes : ArrayLike
+        Strictly positive gross inter-box ``12C`` fluxes in ``GtC yr^-1`` (shape ``(n_edges,)`` or ``(n_boxes, n_boxes)``).
+    prod_weights, prod_fractions : Sequence[float] | ArrayLike, optional
+        Non-negative cosmic-ray ``14C`` production weights (``prod_fractions`` is a deprecated alias).
+    sink_rates : ArrayLike, optional
+        Non-negative first-order open loss rates ``k_sink`` in ``yr^-1``, shape ``(n_boxes,)``.
+    decay_rate : float, optional
+        Radiocarbon decay constant ``lambda_14`` in ``yr^-1`` (default ``DECAY_CAMBRIDGE``).
+    """
 
     _expected_chart_cls = FixedChart
 
@@ -2280,6 +2327,7 @@ class FixedCBM(CarbonBoxModel):
         prod_coefficients: ArrayLike | None = None, sink_rates: ArrayLike | None = None,
         decay_rate: float = DECAY_CAMBRIDGE, check_scc: bool = True,
     ) -> FixedCBM:
+        """Construct a :class:`FixedCBM` from a dense ``(n, n)`` gross flux matrix in ``GtC yr^-1``."""
         m = CarbonBoxModel.from_flux_matrix(
             box_names, masses, flux_matrix, hemispheres=hemispheres,
             prod_coefficients=prod_coefficients, sink_rates=sink_rates,
@@ -2289,6 +2337,7 @@ class FixedCBM(CarbonBoxModel):
 
     @classmethod
     def from_spec(cls, spec: Any, *, decay_rate: float = DECAY_CAMBRIDGE) -> FixedCBM:
+        """Construct a :class:`FixedCBM` from a :class:`~ticktack.presets.PresetSpec`."""
         topo, masses, flx = _spec_parts(spec)
         return cls(
             topo, masses, flx, prod_weights=spec.prod_coefficients,
@@ -2296,7 +2345,25 @@ class FixedCBM(CarbonBoxModel):
 
 
 class BalancedCBM(CarbonBoxModel):
-    """Unconstrained equilibrium flow-balanced CBM wrapping :class:`BalancedChart`."""
+    """Unconstrained equilibrium flow-balanced CBM wrapping :class:`BalancedChart`.
+
+    Parameters
+    ----------
+    topology : Topology
+        Strongly connected directed reservoir graph.
+    log_rates_free : ArrayLike
+        Unconstrained free log transfer rates in ``ln(yr^-1)``, shape ``(p_free,)``.
+    log_total_mass : ArrayLike
+        Scalar log total ``12C`` inventory ``ln M_tot`` in ``ln(GtC)``, shape ``()``.
+    prod_weights, prod_fractions : Sequence[float] | ArrayLike, optional
+        Non-negative cosmic-ray ``14C`` production weights (``prod_fractions`` is a deprecated alias).
+    tie_matrix : ArrayLike, optional
+        Linear log-rate tying matrix of shape ``(n_edges, p_free)``.
+    symmetric_edge_groups : Sequence[Sequence[int]], optional
+        Groups of directed edge indices constrained to share identical transfer rates ``yr^-1``.
+    decay_rate : float, optional
+        Radiocarbon decay constant ``lambda_14`` in ``yr^-1`` (default ``DECAY_CAMBRIDGE``).
+    """
 
     _expected_chart_cls = BalancedChart
 
@@ -2319,6 +2386,7 @@ class BalancedCBM(CarbonBoxModel):
         tie_matrix: ArrayLike | None = None, symmetric_edge_groups: TieGroupsArg = None,
         decay_rate: float = DECAY_CAMBRIDGE,
     ) -> BalancedCBM:
+        """Invert Kirchhoff-balanced ``masses`` (``GtC``) and ``edge_fluxes`` (``GtC yr^-1``) into a :class:`BalancedCBM`."""
         pw = _resolve_legacy_prod_kw(prod_weights, prod_fractions)
         c = BalancedChart.from_masses_and_fluxes(
             topology, masses, edge_fluxes, prod_weights=pw,
@@ -2329,6 +2397,7 @@ class BalancedCBM(CarbonBoxModel):
     def from_spec(
         cls, spec: Any, *, tie_symmetric: bool = False, decay_rate: float = DECAY_CAMBRIDGE,
     ) -> BalancedCBM:
+        """Construct a :class:`BalancedCBM` from a closed :class:`~ticktack.presets.PresetSpec`."""
         topo, masses, flx = _spec_parts(spec)
         sym = spec.symmetric_edge_groups if tie_symmetric else None
         return cls.from_masses_and_fluxes(
@@ -2337,7 +2406,21 @@ class BalancedCBM(CarbonBoxModel):
 
 
 class ReversibleCBM(CarbonBoxModel):
-    """Detailed-balance CBM wrapping :class:`ReversibleChart`."""
+    """Detailed-balance CBM wrapping :class:`ReversibleChart` with symmetric undirected fluxes.
+
+    Parameters
+    ----------
+    topology : Topology
+        Strongly connected symmetric reservoir graph.
+    log_masses : ArrayLike
+        Log steady-state ``12C`` reservoir inventories ``ln M_i`` in ``ln(GtC)``, shape ``(n_boxes,)``.
+    log_sym_fluxes : ArrayLike
+        Log symmetric undirected fluxes ``ln F_{ij}`` in ``ln(GtC yr^-1)``, shape ``(n_edges // 2,)``.
+    prod_weights, prod_fractions : Sequence[float] | ArrayLike, optional
+        Non-negative cosmic-ray ``14C`` production weights (``prod_fractions`` is a deprecated alias).
+    decay_rate : float, optional
+        Radiocarbon decay constant ``lambda_14`` in ``yr^-1`` (default ``DECAY_CAMBRIDGE``).
+    """
 
     _expected_chart_cls = ReversibleChart
 
@@ -2356,19 +2439,41 @@ class ReversibleCBM(CarbonBoxModel):
         prod_weights: ProdWeightsArg = None, prod_fractions: ProdWeightsArg = None,
         decay_rate: float = DECAY_CAMBRIDGE,
     ) -> ReversibleCBM:
+        """Invert symmetric ``masses`` (``GtC``) and ``edge_fluxes`` (``GtC yr^-1``) into a :class:`ReversibleCBM`."""
         pw = _resolve_legacy_prod_kw(prod_weights, prod_fractions)
         c = ReversibleChart.from_masses_and_fluxes(topology, masses, edge_fluxes, prod_weights=pw)
         return _wrap_chart(cls, topology, c, decay_rate)
 
     @classmethod
     def from_spec(cls, spec: Any, *, decay_rate: float = DECAY_CAMBRIDGE) -> ReversibleCBM:
+        """Construct a :class:`ReversibleCBM` from a symmetric :class:`~ticktack.presets.PresetSpec`."""
         topo, masses, flx = _spec_parts(spec)
         return cls.from_masses_and_fluxes(
             topo, masses, flx, prod_weights=spec.prod_coefficients, decay_rate=decay_rate)
 
 
 class OpenCBM(CarbonBoxModel):
-    """Perron–Frobenius CBM with explicit open deep-reservoir loss wrapping :class:`OpenChart`."""
+    """Perron–Frobenius CBM with explicit open deep-reservoir loss wrapping :class:`OpenChart`.
+
+    Parameters
+    ----------
+    topology : Topology
+        Strongly connected directed reservoir graph.
+    log_rates_free : ArrayLike
+        Unconstrained free log inter-box transfer rates in ``ln(yr^-1)``, shape ``(p_free,)``.
+    log_total_mass : ArrayLike
+        Scalar log total ``12C`` inventory ``ln M_tot`` in ``ln(GtC)``, shape ``()``.
+    log_sink_rates : ArrayLike
+        Log open first-order loss rates ``ln k_sink`` in ``ln(yr^-1)``, shape ``(len(open_box_indices),)``.
+    open_box_indices : Sequence[int]
+        Unique 0-based reservoir indices carrying open sinks.
+    prod_weights, prod_fractions : Sequence[float] | ArrayLike, optional
+        Non-negative cosmic-ray ``14C`` production weights (``prod_fractions`` is a deprecated alias).
+    tie_matrix, symmetric_edge_groups : optional
+        Linear or group-wise log-rate tying specification.
+    decay_rate : float, optional
+        Radiocarbon decay constant ``lambda_14`` in ``yr^-1`` (default ``DECAY_CAMBRIDGE``).
+    """
 
     _expected_chart_cls = OpenChart
 
@@ -2394,6 +2499,7 @@ class OpenCBM(CarbonBoxModel):
         tie_matrix: ArrayLike | None = None, symmetric_edge_groups: TieGroupsArg = None,
         decay_rate: float = DECAY_CAMBRIDGE,
     ) -> OpenCBM:
+        """Invert ``masses`` (``GtC``), ``edge_fluxes`` (``GtC yr^-1``), and ``sink_rates`` (``yr^-1``) into an :class:`OpenCBM`."""
         pw = _resolve_legacy_prod_kw(prod_weights, prod_fractions)
         c = OpenChart.from_masses_and_fluxes(
             topology, masses, edge_fluxes, sink_rates, open_box_indices=open_box_indices,
@@ -2404,6 +2510,7 @@ class OpenCBM(CarbonBoxModel):
     def from_spec(
         cls, spec: Any, *, tie_symmetric: bool = False, decay_rate: float = DECAY_CAMBRIDGE,
     ) -> OpenCBM:
+        """Construct an :class:`OpenCBM` from an open :class:`~ticktack.presets.PresetSpec`."""
         topo, masses, flx = _spec_parts(spec)
         sym = spec.symmetric_edge_groups if tie_symmetric else None
         return cls.from_masses_and_fluxes(
@@ -2412,7 +2519,33 @@ class OpenCBM(CarbonBoxModel):
 
 
 class EffectiveCBM(CarbonBoxModel):
-    """Minimal gauge-free ``K``-box mammillary CBM wrapping :class:`EffectiveChart`."""
+    """Minimal gauge-free ``K``-box mammillary CBM wrapping :class:`EffectiveChart`.
+
+    Parameters
+    ----------
+    K : int, optional
+        Total reservoir count ``K >= 2`` (``Stratosphere``, ``Troposphere``, and ``K - 2`` sinks; default ``3``).
+    log_k_strat_to_trop, log_k_trop_to_strat : ArrayLike, optional
+        Scalar log atmosphere exchange rates in ``ln(yr^-1)``.
+    log_k_trop_to_sinks : ArrayLike, optional
+        Log uptake rates from ``Troposphere`` into the ``K - 2`` sinks in ``ln(yr^-1)``, shape ``(K - 2,)``.
+    sink_tau_params : ArrayLike, optional
+        Ordered timescale parameters mapping via cumulative ``softplus`` to ``ln tau_j`` (``tau_j`` in ``yr``), shape ``(K - 2,)``.
+    eta_strat : float, optional
+        Cosmic-ray stratospheric production fraction in ``(0, 1)`` (default ``0.70``).
+    trop_mass : float, optional
+        Fixed tropospheric ``12C`` inventory in ``GtC`` (default ``GUTTLER15_TROP_MASS_GTC``).
+    deep_sink_rate : ArrayLike, optional
+        Explicit non-negative open deep-sink loss rate in ``yr^-1``; ``None`` (default) calibrates smoothly to ``target_r_ref``.
+    target_r_ref : float, optional
+        Target global tropospheric specific activity ``R_ref`` in ``kg GtC^-1`` (default ``GUTTLER15_R_REF_KG_PER_GTC``).
+    decay_rate : float, optional
+        Radiocarbon decay constant ``lambda_14`` in ``yr^-1`` (default ``DECAY_CAMBRIDGE``).
+    q_std : float, optional
+        Reference cosmic-ray production rate ``Q_std`` in ``atoms cm^-2 s^-1`` (default ``DEFAULT_Q_STD``).
+    alpha_unit : float, optional
+        Conversion factor from ``atoms cm^-2 s^-1`` to ``kg yr^-1`` (default ``ALPHA_ATOMS_CM2_S_TO_KG_YR``).
+    """
 
     _expected_chart_cls = EffectiveChart
 
@@ -2433,7 +2566,27 @@ class EffectiveCBM(CarbonBoxModel):
 
 
 class SubspaceCBM(CarbonBoxModel):
-    """Flow-balanced Perron–Frobenius CBM restricted to a linear log-rate subspace via :class:`SubspaceChart`."""
+    """Flow-balanced Perron–Frobenius CBM restricted to a linear log-rate subspace via :class:`SubspaceChart`.
+
+    Parameters
+    ----------
+    topology : Topology
+        Strongly connected directed reservoir graph.
+    base_log_rates_free : Sequence[float] | ArrayLike
+        Anchor free log transfer rates ``theta_0`` in ``ln(yr^-1)``, shape ``(p_free,)``.
+    basis : ArrayLike
+        Linear subspace basis matrix ``B`` of shape ``(p_free, n_modes)``.
+    base_log_total_mass : float
+        Fixed total ``12C`` inventory ``ln M_tot`` in ``ln(GtC)``.
+    alpha : ArrayLike, optional
+        Dimensionless subspace mode amplitudes of shape ``(n_modes,)`` (default zeros).
+    prod_weights, prod_fractions : Sequence[float] | ArrayLike, optional
+        Non-negative cosmic-ray ``14C`` production weights (``prod_fractions`` is a deprecated alias).
+    tie_matrix, symmetric_edge_groups : optional
+        Linear or group-wise log-rate tying specification.
+    decay_rate : float, optional
+        Radiocarbon decay constant ``lambda_14`` in ``yr^-1`` (default ``DECAY_CAMBRIDGE``).
+    """
 
     _expected_chart_cls = SubspaceChart
 
@@ -2455,7 +2608,7 @@ class SubspaceCBM(CarbonBoxModel):
         )
 
     def log_rates_free(self) -> jax.Array:
-        """Current free log transfer rates ``ln k_free(alpha) = ln k_0 + B @ alpha``."""
+        """Current free log transfer rates ``ln k_free(alpha) = ln k_0 + B @ alpha`` in ``ln(yr^-1)``."""
         return self._base_chart().log_rates_free  # type: ignore[union-attr,no-any-return]
 
     def to_balanced_cbm(self) -> BalancedCBM:
@@ -2466,7 +2619,22 @@ class SubspaceCBM(CarbonBoxModel):
 
     @classmethod
     def from_fisher(cls, base_cbm: CarbonBoxModel, spectrum: Any, n_modes: int) -> SubspaceCBM:
-        """Construct a ``SubspaceCBM`` spanned by the leading ``n_modes`` Fisher loadings."""
+        """Construct a :class:`SubspaceCBM` spanned by the leading ``n_modes`` Fisher loadings.
+
+        Parameters
+        ----------
+        base_cbm : CarbonBoxModel
+            Flow-balanced model backed by :class:`BalancedChart` (including :class:`BalancedCBM`).
+        spectrum : FisherSpectrumResult
+            Fisher eigenspectrum providing ``parameter_loadings`` around ``base_cbm``.
+        n_modes : int
+            Number of leading modes ``n_modes >= 1`` to retain.
+
+        Returns
+        -------
+        SubspaceCBM
+            Subspace-restricted flow-balanced CBM initialized at ``alpha = 0``.
+        """
         if not (isinstance(base_cbm, CarbonBoxModel) and isinstance(base_cbm.chart, BalancedChart)):
             cname = type(base_cbm).__name__
             raise TypeError(f"from_fisher expects BalancedCBM/BalancedChart, got {cname}.")

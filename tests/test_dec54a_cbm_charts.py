@@ -19,6 +19,7 @@ if str(SRC) not in sys.path:
 
 jax.config.update("jax_enable_x64", True)
 
+from jax.typing import ArrayLike  # noqa: E402
 from ticktack.cbm import (  # noqa: E402
     BalancedCBM,
     BalancedChart,
@@ -35,11 +36,16 @@ from ticktack.cbm import (  # noqa: E402
     SubspaceCBM,
     SubspaceChart,
     Topology,
+    tarjan_scc,
 )
 from ticktack.fisher import cbm_fisher_spectrum  # noqa: E402
 from ticktack.likelihood import ParamSpec, ParameterSpace  # noqa: E402
 from ticktack.model import RadiocarbonModel  # noqa: E402
-from ticktack.presets import load_preset  # noqa: E402
+from ticktack.presets import (  # noqa: E402
+    calibrate_miyake17_ms_sink_rate,
+    load_preset,
+    load_preset_hdf5,
+)
 from ticktack.production import HarmonicSolar, MiyakeSpike, SteadyProduction  # noqa: E402
 from ticktack.solvers import ExactLinearSolver  # noqa: E402
 
@@ -2083,15 +2089,23 @@ def test_carbon_round5_review_regressions() -> None:
     for fn in (
         Topology.mammillary,
         Topology.one_box,
+        Topology.box_index,
         CarbonBoxModel.with_calibration,
         CarbonBoxModel.to_subspace,
         CarbonBoxModel.to_balanced,
         CarbonBoxModel.param_specs,
         CarbonBoxModel.effective,
         CarbonBoxModel.one_box,
+        SubspaceCBM.from_fisher,
+        tarjan_scc,
+        calibrate_miyake17_ms_sink_rate,
+        load_preset_hdf5,
     ):
         doc = fn.__doc__ or ""
         assert "Parameters" in doc and "Returns" in doc
+    for cls_obj in (FixedCBM, BalancedCBM, ReversibleCBM, OpenCBM, EffectiveCBM, SubspaceCBM):
+        doc = cls_obj.__doc__ or ""
+        assert "Parameters" in doc and "yr^-1" in doc and "GtC" in doc
 
     # 7. Round-6 regressions: duplicate topo indices, 0-edge tie_matrix, NaN/Inf leaf guards,
     #    with_calibration on EffectiveCBM & SubspaceChart(EffectiveChart), and B_1 @ B_2 composition
@@ -2152,6 +2166,73 @@ def test_carbon_round5_review_regressions() -> None:
     )
     with pytest.raises(ValueError, match="basis shape"):
         SubspaceChart(sc1, np.eye(4, 1))
+
+    # 8. Round-7 regressions: cbm.set leaf shape/None guards, EffectiveChart calibrate/zero-sink
+    #    leaf consistency, stable-tracer decay_rate == 0.0 smoothness, and traced deep_sink_rate guard
+    for bad_eff_set in [
+        lambda: CarbonBoxModel.effective(K=3).set("log_deep_sink_rate", -3.0),
+        lambda: CarbonBoxModel.effective(K=3, deep_sink_rate=0.0).set("log_deep_sink_rate", -3.0),
+        lambda: CarbonBoxModel.effective(K=3, deep_sink_rate=0.02).set("log_deep_sink_rate", None),
+        lambda: CarbonBoxModel.effective(K=3).set("chart.log_deep_sink_rate", -3.0),
+        lambda: eqx.tree_at(
+            lambda c: c.log_deep_sink_rate,
+            EffectiveChart(K=3),
+            jnp.asarray(-3.0, dtype=jnp.float64),
+            is_leaf=lambda x: x is None,
+        )._validate_leaves(),
+    ]:
+        with pytest.raises(ValueError):
+            bad_eff_set()
+
+    class _CustomVecChart(CBMChart):
+        theta: jax.Array
+
+        def __init__(self, theta: ArrayLike):
+            self.theta = jnp.asarray(theta, dtype=jnp.float64)
+
+        def edge_rates(self, topology: Topology) -> jax.Array:
+            return jnp.exp(self.theta)
+
+        def reservoir_masses(self, topology: Topology) -> jax.Array:
+            return jnp.ones((topology.n_boxes,), dtype=jnp.float64)
+
+    custom_cbm = CarbonBoxModel(topo_sym, _CustomVecChart([0.1, 0.2, 0.3, 0.4]))
+    with pytest.raises(ValueError, match="theta shape"):
+        custom_cbm.set("theta", [0.1, 0.2])
+    # Whole-chart replacement via cbm.set("chart", ...) / cbm.set(chart=...) remains allowed
+    swapped = cbm_b.set("chart", rc)
+    assert isinstance(swapped.chart, ReversibleChart)
+    assert isinstance(cbm_b.set(chart=rc).chart, ReversibleChart)
+
+    with pytest.raises(ValueError, match="concrete"):
+        jax.jit(lambda d: EffectiveChart(K=3, deep_sink_rate=d))(0.02)
+
+    for k_zero_lam in (2, 3, 4):
+        eff_lam0 = CarbonBoxModel.effective(K=k_zero_lam, decay_rate=0.0)
+        s_lam0 = np.asarray(eff_lam0.sink_rates(), dtype=np.float64)
+        assert np.all(np.isfinite(s_lam0)) and s_lam0[-1] > 0.0
+        assert float(eff_lam0.reference_specific_activity()) == pytest.approx(
+            GUTTLER15_R_REF_KG_PER_GTC, rel=1e-12
+        )
+
+    def _sink_sum_lam0(c: CarbonBoxModel) -> jax.Array:
+        return jnp.sum(c.sink_rates())
+
+    eff3_lam0 = CarbonBoxModel.effective(K=3, decay_rate=0.0)
+    g_rref = float(
+        eqx.filter_grad(lambda c: c.reference_specific_activity())(eff3_lam0).chart.log_k_trop_to_sinks[0]  # type: ignore[union-attr]
+    )
+    assert abs(g_rref) < 1e-14
+    g_lam0 = float(eqx.filter_grad(_sink_sum_lam0)(eff3_lam0).chart.log_k_trop_to_sinks[0])  # type: ignore[union-attr]
+    h_fd = 1e-4
+    kup0 = float(eff3_lam0.log_k_trop_to_sinks[0])
+    fd_lam0 = (
+        -float(_sink_sum_lam0(eff3_lam0.set("log_k_trop_to_sinks", [kup0 + 2 * h_fd])))
+        + 8.0 * float(_sink_sum_lam0(eff3_lam0.set("log_k_trop_to_sinks", [kup0 + h_fd])))
+        - 8.0 * float(_sink_sum_lam0(eff3_lam0.set("log_k_trop_to_sinks", [kup0 - h_fd])))
+        + float(_sink_sum_lam0(eff3_lam0.set("log_k_trop_to_sinks", [kup0 - 2 * h_fd])))
+    ) / (12.0 * h_fd)
+    assert g_lam0 == pytest.approx(fd_lam0, rel=1e-10, abs=1e-14)
 
 
 
