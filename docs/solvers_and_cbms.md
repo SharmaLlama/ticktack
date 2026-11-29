@@ -12,22 +12,50 @@ Every `CarbonBoxModel` holds a static `Topology` PyTree defining the directed re
 
 ### Constrained Rate Parametrizations
 
-Rather than exposing raw matrix entries that can violate mass conservation or positivity during gradient steps, `ticktack 2.0` provides six immutable `CarbonBoxModel` classes:
+Rather than exposing raw matrix entries that can violate mass conservation or positivity during gradient steps, `ticktack 2.0` pairs a static `Topology` (`Topology.mammillary(K)`, `Topology.one_box(...)`, or custom graphs) with one of six `CBMChart` coordinate charts inside `CarbonBoxModel(topology, chart)`. Models can be constructed via `load_preset(name, chart=...)`, `CarbonBoxModel.from_boxes(...)`, `CarbonBoxModel.effective(...)`, `CarbonBoxModel.one_box(...)`, `cbm.to_subspace(...)`, direct chart imports from `ticktack.cbm`, or the compatible `*CBM` subclasses (`load_preset(name, kind=...)` is deprecated and will be removed in a future release in favour of `chart=...`):
 
-| Class | Free Parameters | Physical Constraint Enforced | Typical Use Case |
+| Chart / Class | Free Parameters | Physical Constraint Enforced | Typical Use Case |
 | :--- | :--- | :--- | :--- |
-| `FixedCBM` | $0$ | Frozen reservoir masses $\mathbf{M}$ and fluxes $F_{i \to j}$ | Standard Miyake / solar / IFT production inference with fixed `Brehm21` or `Guttler15` transport |
-| `BalancedCBM` | $|\mathcal{E}|$ directed log rates (`log_rates_free`, or $p \le |\mathcal{E}|$ tied groups) + $\ln M_{\text{tot}}$ | Pre-industrial $^{12}\text{C}$ mass balance $\sum_j M_j k_{j \to i} = M_i \sum_j k_{i \to j}$ via [Perron–Frobenius](https://en.wikipedia.org/wiki/Perron%E2%80%93Frobenius_theorem) null-vector stationary masses | Sensitivity analysis & Fisher spectrum on directed multi-box topologies (`Brehm21` has 56 directed free rates, or 39 when the 17 equal-rate N/S pairs are tied via `tie_symmetric_edges=True`) |
-| `ReversibleCBM` | $(n - 1)$ log mass ratios + $|\mathcal{E}_{\text{undir}}|$ symmetric log fluxes (`log_sym_fluxes`) + $\ln M_{\text{tot}}$ | Detailed balance $M_i k_{i \to j} = M_j k_{j \to i}$, guaranteeing real negative eigenvalues of $A$ ($M^{1/2}$ similarity to a negative-definite symmetric matrix) | Non-oscillatory reversible carbon-exchange priors |
-| `OpenCBM` | Directed log rates + non-negative sink vector $\mathbf{s} \ge 0$ | Irreversible sediment burial / carbonate weathering sinks on top of closed transport | Million-year / glacial–interglacial open-system experiments |
-| `EffectiveCBM(K)` | $2K - 2$ unconstrained log rates | Minimal star-graph (mammillary) topology with zero similarity-gauge redundancy; exact reduction only for reversible webs, and an approximation (`0.044‰` RMS in tests) for non-reversible webs (see [Fisher Information & EffectiveCBMs](fisher_and_effective_cbm.md)) | Joint carbon-cycle + production inference & Bayesian model comparison |
-| `SubspaceCBM` (`FisherSubspaceCBM`) | $m$ unconstrained mode amplitudes `alpha` | Perron–Frobenius mass balance restricted to the top $m$ Schur-marginalized Fisher log-rate eigenmodes (`SubspaceCBM.from_fisher`) | Joint full-topology uncertainty propagation without sampling poorly conditioned directions |
+| `FixedChart` / `FixedCBM` | $0$ (frozen in inference) | Directly specified reservoir masses $\mathbf{M}$ ($\text{GtC}$), gross fluxes $F_{i \to j}$ ($\text{GtC yr}^{-1}$), and optional sink rates ($\text{yr}^{-1}$) | Standard Miyake / solar / IFT production inference with fixed `Brehm21` or `Guttler15` transport |
+| `BalancedChart` / `BalancedCBM` | $|\mathcal{E}|$ directed log rates (`log_rates_free`, or $p \le |\mathcal{E}|$ tied groups) + $\ln M_{\text{tot}}$ | Pre-industrial $^{12}\text{C}$ mass balance $\sum_j M_j k_{j \to i} = M_i \sum_j k_{i \to j}$ via [Perron–Frobenius](https://en.wikipedia.org/wiki/Perron%E2%80%93Frobenius_theorem) null-vector stationary masses | Sensitivity analysis & Fisher spectrum on directed multi-box topologies (`Brehm21` has 56 directed free rates, or 39 when the 17 equal-rate N/S pairs are tied via `tie_symmetric_edges=True`) |
+| `ReversibleChart` / `ReversibleCBM` | $n$ log reservoir masses (`log_masses`) + $|\mathcal{E}_{\text{undir}}|$ symmetric log fluxes (`log_sym_fluxes`), with a 1D global mass–flux scale gauge $(\mathbf{1}_n, \mathbf{1}_{|\mathcal{E}_{\text{undir}}|})$ | Detailed balance $M_i k_{i \to j} = M_j k_{j \to i} = F_{ij}$, guaranteeing real negative eigenvalues of $A$ ($M^{1/2}$ similarity to a negative-definite symmetric matrix) | Non-oscillatory reversible carbon-exchange priors (`include_masses=True` with finite `prior_sd` preserves all $(n - 1) + |\mathcal{E}_{\text{undir}}|$ physical degrees of freedom while regularizing the 1D scale gauge; `include_masses=False` holds all inventories and $n - 1$ mass ratios $M_i / M_j$ fixed so only symmetric fluxes vary) |
+| `OpenChart` / `OpenCBM` | Directed log rates (`log_rates_free`) + $\ln M_{\text{tot}}$ + open-box log sink rates (`log_sink_rates`) | Irreversible deep-ocean / sediment burial first-order loss $k_{\text{sink}} > 0$ ($\text{yr}^{-1}$) atop flow-balanced inter-box transport | Truncated shallow-box models (`Miyake17`), 1-box models (`CarbonBoxModel.one_box`), and open-system carbon-loss experiments |
+| `EffectiveChart` / `EffectiveCBM` (`CarbonBoxModel.effective(K)`) | $2K - 2$ unconstrained parameters (`log_k_strat_to_trop`, `log_k_trop_to_strat`, `log_k_trop_to_sinks`, ordered `softplus` `sink_tau_params`, plus optional `log_deep_sink_rate`) | Minimal star-graph (mammillary) `Topology.mammillary(K)` with zero similarity-gauge redundancy, smooth $C^\infty$ deep-sink calibration to $R_{\text{ref}}$, and nominal prior centring (`center="nominal"`); exact reduction for reversible webs and an approximation (`0.044‰` RMS in tests) for non-reversible webs (see [Fisher Information & EffectiveCBMs](fisher_and_effective_cbm.md)) | Joint carbon-cycle + production inference & Bayesian model comparison |
+| `SubspaceChart` / `SubspaceCBM` (`FisherSubspaceCBM`) | $m$ unconstrained mode amplitudes `alpha` (sole dynamic JAX leaf via `eqx.partition`) | Restricts active unconstrained coordinates of any mutable chart (`BalancedChart`, `ReversibleChart`, `OpenChart`, `EffectiveChart`) along $\boldsymbol{\theta}(\boldsymbol{\alpha}) = \boldsymbol{\theta}_0 + B\boldsymbol{\alpha}$ (`cbm.to_subspace(spectrum_or_basis, n_modes=m)`, `cbm.with_alpha(...)`, `cbm.unproject()`; `FixedChart` raises `ValueError` — convert via `.to_balanced()` first) | Direct MAP/NUTS/SMC subspace uncertainty propagation over mutable charts; tangent-linear GP operators (`LinearizedDCTOperator`, `fit_subspace_cbm_gp`) currently require a `BalancedChart`-backed `SubspaceCBM` (returned automatically by `cbm.to_subspace(...)` on `BalancedChart`) |
 
-In `BalancedCBM`, unconstrained coordinates `log_rates_free` parametrize the directed first-order transfer rates $k_{i \to j} > 0$ (optionally tied across equal-rate hemispheric edge pairs via `tie_matrix`) on any strongly connected graph $\mathcal{G}$; solving for the unique positive [Perron–Frobenius](https://en.wikipedia.org/wiki/Perron%E2%80%93Frobenius_theorem) right null-vector of the conservative rate matrix yields the stationary reservoir $^{12}\text{C}$ fractions $M_i / M_{\text{tot}}$ automatically so Kirchhoff inflow equals outflow at every node without constrained optimization.
+In `BalancedChart` (`BalancedCBM`), unconstrained coordinates `log_rates_free` parametrize the directed first-order transfer rates $k_{i \to j} > 0$ (optionally tied across equal-rate hemispheric edge pairs via `tie_matrix`) on any strongly connected graph $\mathcal{G}$; solving for the unique positive [Perron–Frobenius](https://en.wikipedia.org/wiki/Perron%E2%80%93Frobenius_theorem) right null-vector of the conservative rate matrix yields the stationary reservoir $^{12}\text{C}$ fractions $M_i / M_{\text{tot}}$ automatically so Kirchhoff inflow equals outflow at every node without constrained optimization.
 
-Two properties of the published non-reversible `BalancedCBM` presets should be noted:
+```python
+import ticktack as tt
+from ticktack.cbm import EffectiveChart  # *Chart classes are imported from ticktack.cbm
 
-- **Eigenvalue realness**: For `Brehm21` and `Guttler15`, all eigenvalues of the generator $A$ are real at the nominal published rates, but realness is a property of the nominal rates only and is not guaranteed away from them. Under the assumed fiducial log-rate prior width `prior_cbm_sd = 0.35`, about `23%` of `Brehm21` draws and `0.3%` of `Guttler15` draws exhibit complex-conjugate eigenvalue pairs. Only detailed-balance models (`ReversibleCBM`, `EffectiveCBM`) guarantee a strictly real negative spectrum across all parameter values.
+# Load a literature preset on a chosen coordinate chart (preferred over deprecated kind=...)
+cbm_b21 = tt.load_preset("Brehm21", chart="balanced", tie_symmetric_edges=True)
+
+# Construct a minimal 3-box mammillary EffectiveChart model or a calibrated 1-box open model
+cbm_eff = tt.CarbonBoxModel.effective(K=3)
+cbm_1box = tt.CarbonBoxModel.one_box(mass=501.5, chart="open")
+
+# Project any mutable CBMChart onto a low-dimensional subspace and unproject back
+cbm_sub = cbm_eff.to_subspace(n_modes=2).with_alpha([0.15, -0.10])
+cbm_eff_shifted = cbm_sub.unproject()
+
+# Or build a custom CarbonBoxModel directly by reservoir name (GtC and GtC yr^-1)
+cbm_custom = tt.CarbonBoxModel.from_boxes(
+    masses={"Stratosphere": 90.0, "Troposphere": 510.0, "Ocean": 38000.0},
+    fluxes=[
+        ("Stratosphere", "Troposphere", 45.0),
+        ("Troposphere", "Stratosphere", 45.0),
+        ("Troposphere", "Ocean", 60.0),
+        ("Ocean", "Troposphere", 60.0),
+    ],
+    chart="reversible",
+)
+```
+
+Two properties of the published non-reversible `BalancedChart` / `BalancedCBM` presets should be noted:
+
+- **Eigenvalue realness**: For `Brehm21` and `Guttler15`, all eigenvalues of the generator $A$ are real at the nominal published rates, but realness is a property of the nominal rates only and is not guaranteed away from them. Under the assumed fiducial log-rate prior width `prior_cbm_sd = 0.35`, about `23%` of `Brehm21` draws and `0.3%` of `Guttler15` draws exhibit complex-conjugate eigenvalue pairs. Only detailed-balance models (`ReversibleChart` / `ReversibleCBM`, `EffectiveChart` / `EffectiveCBM`) guarantee a strictly real negative spectrum across all parameter values.
 - **Approximate north/south symmetry of `Brehm21`**: The north/south quotient of `Brehm21` is approximate, not exact. Its hemispheric rate submatrices differ by about `6%` in relative Frobenius norm, and some paired hemispheric rates differ by `30–60%` (for example, `Troposphere -> Short-lived biota` differs by `57%` and `Troposphere -> Surface Water` by `33%`). Setting `tie_symmetric_edges=True` ties only the `17` pairs whose nominal rates match (`39` free rates).
 
 ---
