@@ -54,9 +54,8 @@ __all__ = [
 ProdWeightsArg = Sequence[float] | ArrayLike | None
 TieGroupsArg = Sequence[Sequence[int]] | None
 
-_HEMI_MAP = {
-    "none": "none", "": "none", "global": "none", "north": "north", "n": "north", "nh": "north",
-    "south": "south", "s": "south", "sh": "south"}
+_HEMI_MAP = {"none": "none", "": "none", "global": "none", "north": "north", "n": "north",
+             "nh": "north", "south": "south", "s": "south", "sh": "south"}
 _TROP_BOX_NAMES = frozenset({"troposphere", "trop"})
 _STRAT_BOX_NAMES = frozenset({"stratosphere", "strat"})
 _DEFAULT_PROD_BOX_NAMES = _STRAT_BOX_NAMES | _TROP_BOX_NAMES
@@ -439,8 +438,7 @@ def _resolve_legacy_prod_kw(
 
 def _resolve_prod_weights(topology: Topology, prod_weights: ProdWeightsArg) -> tuple[float, ...]:
     if prod_weights is None:
-        m_p = len(topology.prod_box_indices)
-        return (1.0 / m_p,) * m_p
+        return (1.0 / len(topology.prod_box_indices),) * len(topology.prod_box_indices)
     pw_arr = np.asarray(prod_weights, dtype=np.float64)
     if not np.all(np.isfinite(pw_arr)) or np.any(pw_arr < 0.0):
         raise ValueError("prod_weights must be finite and non-negative.")
@@ -516,6 +514,11 @@ _ZDX_OPS: dict[str, Any] = {
     "add": lambda a, b: a + b, "multiply": lambda a, b: a * b,
     "divide": lambda a, b: a / b, "power": lambda a, b: a ** b,
     "min": jnp.minimum, "max": jnp.maximum}
+
+
+def _leaf_count(tree: Any) -> int:
+    lvs = jax.tree_util.tree_leaves(eqx.filter(tree, eqx.is_inexact_array))
+    return sum(int(x.size) for x in lvs)
 
 
 class _ValidatedCBMBase(zdx.Base):
@@ -623,8 +626,7 @@ class CBMChart(_ValidatedCBMBase):
 
     def active_parameter_mask(self) -> np.ndarray:
         """Boolean mask excluding coordinate-aligned gauge leaves (``_PerronChart.log_total_mass``) and frozen ``FixedChart`` leaves."""
-        leaves = jax.tree_util.tree_leaves(eqx.filter(self, eqx.is_inexact_array))
-        return np.ones((sum(int(x.size) for x in leaves),), dtype=bool)
+        return np.ones((_leaf_count(self),), dtype=bool)
 
     def param_specs(self, prefix: str = "cbm", **kwargs: Any) -> tuple[Any, ...]:
         if kwargs:
@@ -752,8 +754,7 @@ class FixedChart(CBMChart):
         _require_1d(self.sink_rates_arr, topology.n_boxes, "sink_rates", strict_pos=False)
 
     def active_parameter_mask(self) -> np.ndarray:
-        leaves = jax.tree_util.tree_leaves(eqx.filter(self, eqx.is_inexact_array))
-        return np.zeros((sum(int(x.size) for x in leaves),), dtype=bool)
+        return np.zeros((_leaf_count(self),), dtype=bool)
 
     def reservoir_masses(self, topology: Topology) -> jax.Array:
         return self.masses
@@ -1120,10 +1121,10 @@ DeepSinkMode = Literal["calibrated", "frozen_zero", "explicit"]
 
 
 class _EffectiveNominals(NamedTuple):
-    k_strat_to_trop: float
-    k_trop_to_strat: float
-    k_trop_to_sinks: tuple[float, ...]
-    sink_tau_params: tuple[float, ...]
+    k_strat_to_trop: float | None
+    k_trop_to_strat: float | None
+    k_trop_to_sinks: tuple[float, ...] | None
+    sink_tau_params: tuple[float, ...] | None
     log_deep_sink_rate: float | None = None
 
 
@@ -1145,9 +1146,9 @@ def _cal_val(val: float | None, cur: float, name: str) -> float:
     return cur if val is None else _require_pos_scalar(val, name, "EffectiveChart")
 
 
-def _snap_nom(arr: jax.Array, fallback: Any = None) -> Any:
+def _snap_nom(arr: jax.Array) -> Any:
     if isinstance(arr, jax.core.Tracer):
-        return fallback
+        return None
     v = np.asarray(arr, dtype=np.float64)
     return float(v) if v.ndim == 0 else tuple(float(x) for x in v)
 
@@ -1236,10 +1237,8 @@ class EffectiveChart(CBMChart):
         self._validate_leaves()
         nom_ds = None if self.log_deep_sink_rate is None else _snap_nom(self.log_deep_sink_rate)
         self._nominals = _EffectiveNominals(
-            _snap_nom(self.log_k_strat_to_trop, nom.k_strat_to_trop),
-            _snap_nom(self.log_k_trop_to_strat, nom.k_trop_to_strat),
-            _snap_nom(self.log_k_trop_to_sinks, nom.k_trop_to_sinks),
-            _snap_nom(self.sink_tau_params, nom.sink_tau_params), nom_ds)
+            _snap_nom(self.log_k_strat_to_trop), _snap_nom(self.log_k_trop_to_strat),
+            _snap_nom(self.log_k_trop_to_sinks), _snap_nom(self.sink_tau_params), nom_ds)
 
     @property
     def calibrate_deep_sink(self) -> bool:
@@ -1414,7 +1413,7 @@ class SubspaceChart(CBMChart):
     def __init__(self, base_chart: CBMChart, basis: ArrayLike, *, alpha: ArrayLike | None = None):
         if not isinstance(base_chart, CBMChart):
             raise TypeError(f"base_chart must be a CBMChart, got {type(base_chart).__name__}.")
-        basis_arr = np.asarray(basis, dtype=np.float64)
+        basis_arr = np.asarray(_f64(basis, "basis"), dtype=np.float64)
         if basis_arr.ndim != 2 or not np.all(np.isfinite(basis_arr)):
             raise ValueError(f"basis must be a finite 2D matrix, got shape {basis_arr.shape}.")
         if isinstance(base_chart, SubspaceChart):
@@ -1862,8 +1861,7 @@ class CarbonBoxModel(_ValidatedCBMBase):
         """
         if isinstance(self.chart, CBMChart):
             return self.chart.active_parameter_mask()
-        leaves = jax.tree_util.tree_leaves(eqx.filter(self, eqx.is_inexact_array))
-        return np.ones((sum(int(x.size) for x in leaves),), dtype=bool)
+        return np.ones((_leaf_count(self),), dtype=bool)
 
     def box_index(self, name: str = "Troposphere", hemisphere: str | None = None) -> int:
         """Return integer reservoir index matching ``name`` and optional ``hemisphere``."""
@@ -2116,13 +2114,9 @@ class CarbonBoxModel(_ValidatedCBMBase):
         """
         if isinstance(self.chart, CBMChart):
             return self.chart.param_specs(prefix=prefix, **kwargs)
-        leaves = jax.tree_util.tree_leaves(eqx.filter(self, eqx.is_inexact_array))
-        if any(int(x.size) > 0 for x in leaves):
+        if _leaf_count(self) > 0:
             raise NotImplementedError(f"{type(self).__name__} must implement param_specs().")
-        if kwargs:
-            bad = sorted(kwargs)
-            raise TypeError(f"{type(self).__name__}.param_specs() got unexpected keyword(s): {bad}")
-        return ()
+        return CBMChart.param_specs(self, prefix=prefix, **kwargs)  # type: ignore[arg-type]
 
     def summary(self) -> str:
         """Format a plain-text reservoir summary table (mass, residence time, sink, steady-state ``Delta14C``)."""
@@ -2161,9 +2155,10 @@ class CarbonBoxModel(_ValidatedCBMBase):
         decay_rate : float, optional
             Radiocarbon decay constant ``lambda_14`` in ``yr^-1`` (default ``DECAY_CAMBRIDGE``).
         target_r_ref, q_std, alpha_unit : float, optional
-            Calibration constants in ``kg GtC^-1``, ``atoms cm^-2 s^-1``, and ``kg yr^-1`` when
-            ``deep_sink_rate`` is ``None`` (passing explicit ``deep_sink_rate`` fixes the sink rate
-            directly without calibrating to ``target_r_ref`` and rejects calibration overrides).
+            Calibration constants in ``kg GtC^-1``, ``atoms cm^-2 s^-1``, and
+            ``kg yr^-1 (atoms cm^-2 s^-1)^-1`` when ``deep_sink_rate`` is ``None`` (passing
+            explicit ``deep_sink_rate`` fixes the sink rate directly without calibrating to
+            ``target_r_ref`` and rejects calibration overrides).
         **chart_kwargs : Any
             Forwarded to :class:`EffectiveChart` (``log_k_*``, ``sink_tau_params``, ``eta_strat``,
             ``trop_mass`` in ``GtC``, and ``deep_sink_rate`` in ``yr^-1``).
@@ -2202,7 +2197,8 @@ class CarbonBoxModel(_ValidatedCBMBase):
         target_r_ref : float, optional
             Target specific activity ``R_ref`` in ``kg GtC^-1`` used when ``sink_rate`` is ``None``.
         q_std, alpha_unit : float, optional
-            Reference production (``atoms cm^-2 s^-1``) and unit factor (``kg yr^-1``) for calibration.
+            Reference production (``atoms cm^-2 s^-1``) and conversion factor
+            (``kg yr^-1 (atoms cm^-2 s^-1)^-1``) for calibration.
         name : str, optional
             Reservoir name (default ``"Troposphere"``).
         chart : {"open", "fixed"}, optional
@@ -2292,7 +2288,9 @@ class CarbonBoxModel(_ValidatedCBMBase):
         fluxes : Sequence[tuple[key, key, float]]
             Directed gross ``12C`` inter-box fluxes in ``GtC yr^-1`` (strictly positive).
         production, sinks : Mapping[key, float] | Sequence[float], optional
-            Cosmic-ray ``14C`` weights and open loss rates ``k_sink`` in ``yr^-1``.
+            Cosmic-ray ``14C`` weights (defaulting when ``production=None`` to a ``0.70 / 0.30``
+            stratosphere–troposphere split if matching stratosphere reservoir(s) exist, else
+            uniform across ``troposphere``) and open loss rates ``k_sink`` in ``yr^-1``.
         troposphere : key | Sequence[key], optional
             Reservoir key(s) defining global reference tropospheric box(es) ``T``.
         chart : {"fixed", "balanced", "reversible", "open"}, optional
@@ -2304,8 +2302,8 @@ class CarbonBoxModel(_ValidatedCBMBase):
         if not items:
             raise ValueError("masses must be non-empty with finite strictly positive values.")
         has_hemi, names, hemis, lookup = _parse_reservoir_items(items)
-        m_arr = np.asarray(_require_1d([float(m) for _, m in items], len(names), "masses"))
-        flx_arr = np.asarray(_require_1d([float(f) for _, _, f in fluxes], len(fluxes), "fluxes"))
+        m_arr = np.asarray(_require_1d([m for _, m in items], len(names), "masses"))
+        flx_arr = np.asarray(_require_1d([f for _, _, f in fluxes], len(fluxes), "fluxes"))
         src_l = [_lookup_box(s_k, lookup) for s_k, _, _ in fluxes]
         dst_l = [_lookup_box(d_k, lookup) for _, d_k, _ in fluxes]
         trop_idx = _resolve_troposphere_indices(troposphere, names, hemis, has_hemi, lookup)
@@ -2585,7 +2583,8 @@ class EffectiveCBM(CarbonBoxModel):
     trop_mass : float, optional
         Fixed tropospheric ``12C`` inventory in ``GtC`` (default ``GUTTLER15_TROP_MASS_GTC``).
     target_r_ref, q_std, alpha_unit : float, optional
-        Optional calibration constants in ``kg GtC^-1``, ``atoms cm^-2 s^-1``, and ``kg yr^-1``.
+        Optional calibration constants in ``kg GtC^-1``, ``atoms cm^-2 s^-1``, and
+        ``kg yr^-1 (atoms cm^-2 s^-1)^-1``.
     deep_sink_rate : ArrayLike, optional
         Explicit non-negative deep-sink rate in ``yr^-1`` (``None`` calibrates to ``target_r_ref``).
     decay_rate : float, optional
@@ -2603,12 +2602,11 @@ class EffectiveCBM(CarbonBoxModel):
         deep_sink_rate: ArrayLike | None = None, decay_rate: float = DECAY_CAMBRIDGE,
         q_std: float | None = None, alpha_unit: float | None = None):
         m = CarbonBoxModel.effective(
-            K=K, log_k_strat_to_trop=log_k_strat_to_trop,
-            log_k_trop_to_strat=log_k_trop_to_strat,
-            log_k_trop_to_sinks=log_k_trop_to_sinks, sink_tau_params=sink_tau_params,
-            eta_strat=eta_strat, trop_mass=trop_mass, deep_sink_rate=deep_sink_rate,
-            decay_rate=decay_rate, target_r_ref=target_r_ref, q_std=q_std,
-            alpha_unit=alpha_unit)
+            K, decay_rate=decay_rate, target_r_ref=target_r_ref, q_std=q_std,
+            alpha_unit=alpha_unit, log_k_strat_to_trop=log_k_strat_to_trop,
+            log_k_trop_to_strat=log_k_trop_to_strat, log_k_trop_to_sinks=log_k_trop_to_sinks,
+            sink_tau_params=sink_tau_params, eta_strat=eta_strat, trop_mass=trop_mass,
+            deep_sink_rate=deep_sink_rate)
         super().__init__(m.topology, m.chart, decay_rate=m.decay_rate)  # type: ignore[arg-type]
 
 

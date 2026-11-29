@@ -2380,6 +2380,63 @@ def test_carbon_round5_review_regressions() -> None:
     assert sub_rev_p.base_log_total_mass == pytest.approx(7.25, rel=1e-14)
     np.testing.assert_allclose(sub_rev_p.base_log_rates_free, [-0.4, -1.1, 0.3, -0.8], rtol=1e-14)
 
+    # 11. Round-9 Carbon review regressions: JIT-constructed EffectiveChart nominal fallback,
+    #     non-Troposphere PresetSpec exact 0-ULP flux_matrix & matrix_A, SubspaceChart boolean
+    #     basis/alpha guards, and from_boxes boolean masses/fluxes rejection.
+    import warnings
+    from ticktack.presets import PresetSpec
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        m_jit_eff = eqx.filter_jit(
+            lambda x0, x1: CarbonBoxModel.effective(
+                K=3, log_k_strat_to_trop=x0, log_k_trop_to_sinks=x1
+            )
+        )(jnp.asarray(-0.33, dtype=jnp.float64), jnp.array([-1.25], dtype=jnp.float64))
+    assert hash(jax.tree_util.tree_structure(m_jit_eff)) is not None
+    sp_jit = m_jit_eff.param_specs(prior_sd=0.35, center="nominal")
+    assert float(np.asarray(sp_jit[0].prior_mean)) == pytest.approx(-0.33, rel=1e-14)
+    np.testing.assert_allclose(np.asarray(sp_jit[2].prior_mean), [-1.25], rtol=1e-14)
+
+    spec_notrop = PresetSpec(
+        "TwoBoxOcean",
+        ("Atmosphere", "Ocean"),
+        ("None", "None"),
+        (49.0, 98.0),
+        ((0, 1, 1.0), (1, 0, 1.0)),
+        (1.0, 0.0),
+        (0.0, 0.0),
+    )
+    assert float(spec_notrop.flux_matrix()[0, 1]) == 1.0  # exact 0-ULP despite (1.0/49.0)*49.0 != 1.0
+    np.testing.assert_array_equal(spec_notrop.kirchhoff_imbalance(), [0.0, 0.0])
+    assert spec_notrop.matrix_A().shape == (2, 2)
+    assert spec_notrop.steady_state_c14().shape == (2,)
+    with pytest.raises(ValueError, match="no Troposphere"):
+        _ = spec_notrop.trop_box_indices
+    with pytest.raises(ValueError, match="no Troposphere"):
+        _ = spec_notrop.reference_specific_activity()
+    spec_short_trop = PresetSpec(
+        "ShortTrop", ("Strat", "Trop"), ("None", "None"), (90.0, 510.0),
+        ((0, 1, 45.0), (1, 0, 45.0)), (0.7, 0.3), (0.0, 0.0),
+    )
+    assert spec_short_trop.trop_box_indices == (1,)
+
+    for bad_bool_sub_or_boxes in [
+        lambda: SubspaceChart(bc, np.ones((4, 2), dtype=bool)),
+        lambda: SubspaceChart(bc, np.eye(4, 2), alpha=[True, False]),  # type: ignore[arg-type]
+        lambda: SubspaceChart(bc, np.eye(4, 2)).with_alpha([True, False]),  # type: ignore[arg-type]
+        lambda: CarbonBoxModel.from_boxes(
+            masses={"Stratosphere": True, "Troposphere": 510.0},
+            fluxes=[("Stratosphere", "Troposphere", 45.0), ("Troposphere", "Stratosphere", 45.0)],
+        ),
+        lambda: CarbonBoxModel.from_boxes(
+            masses={"Stratosphere": 90.0, "Troposphere": 510.0},
+            fluxes=[("Stratosphere", "Troposphere", True), ("Troposphere", "Stratosphere", 45.0)],
+        ),
+    ]:
+        with pytest.raises(ValueError, match="(?i)boolean"):
+            bad_bool_sub_or_boxes()
+
 
 
 

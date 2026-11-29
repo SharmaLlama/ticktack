@@ -35,8 +35,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from .cbm import (
-    CarbonBoxModel, FixedChart, Topology, _build_tie_matrix,
-    _require_decay_rate, _require_pos_scalar)
+    CarbonBoxModel, FixedChart, Topology, _TROP_BOX_NAMES, _build_tie_matrix,
+    _norm_box_token, _require_decay_rate, _require_pos_scalar)
 from .constants import (
     ALPHA_ATOMS_CM2_S_TO_KG_YR as _DEFAULT_ALPHA_UNIT, DECAY_CAMBRIDGE as _DECAY_CAMBRIDGE,
     DECAY_KUTSCHERA as _DECAY_KUTSCHERA, DEFAULT_Q_STD as _DEFAULT_Q_STD)
@@ -45,6 +45,10 @@ LEGACY_V1_C14_OVER_C12_RATIO: float = 14.003242 / 12.0
 PresetName = Literal["Guttler15", "Brehm21", "Buntgen18", "Miyake17"]
 Miyake17Closure = Literal["open_ocean_sink", "closed_shallow"]
 PRESET_NAMES: tuple[PresetName, ...] = ("Guttler15", "Brehm21", "Buntgen18", "Miyake17")
+
+
+def _trop_indices(names: tuple[str, ...]) -> tuple[int, ...]:
+    return tuple(i for i, b in enumerate(names) if _norm_box_token(b) in _TROP_BOX_NAMES)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -108,7 +112,7 @@ class PresetSpec:
     @property
     def trop_box_indices(self) -> tuple[int, ...]:
         """Indices of tropospheric boxes used to define global ``R_ref``."""
-        idx = tuple(i for i, b in enumerate(self.box_names) if b.lower() == "troposphere")
+        idx = _trop_indices(self.box_names)
         if not idx:
             raise ValueError(f"Preset {self.name!r} has no Troposphere box.")
         return idx
@@ -127,8 +131,12 @@ class PresetSpec:
                 return i
         raise KeyError(f"No box matching {box_name!r} ({hemisphere!r}) in {self.name!r}.")
 
-    def _to_cbm(self, decay_rate: float = _DECAY_CAMBRIDGE) -> Any:
-        topo = Topology.from_spec(self, check_scc=False)
+    def _to_cbm(self, decay_rate: float = _DECAY_CAMBRIDGE, *, req_trop: bool = False) -> Any:
+        t_idx = self.trop_box_indices if req_trop else (_trop_indices(self.box_names) or (0,))
+        topo = Topology(
+            self.box_names, [s for s, _, _ in self.edges], [d for _, d, _ in self.edges],
+            hemispheres=self.hemispheres, prod_box_indices=self.prod_box_indices or (0,),
+            trop_box_indices=t_idx, check_scc=False)
         chart = FixedChart(
             topo, self.masses, [float(f) for _, _, f in self.edges],
             prod_weights=self.prod_coefficients, sink_rates=self.sink_rates)
@@ -136,11 +144,15 @@ class PresetSpec:
 
     def flux_matrix(self) -> jax.Array:
         """Return dense ``(n, n)`` 12C flux matrix ``F`` in GtC/yr (``F[i, j]`` is ``i -> j``)."""
-        return self._to_cbm().flux_matrix()
+        F = np.zeros((self.n_boxes, self.n_boxes), dtype=np.float64)
+        for s, d, flx in self.edges:
+            F[s, d] = flx
+        return jnp.asarray(F, dtype=jnp.float64)
 
     def kirchhoff_imbalance(self) -> jax.Array:
         """Return per-box net outgoing minus incoming 12C flux ``sum_j F_ij - sum_j F_ji``."""
-        return self._to_cbm().kirchhoff_residual()
+        F = self.flux_matrix()
+        return jnp.sum(F, axis=1) - jnp.sum(F, axis=0)
 
     def rate_matrix_K(self) -> jax.Array:
         """Return ``(n, n)`` Metzler transfer-rate matrix ``K`` in ``yr^-1``."""
@@ -160,7 +172,8 @@ class PresetSpec:
         self, q_std: float = _DEFAULT_Q_STD, alpha_unit: float = _DEFAULT_ALPHA_UNIT,
         decay_rate: float = _DECAY_CAMBRIDGE) -> jax.Array:
         """Return global tropospheric reference specific activity ``R_ref`` in kg/GtC."""
-        return self._to_cbm(decay_rate).reference_specific_activity(q_std, alpha_unit)
+        return self._to_cbm(decay_rate, req_trop=True).reference_specific_activity(
+            q_std, alpha_unit)
 
     def edge_tie_matrix(self, tie_symmetric_edges: bool = True) -> jax.Array:
         """Build ``(|E|, p_free)`` binary symmetry-tying matrix ``M_tie``."""
@@ -278,18 +291,16 @@ def calibrate_miyake17_ms_sink_rate(
     float
         Calibrated open loss rate ``k_sink`` on ``Marine surface`` in ``yr^-1``.
     """
-    lam = _require_decay_rate(decay_rate)
-    scale = _require_pos_scalar(rate_scale, "rate_scale", "calibrate_miyake17_ms_sink_rate")
+    fn = "calibrate_miyake17_ms_sink_rate"
+    lam, scale = _require_decay_rate(decay_rate), _require_pos_scalar(rate_scale, "rate_scale", fn)
     m0, m1, m2, m3 = 112.5, 637.5, 900.0, 1600.0
     k01, k10 = 0.5 * scale, (m0 * 0.5 * scale) / m1
     k12, k21 = scale / 11.0, (m1 * scale / 11.0) / m2
     k13, k31 = scale / 23.0, (m1 * scale / 23.0) / m3
-    if target_r_ref_per_q_tilde is None:
-        g15 = _build_guttler15_spec()
-        t_r = float(g15.reference_specific_activity(q_std=1.0, alpha_unit=1.0, decay_rate=lam))
-    else:
-        t_r = _require_pos_scalar(
-            target_r_ref_per_q_tilde, "target_r_ref_per_q_tilde", "calibrate_miyake17_ms_sink_rate")
+    t_r = (
+        float(_build_guttler15_spec().reference_specific_activity(1.0, 1.0, lam))
+        if target_r_ref_per_q_tilde is None
+        else _require_pos_scalar(target_r_ref_per_q_tilde, "target_r_ref_per_q_tilde", fn))
     y1_tilde = m1 * t_r
     loss_terms = 1.0 + k10 / (k01 + lam) + k13 / (k31 + lam)
     net_ms = 0.3 + (k01 / (k01 + lam)) * 0.7 - lam * y1_tilde * loss_terms
@@ -439,8 +450,7 @@ def _read_hdf5_file(
         s_idx, d_idx = np.nonzero(flux_mat > 0.0)
         edges = tuple((int(s), int(d), float(flux_mat[s, d])) for s, d in zip(s_idx, d_idx))
         if "sink_rates" in f:
-            s_raw = np.asarray(f["sink_rates"], dtype=np.float64).reshape(-1)
-            sinks = tuple(float(x) for x in s_raw)
+            sinks = tuple(float(x) for x in np.asarray(f["sink_rates"], dtype=np.float64).flat)
         elif calibrate_miyake_sink:
             eff_decay = _DECAY_CAMBRIDGE if decay_rate is None else _require_decay_rate(decay_rate)
             sinks = (0.0, 0.0, calibrate_miyake17_ms_sink_rate(decay_rate=eff_decay), 0.0)
@@ -503,9 +513,8 @@ def load_preset(
     if chart is not None and kind is not None and chart != kind:
         raise ValueError(f"Conflicting preset chart={chart!r} and kind={kind!r}.")
     if kind is not None:
-        warnings.warn(
-            "load_preset(..., kind=...) is deprecated and will be removed in Wave 6; "
-            "pass chart=... instead.", DeprecationWarning, stacklevel=2)
+        msg = "load_preset(..., kind=...) is deprecated (Wave 6); pass chart=... instead."
+        warnings.warn(msg, DeprecationWarning, stacklevel=2)
     use_chart = chart is not None
     eff_kind = chart if use_chart else ("fixed" if kind is None else kind)
     default_decay = _DECAY_KUTSCHERA if legacy_v1_units else _DECAY_CAMBRIDGE
