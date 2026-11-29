@@ -269,6 +269,10 @@ def test_prepared_field_fit_matches_dense_mvn_and_prehistory_precedence() -> Non
     assert math.isclose(lnz_no_init_res, oracle_no_init, rel_tol=1e-11, abs_tol=1e-11)
     assert math.isclose(lnz_no_init_mdl, oracle_no_init, rel_tol=1e-11, abs_tol=1e-11)
 
+    # Case B2: np.bool_(False) also clears inherited fit_res.prehistory_root_y0
+    lnz_np_false = float(log_evidence(fit_res, ds, include_field_initial_cov=np.bool_(False)))
+    assert math.isclose(lnz_np_false, oracle_no_init, rel_tol=1e-11, abs_tol=1e-11)
+
     # Case C: explicit prehistory_kernel overrides both inherited root_y0 and include_field_initial_cov=False
     oracle_alt, _, _ = _dense_mvn_log_evidence(
         cbm, ds, field, offset_mode="hierarchical", global_sd=g_sd, lab_sd=l_sd,
@@ -280,16 +284,76 @@ def test_prepared_field_fit_matches_dense_mvn_and_prehistory_precedence() -> Non
     )
     assert math.isclose(lnz_alt, oracle_alt, rel_tol=1e-11, abs_tol=1e-11)
 
-    # Case D: laplace_samples parity (model vs fit_res, initial_state presence/absence)
+    # Case D: laplace_samples parity across all returned arrays (latents, q, d14c_pred, initial_state*)
     key = jax.random.PRNGKey(17)
     s_from_res = laplace_samples(fit_res, ds, n_samples=12, rng_key=key)
     s_from_mdl = laplace_samples(
         model, ds, n_samples=12, rng_key=key, global_offset_prior_sd=g_sd, lab_offset_prior_sd=l_sd
     )
-    np.testing.assert_allclose(np.asarray(s_from_res["latents"]), np.asarray(s_from_mdl["latents"]), rtol=1e-12, atol=1e-12)
-    assert "initial_state" in s_from_res and "initial_state_d14c" in s_from_res
+    for k in ("latents", "delta_q", "q", "d14c_pred", "initial_state", "initial_state_d14c"):
+        assert k in s_from_res and k in s_from_mdl
+        np.testing.assert_allclose(
+            np.asarray(s_from_res[k]), np.asarray(s_from_mdl[k]), rtol=1e-11, atol=1e-11
+        )
     s_no_init = laplace_samples(fit_res, ds, n_samples=8, rng_key=key, include_field_initial_cov=False)
     assert "initial_state" not in s_no_init and "initial_state_d14c" not in s_no_init
+
+
+def _dense_flat_per_series_log_evidence(
+    cbm: CarbonBoxModel,
+    ds: Dataset,
+    field: GaussianField,
+    *,
+    scale: float,
+    q_std: float = 1.8,
+) -> float:
+    """Independent dense NumPy orthogonal-projection marginal log-evidence for flat_per_series."""
+    op = build_dct_response_operator(
+        cbm, ds, t_start=field.t_start, t_end=field.t_end, n_grid=field.n_grid, q_std=q_std
+    )
+    inv_sig = 1.0 / np.asarray(ds.sigma_flat, dtype=np.float64)
+    spec = np.asarray(field.power_spectrum(), dtype=np.float64)
+    j_field = inv_sig[:, None] * (
+        np.asarray(op.w_dct, dtype=np.float64) * np.sqrt(np.maximum(spec, 0.0))[None, :]
+    )
+    omega_bounds = tt_fields._field_omega_bounds(field.n_grid, field.dt)
+    _, root_y0 = stationary_cbm_spectral_cov(
+        cbm.matrix_A(),
+        cbm.production_vector(),
+        field.effective_kernel,
+        alpha_unit=ALPHA_ATOMS_CM2_S_TO_KG_YR,
+        omega_bounds=omega_bounds,
+    )
+    j_init = inv_sig[:, None] * (
+        np.asarray(op.init_state_basis, dtype=np.float64) @ np.asarray(root_y0, dtype=np.float64)
+    )
+    j_full = np.hstack([j_field, j_init])
+    x_raw = inv_sig * (
+        np.asarray(ds.d14c_flat, dtype=np.float64) - np.asarray(op.ss_d14c, dtype=np.float64)
+    )
+
+    # Orthonormal basis for the orthogonal complement of per-series constant columns.
+    q_cols: list[np.ndarray] = []
+    cursor = 0
+    for s in ds.series:
+        sl = slice(cursor, cursor + s.n_obs)
+        col = np.zeros((ds.n_obs,), dtype=np.float64)
+        w_s = inv_sig[sl] * np.asarray(op.box_activity_ratios[sl], dtype=np.float64)
+        col[sl] = w_s / np.linalg.norm(w_s)
+        q_cols.append(col)
+        cursor += s.n_obs
+    q_mat = np.column_stack(q_cols)
+    u_all, _, _ = np.linalg.svd(q_mat, full_matrices=True)
+    q_perp = u_all[:, len(q_cols) :]  # (n_obs, n_obs - n_series), orthonormal complement
+
+    y_p = q_perp.T @ x_raw
+    j_p = q_perp.T @ j_full
+    n_eff = y_p.size
+    cov_p = (scale**2) * np.eye(n_eff, dtype=np.float64) + j_p @ j_p.T
+    sign, logdet = np.linalg.slogdet(cov_p)
+    assert sign > 0.0
+    quad = float(y_p @ np.linalg.solve(cov_p, y_p))
+    return -0.5 * (quad + float(logdet) + n_eff * math.log(2.0 * math.pi))
 
 
 def test_error_scale_parity_and_mackay_stationary_equation() -> None:
@@ -321,23 +385,42 @@ def test_error_scale_parity_and_mackay_stationary_equation() -> None:
         for name in ds.series_names:
             assert math.isclose(by_res[name], by_mdl[name], rel_tol=1e-9, abs_tol=1e-9)
 
-    # Verify MacKay fixed point independently: after rescaling sigma by s_hat,
-    # the empirical-Bayes fixed point is s = 1.0 (equivalently beta = 1.0).
-    s_hat = float(error_scale(fit_res, ds, offset_mode="hierarchical"))
-    ds_scaled = ds.with_error_scale(s_hat)
-    s_after = float(
-        error_scale(
-            model, ds_scaled, offset_mode="hierarchical", global_offset_prior_sd=160.0, lab_offset_prior_sd=2.0
-        )
-    )
-    assert math.isclose(s_after, 1.0, rel_tol=1e-8, abs_tol=1e-8)
+        # Independent oracle: s_hat must be a strict local maximum of the exact dense
+        # marginal log-evidence with respect to global error scale s (d ln Z / ds = 0, d^2 < 0).
+        eps = 1e-4 * s_res
+        if mode == "flat_per_series":
+            f0 = _dense_flat_per_series_log_evidence(cbm, ds, field, scale=s_res, q_std=1.8)
+            fp = _dense_flat_per_series_log_evidence(cbm, ds, field, scale=s_res + eps, q_std=1.8)
+            fm = _dense_flat_per_series_log_evidence(cbm, ds, field, scale=s_res - eps, q_std=1.8)
+        else:
+            f0 = _dense_mvn_log_evidence(
+                cbm, ds.with_error_scale(s_res), field, offset_mode=mode,
+                global_sd=160.0, lab_sd=2.0, include_field_initial_cov=True, q_std=1.8,
+            )[0]
+            fp = _dense_mvn_log_evidence(
+                cbm, ds.with_error_scale(s_res + eps), field, offset_mode=mode,
+                global_sd=160.0, lab_sd=2.0, include_field_initial_cov=True, q_std=1.8,
+            )[0]
+            fm = _dense_mvn_log_evidence(
+                cbm, ds.with_error_scale(s_res - eps), field, offset_mode=mode,
+                global_sd=160.0, lab_sd=2.0, include_field_initial_cov=True, q_std=1.8,
+            )[0]
+        d1 = (fp - fm) / (2.0 * eps)
+        d2 = (fp - 2.0 * f0 + fm) / (eps**2)
+        assert abs(d1) < 1e-6
+        assert d2 < 0.0
 
 
 def test_prepare_field_fit_error_guards() -> None:
     cbm, ds = _make_asymmetric_dataset()
     field = GaussianField.zeros(756.0, 785.0, n_grid=16, sigma=0.3, length_yr=4.0)
     model = RadiocarbonModel(cbm=cbm, production=field)
+    fit_res = fit_ift_field(model, ds, lab_offset_prior_sd=0.0)
 
+    with pytest.raises(TypeError, match="RadiocarbonModel"):
+        fit_ift_field(fit_res, ds)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="offset_mode"):
+        fit_ift_field(model, ds, offset_mode=None)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="RadiocarbonModel or IFTFieldFitResult"):
         _prepare_field_fit("not_a_model", ds, _FieldNuisanceConfig())  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="dataset must be provided"):
@@ -405,10 +488,20 @@ def test_optimize_and_select_gp_kernel_share_identical_setup_and_cbm_guards() ->
     )
     setup = _prepare_gp_kernel_setup(cbm, ds, cfg)
     assert setup.dynamic_prehistory is True
-    assert setup.init_eff is not None and setup.init_eff.shape == (ds.n_obs, cbm.n_boxes)
-    assert setup.unit_spike_eff is not None and setup.unit_spike_eff.shape == (ds.n_obs,)
-    assert setup.pre_resolvents is not None
+    assert setup.whitened.init_eff is not None
+    assert setup.whitened.init_eff.shape == (ds.n_obs, cbm.n_boxes)
+    assert setup.whitened.unit_spike_eff is not None
+    assert setup.whitened.unit_spike_eff.shape == (ds.n_obs,)
+    assert setup.whitened.pre_resolvents is not None
     assert setup.spike_log_fluence_prior == (0.2, 0.8)
+
+    # Shared field_kind validation across evidence_grid, optimize_gp_kernel, select_gp_kernel
+    with pytest.raises(ValueError, match="field_kind"):
+        evidence_grid(cbm, ds, [0.3], [4.0], field_kind="Gaussian", n_grid=16)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="field_kind"):
+        optimize_gp_kernel(cbm, ds, "matern32", field_kind="Gaussian", n_grid=16)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="field_kind"):
+        select_gp_kernel(cbm, ds, ["matern32"], field_kind="log-gaussian", n_grid=16)  # type: ignore[arg-type]
 
     # Exact parity between optimize_gp_kernel and 1-candidate select_gp_kernel
     key = jax.random.PRNGKey(29)
