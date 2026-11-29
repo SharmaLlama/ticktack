@@ -2489,6 +2489,54 @@ def test_carbon_round5_review_regressions() -> None:
         with pytest.raises(ValueError):
             bad_scbm_bool()
 
+    # 13. Round-11 Carbon review regressions: calibrated EffectiveChart no-arg steady_state_c14 /
+    #     reference_specific_activity / summary(), load_preset_hdf5 miyake17_closure validation,
+    #     off-support prod_weights rejection, hemispheric 2-tuple troposphere=("A", "B") resolution,
+    #     and jit-safe SubspaceChart.with_calibration.
+    eff_q22 = CarbonBoxModel.effective(K=3, target_r_ref=1.234, q_std=2.20)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert float(eff_q22.reference_specific_activity()) == pytest.approx(1.234, rel=1e-12)
+        assert float(eff_q22.steady_state_d14c()[1]) == pytest.approx(0.0, abs=1e-12)
+        assert "R_ref=1.2340 kg/GtC" in eff_q22.summary()
+        sub_q22 = eff_q22.to_subspace(n_modes=2)
+        r_jit_cal = float(
+            jax.jit(lambda m: m.with_calibration(target_r_ref=1.19, q_std=1.95).reference_specific_activity())(
+                sub_q22
+            )
+        )
+        assert r_jit_cal == pytest.approx(1.19, rel=1e-12)
+        sub_fjit = eqx.filter_jit(lambda m: m.with_calibration(target_r_ref=1.19, q_std=1.95))(sub_q22)
+        assert float(sub_fjit.unproject().reference_specific_activity()) == pytest.approx(1.19, rel=1e-12)
+    with pytest.warns(UserWarning, match="calibrated"):
+        _ = eff_q22.steady_state_c14(q_std=1.76)
+
+    with pytest.raises(ValueError, match="miyake17_closure"):
+        load_preset_hdf5("Miyake17", miyake17_closure="open")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="outside prod_box_indices"):
+        BalancedChart(topo_sym, [0.0] * 4, 6.0, prod_weights=[0.5, 0.3, 0.2])
+
+    cbm_2trop_hemi = CarbonBoxModel.from_boxes(
+        masses={
+            ("LowerAir", "south"): 125.0,
+            ("SurfaceAir", "south"): 125.0,
+            ("LowerAir", "north"): 125.0,
+            ("SurfaceAir", "north"): 125.0,
+        },
+        fluxes=[
+            (("LowerAir", "south"), ("SurfaceAir", "south"), 30.0),
+            (("SurfaceAir", "south"), ("LowerAir", "south"), 30.0),
+            (("SurfaceAir", "south"), ("SurfaceAir", "north"), 60.0),
+            (("SurfaceAir", "north"), ("SurfaceAir", "south"), 60.0),
+            (("LowerAir", "north"), ("SurfaceAir", "north"), 30.0),
+            (("SurfaceAir", "north"), ("LowerAir", "north"), 30.0),
+        ],
+        troposphere=("LowerAir", "SurfaceAir"),
+        chart="balanced",
+    )
+    assert cbm_2trop_hemi.topology.trop_box_indices == (0, 2, 1, 3)
+
 
 
 

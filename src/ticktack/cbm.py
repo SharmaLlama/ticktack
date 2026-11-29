@@ -443,6 +443,9 @@ def _resolve_prod_weights(topology: Topology, prod_weights: ProdWeightsArg) -> t
     if not np.all(np.isfinite(pw_arr)) or np.any(pw_arr < 0.0):
         raise ValueError("prod_weights must be finite and non-negative.")
     if pw_arr.shape == (topology.n_boxes,):
+        p_set = set(topology.prod_box_indices)
+        if any(pw_arr[i] > 0.0 for i in range(topology.n_boxes) if i not in p_set):
+            raise ValueError("prod_weights has positive entries outside prod_box_indices.")
         pw_arr = pw_arr[np.asarray(topology.prod_box_indices, dtype=np.int64)]
     if pw_arr.shape != (len(topology.prod_box_indices),):
         raise ValueError(f"prod_weights length must match prod_box_indices or {topology.n_boxes}.")
@@ -525,6 +528,16 @@ def _leaf_count(tree: Any) -> int:
     return sum(int(x.size) for x in lvs)
 
 
+def _make_zdx_op(method: str) -> Any:
+    def _op(
+        self: _ValidatedCBMBase, parameters: Any = None, values: Any = None, /, **updates: Any
+    ) -> Any:
+        return self._apply_op(method, parameters, values, updates)
+
+    _op.__name__ = method
+    return _op
+
+
 class _ValidatedCBMBase(zdx.Base):
     """``zodiax.Base`` subclass routing arithmetic and min/max operations through ``.set``."""
 
@@ -546,23 +559,7 @@ class _ValidatedCBMBase(zdx.Base):
             acc[key] = _ZDX_OPS[method](cur, jnp.asarray(val, dtype=jnp.float64))
         return self.set(acc)
 
-    def add(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
-        return self._apply_op("add", parameters, values, updates)
-
-    def multiply(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
-        return self._apply_op("multiply", parameters, values, updates)
-
-    def divide(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
-        return self._apply_op("divide", parameters, values, updates)
-
-    def power(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
-        return self._apply_op("power", parameters, values, updates)
-
-    def min(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
-        return self._apply_op("min", parameters, values, updates)
-
-    def max(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
-        return self._apply_op("max", parameters, values, updates)
+    add, multiply, divide, power, min, max = map(_make_zdx_op, _ZDX_OPS)
 
 
 class CBMChart(_ValidatedCBMBase):
@@ -1331,7 +1328,8 @@ class EffectiveChart(CBMChart):
         eps_lo = _EFF_BARRIER_LO_FRAC * jnp.maximum(lam, DECAY_CAMBRIDGE)
         if self.K == 2:
             raw_k = target_denom - lam - strat_term
-            infeas = (c_rk := _concrete(raw_k)) is not None and float(c_rk) <= 0.0
+            c_rk = _concrete(raw_k)
+            infeas = c_rk is not None and float(c_rk) <= 0.0
         else:
             k_up_all = jnp.exp(self.log_k_trop_to_sinks)
             inv_taus = jnp.exp(-self.log_sink_timescales())
@@ -1464,8 +1462,8 @@ class SubspaceChart(CBMChart):
         if not isinstance(self._static_chart, EffectiveChart):
             cname = type(self._static_chart).__name__
             raise TypeError(f"with_calibration() requires EffectiveChart, got {cname}.")
-        z = jnp.zeros((self.n_modes,), dtype=jnp.float64)
-        cal_base = self.with_alpha(z).materialize_chart().with_calibration(**cal_kwargs)
+        cal_base = self._unflatten_base(np.asarray(self._full_theta_0)).with_calibration(
+            **cal_kwargs)
         b_mat = np.asarray(self.basis_rows).reshape(len(self._active_indices), self.n_modes)
         return SubspaceChart(cal_base, b_mat, alpha=self.alpha)
 
@@ -1612,19 +1610,15 @@ def _resolve_named_vector(
     if spec is None:
         return None
     if not isinstance(spec, Mapping):
-        if _is_bool_like(spec):
-            raise ValueError("Boolean values are not valid in named vector.")
-        arr = np.asarray(spec, dtype=np.float64)
+        arr = np.asarray(_no_bool(spec, "named vector"), dtype=np.float64)
         if arr.shape != (n,) or not np.all(np.isfinite(arr)):
             raise ValueError(f"Named sequence must be finite with shape ({n},), got {arr.shape}.")
         return arr
     arr = np.zeros(n, dtype=np.float64)
     seen: set[int] = set()
     for k, v in spec.items():
-        if _is_bool_like(v):
-            raise ValueError(f"Boolean value {v!r} is not valid for reservoir {k!r}.")
         idx = _lookup_box(k, lookup)
-        val = float(v)
+        val = float(_no_bool(v, f"reservoir {k!r}"))
         if idx in seen:
             raise ValueError(f"Duplicate reservoir key {k!r} in named vector.")
         if not math.isfinite(val):
@@ -1697,8 +1691,11 @@ def _resolve_troposphere_indices(
             t_names = [names[i] for i in trop_idx]
             raise ValueError(f"Ambiguous troposphere {t_names!r}; pass troposphere=... explicitly.")
         return trop_idx
-    is_hkey = has_hemi and isinstance(troposphere, tuple) and len(troposphere) == 2
-    is_single = isinstance(troposphere, str) or (is_hkey and isinstance(troposphere[0], str))
+    is_hkey = (
+        has_hemi and isinstance(troposphere, tuple) and len(troposphere) == 2
+        and isinstance(troposphere[0], str)
+        and (troposphere[1] is None or str(troposphere[1]).strip().lower() in _HEMI_MAP))
+    is_single = isinstance(troposphere, str) or is_hkey
     raw_items = [troposphere] if is_single or not isinstance(troposphere, Sequence) else troposphere
     resolved: list[int] = []
     for item in raw_items:
@@ -1786,12 +1783,7 @@ class CarbonBoxModel(_ValidatedCBMBase):
     _expected_chart_cls: ClassVar[type[CBMChart] | None] = None
 
     def __init__(self, topology: Topology, chart: CBMChart, *, decay_rate: float = DECAY_CAMBRIDGE):
-        _require_topology(topology)
-        if not isinstance(chart, CBMChart):
-            raise TypeError(f"chart must be a CBMChart, got {type(chart).__name__}.")
-        decay_val = _require_decay_rate(decay_rate)
-        chart._validate_topology(topology)
-        self.topology, self.chart, self.decay_rate = topology, chart, decay_val
+        _init_cbm_fields(self, topology, chart, decay_rate)
 
     def set(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
         """Update model or chart leaves via ``zodiax``, casting numeric leaves to ``float64`` JAX arrays."""
@@ -1888,8 +1880,7 @@ class CarbonBoxModel(_ValidatedCBMBase):
 
     def matrix_A(self) -> jax.Array:
         """Hurwitz LTI generator ``A = K - diag(k_sink) - lambda_14 * I`` in ``yr^-1``, shape ``(n_boxes, n_boxes)``."""
-        eye = jnp.eye(self.n_boxes, dtype=jnp.float64)
-        return self.rate_matrix_K() - jnp.diag(self.sink_rates()) - float(self.decay_rate) * eye
+        return self.rate_matrix_K() - jnp.diag(self.sink_rates() + float(self.decay_rate))
 
     def production_vector(self) -> jax.Array:
         """Normalized cosmic-ray ``14C`` allocation ``b`` summing to ``1.0``, shape ``(n_boxes,)``."""
@@ -1926,40 +1917,43 @@ class CarbonBoxModel(_ValidatedCBMBase):
 
     def kirchhoff_residual(self) -> jax.Array:
         """Per-box net ``12C`` outflow minus inflow in ``GtC yr^-1``, shape ``(n_boxes,)``."""
-        return jnp.sum(F := self.flux_matrix(), axis=1) - jnp.sum(F, axis=0)
+        F = self.flux_matrix()
+        return jnp.sum(F, axis=1) - jnp.sum(F, axis=0)
 
-    def _warn_if_effective_cal_mismatch(self, q_std: ArrayLike, alpha_unit: ArrayLike) -> None:
-        base = self._base_chart()
-        is_traced = isinstance(q_std, jax.core.Tracer) or isinstance(alpha_unit, jax.core.Tracer)
-        if not (isinstance(base, EffectiveChart) and base.calibrate_deep_sink) or is_traced:
-            return
-        q_prod = float(np.asarray(q_std)) * float(np.asarray(alpha_unit))
-        cal_prod = base.q_std_cal * base.alpha_unit_cal
-        if not math.isclose(q_prod, cal_prod, rel_tol=1e-9, abs_tol=0.0):
-            warnings.warn(
-                f"EffectiveChart deep-sink rate was calibrated at q_std*alpha_unit={cal_prod:.6e}, "
-                f"but steady_state_c14 received {q_prod:.6e}; use .with_calibration(...) to match.",
-                UserWarning, stacklevel=3)
+    def _resolve_ss_scale(
+        self, q_std: ArrayLike | None, alpha_unit: ArrayLike | None) -> jax.Array:
+        base: Any = self._base_chart()
+        is_cal = isinstance(base, EffectiveChart) and base.calibrate_deep_sink
+        q_def = base.q_std_cal if is_cal else DEFAULT_Q_STD
+        a_def = base.alpha_unit_cal if is_cal else ALPHA_ATOMS_CM2_S_TO_KG_YR
+        q_eff = q_def if q_std is None else q_std
+        a_eff = a_def if alpha_unit is None else alpha_unit
+        is_traced = isinstance(q_eff, jax.core.Tracer) or isinstance(a_eff, jax.core.Tracer)
+        if is_cal and not is_traced:
+            q_prod = float(np.asarray(q_eff)) * float(np.asarray(a_eff))
+            cal_prod = q_def * a_def
+            if not math.isclose(q_prod, cal_prod, rel_tol=1e-9, abs_tol=0.0):
+                warnings.warn(
+                    f"EffectiveChart deep-sink rate was calibrated at q_std*alpha_unit="
+                    f"{cal_prod:.6e}, but received {q_prod:.6e}; use .with_calibration(...).",
+                    UserWarning, stacklevel=3)
+        return _f64(a_eff, "alpha_unit") * _f64(q_eff, "q_std")
 
     def steady_state_c14(
-        self, q_std: ArrayLike = DEFAULT_Q_STD, alpha_unit: ArrayLike = ALPHA_ATOMS_CM2_S_TO_KG_YR
-    ) -> jax.Array:
+        self, q_std: ArrayLike | None = None, alpha_unit: ArrayLike | None = None) -> jax.Array:
         """Equilibrium ``14C`` inventory ``y_ss = alpha_unit * q_std * (-A)^{-1} b`` in ``kg``, shape ``(n_boxes,)``."""
-        self._warn_if_effective_cal_mismatch(q_std, alpha_unit)
-        scale = jnp.asarray(alpha_unit, dtype=jnp.float64) * jnp.asarray(q_std, dtype=jnp.float64)
+        scale = self._resolve_ss_scale(q_std, alpha_unit)
         return jnp.linalg.solve(-self.matrix_A(), scale * self.production_vector())
 
     def reference_specific_activity(
-        self, q_std: ArrayLike = DEFAULT_Q_STD, alpha_unit: ArrayLike = ALPHA_ATOMS_CM2_S_TO_KG_YR
-    ) -> jax.Array:
+        self, q_std: ArrayLike | None = None, alpha_unit: ArrayLike | None = None) -> jax.Array:
         """Single global tropospheric reference specific activity ``R_ref`` in ``kg GtC^-1``, scalar ``()``."""
         trop_idx = jnp.asarray(self.topology.trop_box_indices, dtype=jnp.int32)
         y_ss = self.steady_state_c14(q_std=q_std, alpha_unit=alpha_unit)
         return jnp.sum(y_ss[trop_idx]) / jnp.sum(self.reservoir_masses()[trop_idx])
 
     def steady_state_d14c(
-        self, q_std: ArrayLike = DEFAULT_Q_STD, alpha_unit: ArrayLike = ALPHA_ATOMS_CM2_S_TO_KG_YR
-    ) -> jax.Array:
+        self, q_std: ArrayLike | None = None, alpha_unit: ArrayLike | None = None) -> jax.Array:
         """Steady-state ``Delta14C`` in ``permil`` relative to global ``R_ref``, shape ``(n_boxes,)``."""
         trop_idx = jnp.asarray(self.topology.trop_box_indices, dtype=jnp.int32)
         y_ss = self.steady_state_c14(q_std=q_std, alpha_unit=alpha_unit)
@@ -2331,15 +2325,19 @@ class CarbonBoxModel(_ValidatedCBMBase):
         return CarbonBoxModel(topo, c_obj, decay_rate=decay_rate)
 
 
-def _wrap_chart(cls: type[Any], topology: Topology, chart: Any, decay_rate: float) -> Any:
+def _init_cbm_fields(obj: Any, topology: Topology, chart: Any, decay_rate: float) -> Any:
     _require_topology(topology)
-    decay_val = _require_decay_rate(decay_rate)
+    if not isinstance(chart, CBMChart):
+        raise TypeError(f"chart must be a CBMChart, got {type(chart).__name__}.")
+    lam = _require_decay_rate(decay_rate)
     chart._validate_topology(topology)
-    obj = object.__new__(cls)
-    object.__setattr__(obj, "topology", topology)
-    object.__setattr__(obj, "chart", chart)
-    object.__setattr__(obj, "decay_rate", decay_val)
+    for k, v in (("topology", topology), ("chart", chart), ("decay_rate", lam)):
+        object.__setattr__(obj, k, v)
     return obj
+
+
+def _wrap_chart(cls: type[Any], topology: Topology, chart: Any, decay_rate: float) -> Any:
+    return _init_cbm_fields(object.__new__(cls), topology, chart, decay_rate)
 
 
 def _spec_parts(spec: Any) -> tuple[Topology, Any, list[float]]:

@@ -154,7 +154,8 @@ class PresetSpec:
 
     def kirchhoff_imbalance(self) -> jax.Array:
         """Return per-box net outgoing minus incoming 12C flux ``sum_j F_ij - sum_j F_ji``."""
-        return jnp.sum(F := self.flux_matrix(), axis=1) - jnp.sum(F, axis=0)
+        F = self.flux_matrix()
+        return jnp.sum(F, axis=1) - jnp.sum(F, axis=0)
 
     def rate_matrix_K(self) -> jax.Array:
         """Return ``(n, n)`` Metzler transfer-rate matrix ``K`` in ``yr^-1``."""
@@ -300,10 +301,11 @@ def calibrate_miyake17_ms_sink_rate(
     k01, k10 = 0.5 * scale, (m0 * 0.5 * scale) / m1
     k12, k21 = scale / 11.0, (m1 * scale / 11.0) / m2
     k13, k31 = scale / 23.0, (m1 * scale / 23.0) / m3
-    t_r = (
-        float(_build_guttler15_spec().reference_specific_activity(1.0, 1.0, lam))
-        if target_r_ref_per_q_tilde is None
-        else _require_pos_scalar(target_r_ref_per_q_tilde, "target_r_ref_per_q_tilde", fn))
+    if target_r_ref_per_q_tilde is None:
+        g15 = _build_guttler15_spec()
+        t_r = float(g15.reference_specific_activity(q_std=1.0, alpha_unit=1.0, decay_rate=lam))
+    else:
+        t_r = _require_pos_scalar(target_r_ref_per_q_tilde, "target_r_ref_per_q_tilde", fn)
     y1_tilde = m1 * t_r
     loss_terms = 1.0 + k10 / (k01 + lam) + k13 / (k31 + lam)
     net_ms = 0.3 + (k01 / (k01 + lam)) * 0.7 - lam * y1_tilde * loss_terms
@@ -316,11 +318,15 @@ def calibrate_miyake17_ms_sink_rate(
     return float(k_sink)
 
 
+def _check_miyake17_closure(closure: str) -> None:
+    if closure not in ("open_ocean_sink", "closed_shallow"):
+        raise ValueError(f"Invalid miyake17_closure={closure!r}.")
+
+
 def _build_miyake17_spec(
     *, legacy_v1_units: bool = False, miyake17_closure: Miyake17Closure = "open_ocean_sink",
     decay_rate: float | None = None, target_per_q: float | None = None) -> PresetSpec:
-    if miyake17_closure not in ("open_ocean_sink", "closed_shallow"):
-        raise ValueError(f"Invalid miyake17_closure={miyake17_closure!r}.")
+    _check_miyake17_closure(miyake17_closure)
     eff_decay = _DECAY_CAMBRIDGE if decay_rate is None else _require_decay_rate(decay_rate)
     scale = LEGACY_V1_C14_OVER_C12_RATIO if legacy_v1_units else 1.0
     f01, f12, f13 = 112.5 * 0.5 * scale, (637.5 / 11.0) * scale, (637.5 / 23.0) * scale
@@ -415,6 +421,7 @@ def load_preset_hdf5(
     PresetSpec
         Immutable reservoir specification loaded from HDF5.
     """
+    _check_miyake17_closure(miyake17_closure)
     if decay_rate is not None:
         _require_decay_rate(decay_rate)
     with ExitStack() as stack:
@@ -425,12 +432,11 @@ def load_preset_hdf5(
         else:
             resolved = Path(name_or_path)
             default_name = resolved.stem
-        is_m17 = default_name == "Miyake17"
-        undo_v1 = is_m17 and not legacy_v1_units
-        cal_sink = undo_v1 and miyake17_closure == "open_ocean_sink"
+        undo_v1 = default_name == "Miyake17" and not legacy_v1_units
         return _read_hdf5_file(
             resolved, default_name=default_name, undo_v1_miyake_inflation=undo_v1,
-            calibrate_miyake_sink=cal_sink, decay_rate=decay_rate)
+            calibrate_miyake_sink=(undo_v1 and miyake17_closure == "open_ocean_sink"),
+            decay_rate=decay_rate)
 
 
 def _read_hdf5_file(
@@ -530,19 +536,19 @@ def load_preset(
     return cbm_mod.CarbonBoxModel(m.topology, m.chart, decay_rate=m.decay_rate) if use_chart else m
 
 
+_PRESET_CBM_CLS = {
+    "fixed": "FixedCBM", "open": "OpenCBM",
+    "balanced": "BalancedCBM", "reversible": "ReversibleCBM"}
+
+
 def _build_preset_model(
     cbm_mod: Any, spec: PresetSpec, kind: str, decay_rate: float, tie_sym: bool) -> Any:
     """Build the ``*CBM`` model of type ``kind`` for a preset ``spec``."""
-    if kind == "fixed":
-        return cbm_mod.FixedCBM.from_spec(spec, decay_rate=decay_rate)
-    if kind == "open":
-        return cbm_mod.OpenCBM.from_spec(spec, tie_symmetric=tie_sym, decay_rate=decay_rate)
-    if kind not in ("balanced", "reversible"):
+    if kind not in _PRESET_CBM_CLS:
         raise ValueError(f"Unknown chart/kind={kind!r}; expected fixed/balanced/open/reversible.")
-    if any(s > 0.0 for s in spec.sink_rates):
+    if kind in ("balanced", "reversible") and any(s > 0.0 for s in spec.sink_rates):
         raise ValueError(
             f"Preset {spec.name!r} has open sink_rates; pass chart='open' or "
             "miyake17_closure='closed_shallow' for closed charts.")
-    if kind == "reversible":
-        return cbm_mod.ReversibleCBM.from_spec(spec, decay_rate=decay_rate)
-    return cbm_mod.BalancedCBM.from_spec(spec, tie_symmetric=tie_sym, decay_rate=decay_rate)
+    kw = {"tie_symmetric": tie_sym} if kind in ("balanced", "open") else {}
+    return getattr(cbm_mod, _PRESET_CBM_CLS[kind]).from_spec(spec, decay_rate=decay_rate, **kw)
