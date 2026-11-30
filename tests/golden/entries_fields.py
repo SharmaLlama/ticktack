@@ -81,16 +81,15 @@ def _operators():
     """DCT response matrix, operator and linearised operator.
 
     Inputs: Guttler15; NH series of the standard dataset; ``n_grid=48``.  The linearised operator
-    uses ``to_subspace`` of the balanced Guttler15 chart with the 2 leading modes of
-    ``fisher_spectrum()`` and ``dt_target=1``.
+    uses ``to_subspace`` of the balanced Guttler15 chart with the 2-column
+    ``fixtures.fixed_basis`` and ``dt_target=1``.
     """
-    from entries_inference import fisher_spectrum
 
     cbm, ds = guttler(), field_dataset()
     op = tt.build_dct_response_operator(cbm, ds, n_grid=N_GRID)
     matrix = tt.build_dct_response_matrix(cbm, ds, op.t_start, op.t_end, N_GRID)
-    balanced, spectrum = fisher_spectrum()
-    lin = tt.build_linearized_dct_operator(balanced.to_subspace(spectrum, n_modes=2), ds)
+    balanced = tt.load_preset("Guttler15", chart="balanced")
+    lin = tt.build_linearized_dct_operator(balanced.to_subspace(F.fixed_basis(balanced, 2)), ds)
     return dict(
         matrix=matrix,
         w_dct=op.w_dct,
@@ -196,16 +195,15 @@ def _select_kernel():
 def _subspace_fit():
     """``fit_subspace_cbm_gp(sampler="laplace")`` with exact importance reweighting.
 
-    Inputs: Guttler15 balanced chart projected to 2 Fisher modes (``fisher_spectrum()``); standard
+    Inputs: Guttler15 balanced chart projected onto ``fixtures.fixed_basis(.., 2)``; standard
     two-series dataset; production steady + zero-latent ``GaussianField`` (Matern 0.3 / 5 yr, 32-point grid)
     + the standard boxcar spike; free parameters ``cbm.alpha`` (sd 1), spike start (774.5 +- 2) and
     log fluence (ln 6 +- 1); ``PRNGKey(11)``, 30 Laplace draws (none thinned), ``map_tol=1e-5``.
     """
-    from entries_inference import fisher_spectrum
     import math
 
-    balanced, spectrum = fisher_spectrum()
-    subspace = tt.SubspaceCBM.from_fisher(balanced, spectrum, n_modes=2)
+    balanced = tt.load_preset("Guttler15", chart="balanced")
+    subspace = balanced.to_subspace(F.fixed_basis(balanced, 2))
     ds = F.dataset()
     op = tt.build_dct_response_operator(subspace, ds, n_grid=32)
     field = tt.GaussianField(

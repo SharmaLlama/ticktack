@@ -156,8 +156,8 @@ def _projection():
         post_cov=cov,
         singular_values=pod.singular_values,
         wiener_weights=pod.wiener_weights,
-        production_modes=pod.production_modes,
-        coeff_mean=pod.coeff_mean,
+        production_modes_abs=np.abs(np.asarray(pod.production_modes)),  # mode signs are arbitrary
+        coeff_mean_abs=np.abs(np.asarray(pod.coeff_mean)),
     )
 
 

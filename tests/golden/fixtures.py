@@ -75,3 +75,30 @@ def dataset(preset="Brehm21"):
             series(noisy[n:], hemisphere="south", name="sh"),
         ]
     )
+
+
+def sign_fixed(spectrum):
+    """A ``FisherSpectrumResult`` whose mode columns are signed so the largest loading is positive.
+
+    Eigenvector signs are arbitrary and differ between platforms; fixing them makes the modes,
+    and every plot drawn from them, comparable.  (Degenerate eigenvalues would need more.)
+    """
+    loadings = np.asarray(spectrum.parameter_loadings)
+    signs = np.sign(loadings[np.argmax(np.abs(loadings), axis=0), np.arange(loadings.shape[1])])
+    signs = np.where(signs == 0.0, 1.0, signs)
+    flipped = {}
+    for name in ("prior_whitened_modes", "parameter_loadings", "mass_loadings", "flux_loadings"):
+        value = getattr(spectrum, name)
+        if value is not None and value.shape[-1] == signs.size:
+            flipped[name] = value * signs
+    return spectrum._replace(**flipped)
+
+
+def fixed_basis(cbm, n_modes):
+    """A deterministic, platform-independent basis ``0.1 [cos(i j + 1), sin(i j + 1)]`` over free rates.
+
+    ``cbm`` must have a chart with ``active_parameter_mask`` (balanced charts do).
+    """
+    n = int(cbm.chart.active_parameter_mask().sum())
+    i, j = np.meshgrid(np.arange(n), np.arange(1, n_modes + 1), indexing="ij")
+    return 0.1 * np.where(j % 2 == 1, np.cos(i * j + 1.0), np.sin(i * j + 1.0))

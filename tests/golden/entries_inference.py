@@ -72,9 +72,11 @@ def _offset_modes():
     }
 
 
-@entry("likelihood.linear_posterior")
-def _linear_posterior():
-    """``linear_posterior`` on the marginal model: coefficients, offsets, fine-grid curves, draws.
+LINEAR_POSTERIOR_ILL_CONDITIONED = ("coeff_cov", "coeff_draws", "d14c_fine_draws", "q_fine_draws", "coeff_mean")
+
+
+def linear_posterior_fields():
+    """All populated fields of ``linear_posterior`` on the marginal model, standard dataset.
 
     Inputs: ``marginal_model()``; ``F.dataset()``; default config; ``t_fine = linspace(768, 782, 29)``;
     ``rng_key = PRNGKey(9)`` with 6 draws.
@@ -83,13 +85,27 @@ def _linear_posterior():
         marginal_model(), F.dataset(), tt.LinearMarginalConfig(),
         rng_key=jax.random.PRNGKey(9), n_draws=6, t_fine=np.linspace(768.0, 782.0, 29),
     )
-    return {
-        name: getattr(result, name)
-        for name in result._fields if getattr(result, name, None) is not None
-    } if hasattr(result, "_fields") else {
-        name: getattr(result, name)
-        for name in type(result).__dataclass_fields__ if getattr(result, name, None) is not None
-    }
+    names = result._fields if hasattr(result, "_fields") else type(result).__dataclass_fields__
+    return {name: getattr(result, name) for name in names if getattr(result, name, None) is not None}
+
+
+@entry("likelihood.linear_posterior")
+def _linear_posterior():
+    """``linear_posterior`` on the marginal model: offsets, fine-grid means and standard deviations.
+
+    See ``linear_posterior_fields`` for the inputs.  Coefficients and draws are in
+    ``likelihood.linear_posterior_coefficients``: the GP, solar, trend and offset coefficients are
+    weakly determined, so those differ more between platforms.
+    """
+    fields = linear_posterior_fields()
+    return {k: v for k, v in fields.items() if k not in LINEAR_POSTERIOR_ILL_CONDITIONED}
+
+
+@entry("likelihood.linear_posterior_coefficients")
+def _linear_posterior_coefficients():
+    """Coefficient mean, covariance and draws of ``linear_posterior`` (loose: ill-conditioned)."""
+    fields = linear_posterior_fields()
+    return {k: v for k, v in fields.items() if k in LINEAR_POSTERIOR_ILL_CONDITIONED}
 
 
 @entry("fitting.fit_map")
@@ -165,7 +181,7 @@ def _smc():
 
 
 # ---------------------------------------------------------------------------
-# Fisher tools (eigenvector signs are arbitrary, so loadings are stored as absolute values)
+# Fisher tools (eigenvector signs are arbitrary, so modes are sign-fixed, see fixtures.sign_fixed)
 # ---------------------------------------------------------------------------
 
 T_S = np.arange(770.0, 776.0) + 0.3
@@ -181,7 +197,7 @@ def fisher_spectrum():
         lambda c: solver.predict_d14c(c, production, T_S, T_E, box_indices=1),
         cbm, np.full(6, 1.5), prior_cbm_sd=0.35,
     )
-    return cbm, spectrum
+    return cbm, F.sign_fixed(spectrum)
 
 
 @entry("fisher.cbm_spectrum_and_impulse")
@@ -190,7 +206,7 @@ def _cbm_spectrum():
 
     Inputs: windows ``T_S``/``T_E`` (6 annual-ish windows from 770.3), spike (774.5, 0.3, 6.2),
     box index 1, sigma 1.5, prior sd 0.35; impulse modes (0, 1, 2) at lags 0..6 (13 points),
-    north only.  Loadings and contributions are stored as absolute values (sign is arbitrary).
+    north only.  Mode signs are fixed (largest loading positive), see ``fixtures.sign_fixed``.
     """
     cbm, spectrum = fisher_spectrum()
     lags = np.linspace(0.0, 6.0, 13)
@@ -201,13 +217,13 @@ def _cbm_spectrum():
         eigenvalues=spectrum.eigenvalues,
         d_eff=spectrum.d_eff,
         info_nats=spectrum.info_nats,
-        loadings_abs=np.abs(np.asarray(spectrum.parameter_loadings)),
+        loadings=np.asarray(spectrum.parameter_loadings)[:, :4],
         lags=impulse.t_lag,
     )
     for name, value in impulse.baseline.items():
         out[f"baseline.{name}"] = value
     for name, value in impulse.mode_contributions.items():
-        out[f"contribution_abs.{name}"] = np.abs(np.asarray(value))
+        out[f"contribution.{name}"] = np.asarray(value)
     return out
 
 
@@ -219,14 +235,14 @@ def _gp_spectrum():
     ``prior_sd=0.35``; the standard boxcar spike; defaults elsewhere.
     """
     cbm = tt.load_preset("Guttler15", chart="balanced")
-    spectrum = tt.cbm_gp_fisher_spectrum(
+    spectrum = F.sign_fixed(tt.cbm_gp_fisher_spectrum(
         cbm, F.dataset(), tt.MaternSpectrum(sigma=0.3, length_yr=4.0, order=2.0),
         spike=tt.MiyakeSpike(**F.SPIKE), n_grid=40, prior_sd=0.35,
-    )
+    ))
     return dict(
         eigenvalues=spectrum.eigenvalues,
         d_eff=spectrum.d_eff,
-        loadings_abs=np.abs(np.asarray(spectrum.parameter_loadings)),
+        loadings=np.asarray(spectrum.parameter_loadings)[:, :4],
     )
 
 
