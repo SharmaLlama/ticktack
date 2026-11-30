@@ -35,7 +35,9 @@ def figure_arrays(result) -> dict:
             out[f"ax{pos}.image{k}"] = np.asarray(image.get_array(), dtype=float)
         for k, patch in enumerate(ax.patches):
             bbox = patch.get_extents().get_points()
-            out[f"ax{pos}.patch{k}"] = np.asarray(bbox) if np.all(np.isfinite(bbox)) else np.zeros(1)
+            out[f"ax{pos}.patch{k}"] = (
+                np.asarray(bbox) if np.all(np.isfinite(bbox)) else np.zeros(1)
+            )
         for k, coll in enumerate(ax.collections):
             offsets = np.asarray(coll.get_offsets(), dtype=float)
             if offsets.size:
@@ -81,7 +83,9 @@ def _data_plots():
     ds, model = F.dataset(), F.model("Brehm21")
     ring_pred = model.predict_d14c(ds, offsets=jnp.asarray(F.TRUE_OFFSETS))
     plots = dict(
-        fit=tt.plot_d14c_fit(ds, t_fine=T_PLOT, d14c_pred=model.predict_fine(T_PLOT), ring_pred=ring_pred),
+        fit=tt.plot_d14c_fit(
+            ds, t_fine=T_PLOT, d14c_pred=model.predict_fine(T_PLOT), ring_pred=ring_pred
+        ),
         residual=tt.plot_residual_map(ds, ring_pred),
         correlation=tt.plot_data_model_correlation(ds, ring_pred),
     )
@@ -101,8 +105,12 @@ def _field_plots():
     """
     model, _ = gaussian_model()
     grid = tt.evidence_grid(
-        guttler(), field_dataset(), [0.1, 0.3, 0.8], [2.0, 5.0, 12.0],
-        extra_production=tt.MiyakeSpike(**F.SPIKE), n_grid=N_GRID,
+        guttler(),
+        field_dataset(),
+        [0.1, 0.3, 0.8],
+        [2.0, 5.0, 12.0],
+        extra_production=tt.MiyakeSpike(**F.SPIKE),
+        n_grid=N_GRID,
     )
     plots = dict(
         draws=tt.plot_field_draws(model.production, jax.random.PRNGKey(7), n_faint=5),

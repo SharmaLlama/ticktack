@@ -35,8 +35,10 @@ inputs; `generate.py` runs them all; `test_golden.py` compares them with `refere
 Each entry's tolerance is the relative difference between the Linux reference and a macOS run, times
 ten, floored at 1e-12.  Differences are measured per array against that array's largest magnitude,
 so the tolerance is stated in `reference.json` under `tolerances` with the measured value beside it.
-Eigenvector-like outputs (Fisher loadings, mode contributions) are stored as absolute values because
-their sign is arbitrary.
+Eigenvector-like outputs are sign-fixed.  Only the two nonzero Fisher modes are stored: the matrix has
+rank 2, so the remaining eigenvectors are arbitrary rotations of the null space.  The
+`likelihood.linear_posterior_coefficients` entry is deliberately loose: its coefficient posterior is
+ill-conditioned, and its tolerance reflects that.
 
 ## Regenerating
 
@@ -61,5 +63,5 @@ fixed-seed sizes; their tolerances reflect the measured platform spread and are 
 ## Perturbation check
 
 `test_perturbed_decay_constant_fails` scales the decay constant by 0.3 % (the size of the
-v1 to v2 change) and asserts the `forward.Brehm21` entry fails.  PR #xx records a one-off run of the
+v1 to v2 change) and asserts the `forward.Brehm21` entry fails.  The PR that added the suite records a one-off run of the
 whole suite under that perturbation.

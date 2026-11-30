@@ -44,7 +44,11 @@ def _whiten():
     """
     u = 0.5 * design_matrix()
     out = {}
-    for name, fn in (("cholesky", tt.whiten_cholesky), ("qr", tt.whiten_qr), ("rank_one", tt.whiten_rank_one)):
+    for name, fn in (
+        ("cholesky", tt.whiten_cholesky),
+        ("qr", tt.whiten_qr),
+        ("rank_one", tt.whiten_rank_one),
+    ):
         value, extra = fn(X_VEC, u)
         out[f"{name}.0"], out[f"{name}.1"] = value, extra
     out["posterior.mean"], out["posterior.cov"] = tt.posterior(X_VEC, u)
@@ -169,7 +173,18 @@ def _kalman():
     windows 770-778, ``dt=0.25``, nuisance = one offset with sd 25, ``box_indices=0``.
     """
     result = tt.kalman_gp_marginal(
-        A_MAT, B_VEC, kernel(), RESID, SIGMA, T_START, T_END,
-        dt=0.25, nuisance_design=np.ones((8, 1)), nuisance_prior_sd=25.0, box_indices=0,
+        A_MAT,
+        B_VEC,
+        kernel(),
+        RESID,
+        SIGMA,
+        T_START,
+        T_END,
+        dt=0.25,
+        nuisance_design=np.ones((8, 1)),
+        nuisance_prior_sd=25.0,
+        box_indices=0,
     )
-    return {name: getattr(result, name) for name in result._fields if getattr(result, name) is not None}
+    return {
+        name: getattr(result, name) for name in result._fields if getattr(result, name) is not None
+    }

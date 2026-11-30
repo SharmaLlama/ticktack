@@ -49,9 +49,7 @@ def series(d14c, *, hemisphere="north", name="s", sigma=SIGMA, years=YEARS):
 def blank_dataset():
     """Two-series (NH, SH) dataset with zero data, used to build the geometry."""
     zeros = np.zeros_like(YEARS)
-    return tt.Dataset(
-        [series(zeros, name="nh"), series(zeros, hemisphere="south", name="sh")]
-    )
+    return tt.Dataset([series(zeros, name="nh"), series(zeros, hemisphere="south", name="sh")])
 
 
 def model(preset="Brehm21", production=None, **kwargs):

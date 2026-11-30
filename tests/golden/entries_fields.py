@@ -31,7 +31,9 @@ def gaussian_model(cbm=None, ds=None):
     """
     cbm, ds = cbm or guttler(), ds or field_dataset()
     op = tt.build_dct_response_operator(cbm, ds, n_grid=N_GRID)
-    field = tt.GaussianField(jnp.zeros(N_GRID), op.t_start, op.t_end, sigma=0.35, length_yr=5.0, order=2.0)
+    field = tt.GaussianField(
+        jnp.zeros(N_GRID), op.t_start, op.t_end, sigma=0.35, length_yr=5.0, order=2.0
+    )
     return tt.RadiocarbonModel(cbm, field), op
 
 
@@ -142,9 +144,13 @@ def _fit_log_gaussian():
     """``fit_ift_field`` for a ``LogGaussianField`` (``sigma=0.35, length=5``), ``max_steps=12``."""
     cbm, ds = guttler(), field_dataset()
     op = tt.build_dct_response_operator(cbm, ds, n_grid=N_GRID)
-    field = tt.LogGaussianField(jnp.zeros(N_GRID), op.t_start, op.t_end, sigma=0.35, length_yr=5.0, order=2.0)
+    field = tt.LogGaussianField(
+        jnp.zeros(N_GRID), op.t_start, op.t_end, sigma=0.35, length_yr=5.0, order=2.0
+    )
     fit = tt.fit_ift_field(tt.RadiocarbonModel(cbm, field), ds, max_steps=12)
-    return dict(q_grid=fit.q_grid, d14c_pred=fit.d14c_pred, chi2=fit.chi2, log_evidence=fit.log_evidence)
+    return dict(
+        q_grid=fit.q_grid, d14c_pred=fit.d14c_pred, chi2=fit.chi2, log_evidence=fit.log_evidence
+    )
 
 
 @entry("fields.evidence_grid")
@@ -154,19 +160,34 @@ def _evidence_grid():
     Inputs: sigmas (0.1, 0.3, 0.8); lengths (2, 5, 12) yr; the standard boxcar spike as extra production.
     """
     grid = tt.evidence_grid(
-        guttler(), field_dataset(), [0.1, 0.3, 0.8], [2.0, 5.0, 12.0],
-        extra_production=tt.MiyakeSpike(**F.SPIKE), n_grid=N_GRID,
+        guttler(),
+        field_dataset(),
+        [0.1, 0.3, 0.8],
+        [2.0, 5.0, 12.0],
+        extra_production=tt.MiyakeSpike(**F.SPIKE),
+        n_grid=N_GRID,
     )
-    return dict(log_evidence=grid.log_evidence, best_sigma=grid.best_sigma, best_length=grid.best_length_yr)
+    return dict(
+        log_evidence=grid.log_evidence, best_sigma=grid.best_sigma, best_length=grid.best_length_yr
+    )
 
 
 @entry("fields.optimize_gp_kernel")
 def _optimize_kernel():
     """``optimize_gp_kernel("matern32")``: 2 starts, ``n_grid=48``, ``PRNGKey(5)``, NH series."""
     result = tt.optimize_gp_kernel(
-        guttler(), field_dataset(), "matern32", multi_start=2, n_grid=N_GRID, rng_key=jax.random.PRNGKey(5)
+        guttler(),
+        field_dataset(),
+        "matern32",
+        multi_start=2,
+        n_grid=N_GRID,
+        rng_key=jax.random.PRNGKey(5),
     )
-    return dict(phi_map=result.phi_map, log_evidence=result.log_evidence, log_hyper_evidence=result.log_hyper_evidence)
+    return dict(
+        phi_map=result.phi_map,
+        log_evidence=result.log_evidence,
+        log_hyper_evidence=result.log_hyper_evidence,
+    )
 
 
 @entry("fields.select_gp_kernel")
@@ -176,8 +197,13 @@ def _select_kernel():
     Inputs: Guttler15; NH series; ``PRNGKey(6)``; 20 posterior samples.
     """
     selection = tt.select_gp_kernel(
-        guttler(), field_dataset(), ("matern12", "matern32", "squared_exp"),
-        multi_start=2, n_grid=N_GRID, n_posterior_samples=20, rng_key=jax.random.PRNGKey(6),
+        guttler(),
+        field_dataset(),
+        ("matern12", "matern32", "squared_exp"),
+        multi_start=2,
+        n_grid=N_GRID,
+        n_posterior_samples=20,
+        rng_key=jax.random.PRNGKey(6),
     )
     return dict(
         best_index=selection.names.index(selection.best_name),
@@ -209,9 +235,7 @@ def _subspace_fit():
     field = tt.GaussianField(
         jnp.zeros(32), op.t_start, op.t_end, kernel=tt.MaternSpectrum(0.3, 5.0, 2.0)
     )
-    model = tt.RadiocarbonModel(
-        subspace, tt.SteadyProduction() + field + tt.MiyakeSpike(**F.SPIKE)
-    )
+    model = tt.RadiocarbonModel(subspace, tt.SteadyProduction() + field + tt.MiyakeSpike(**F.SPIKE))
     space = tt.ParameterSpace(
         model,
         [
@@ -222,8 +246,17 @@ def _subspace_fit():
     )
     config = tt.LinearMarginalConfig(marginalize_field=True, offset_mode="hierarchical")
     fit = tt.fit_subspace_cbm_gp(
-        model, ds, space, config, sampler="laplace", reweight_exact=True, is_max_draws=30,
-        rng_key=jax.random.PRNGKey(11), num_samples=30, map_tol=1e-5, reconstruct_linear=False,
+        model,
+        ds,
+        space,
+        config,
+        sampler="laplace",
+        reweight_exact=True,
+        is_max_draws=30,
+        rng_key=jax.random.PRNGKey(11),
+        num_samples=30,
+        map_tol=1e-5,
+        reconstruct_linear=False,
     )
     return dict(
         u_map=fit.map_result.u_map,

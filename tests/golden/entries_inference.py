@@ -72,7 +72,13 @@ def _offset_modes():
     }
 
 
-LINEAR_POSTERIOR_ILL_CONDITIONED = ("coeff_cov", "coeff_draws", "d14c_fine_draws", "q_fine_draws", "coeff_mean")
+LINEAR_POSTERIOR_ILL_CONDITIONED = (
+    "coeff_cov",
+    "coeff_draws",
+    "d14c_fine_draws",
+    "q_fine_draws",
+    "coeff_mean",
+)
 
 
 def linear_posterior_fields():
@@ -82,11 +88,17 @@ def linear_posterior_fields():
     ``rng_key = PRNGKey(9)`` with 6 draws.
     """
     result = tt.linear_posterior(
-        marginal_model(), F.dataset(), tt.LinearMarginalConfig(),
-        rng_key=jax.random.PRNGKey(9), n_draws=6, t_fine=np.linspace(768.0, 782.0, 29),
+        marginal_model(),
+        F.dataset(),
+        tt.LinearMarginalConfig(),
+        rng_key=jax.random.PRNGKey(9),
+        n_draws=6,
+        t_fine=np.linspace(768.0, 782.0, 29),
     )
     names = result._fields if hasattr(result, "_fields") else type(result).__dataclass_fields__
-    return {name: getattr(result, name) for name in names if getattr(result, name, None) is not None}
+    return {
+        name: getattr(result, name) for name in names if getattr(result, name, None) is not None
+    }
 
 
 @entry("likelihood.linear_posterior")
@@ -146,8 +158,14 @@ def _nuts():
     """``sample_nuts``: 1 chain, 25 warmup, 25 draws, ``rng_key=PRNGKey(1)``, light model, spike space."""
     model = light_model()
     idata = tt.sample_nuts(
-        model, F.dataset(), spike_space(model), num_warmup=25, num_samples=25, num_chains=1,
-        rng_key=jax.random.PRNGKey(1), reconstruct_linear=False,
+        model,
+        F.dataset(),
+        spike_space(model),
+        num_warmup=25,
+        num_samples=25,
+        num_chains=1,
+        rng_key=jax.random.PRNGKey(1),
+        reconstruct_linear=False,
     )
     return posterior_summary(idata)
 
@@ -157,8 +175,14 @@ def _svi():
     """``fit_svi``: diagonal guide, 150 Adam steps (lr 0.02), 200 draws, ``PRNGKey(2)``, light model."""
     model = light_model()
     result = tt.fit_svi(
-        model, F.dataset(), spike_space(model), guide="diag", num_steps=150, lr=0.02,
-        num_samples=200, rng_key=jax.random.PRNGKey(2),
+        model,
+        F.dataset(),
+        spike_space(model),
+        guide="diag",
+        num_steps=150,
+        lr=0.02,
+        num_samples=200,
+        rng_key=jax.random.PRNGKey(2),
     )
     out = posterior_summary(result.idata)
     out["losses_tail"] = np.asarray(result.losses)[-5:]
@@ -170,7 +194,11 @@ def _smc():
     """``sample_smc``: 64 particles, 2 MCMC steps, ``PRNGKey(3)``, light model, spike space."""
     model = light_model()
     result = tt.sample_smc(
-        model, F.dataset(), spike_space(model), num_particles=64, num_mcmc_steps=2,
+        model,
+        F.dataset(),
+        spike_space(model),
+        num_particles=64,
+        num_mcmc_steps=2,
         rng_key=jax.random.PRNGKey(3),
     )
     return dict(
@@ -195,7 +223,9 @@ def fisher_spectrum():
     production = tt.SteadyProduction(1.76) + tt.MiyakeSpike(774.5, 0.3, 6.2)
     spectrum = tt.cbm_fisher_spectrum(
         lambda c: solver.predict_d14c(c, production, T_S, T_E, box_indices=1),
-        cbm, np.full(6, 1.5), prior_cbm_sd=0.35,
+        cbm,
+        np.full(6, 1.5),
+        prior_cbm_sd=0.35,
     )
     return cbm, F.sign_fixed(spectrum)
 
@@ -235,10 +265,16 @@ def _gp_spectrum():
     ``prior_sd=0.35``; the standard boxcar spike; defaults elsewhere.
     """
     cbm = tt.load_preset("Guttler15", chart="balanced")
-    spectrum = F.sign_fixed(tt.cbm_gp_fisher_spectrum(
-        cbm, F.dataset(), tt.MaternSpectrum(sigma=0.3, length_yr=4.0, order=2.0),
-        spike=tt.MiyakeSpike(**F.SPIKE), n_grid=40, prior_sd=0.35,
-    ))
+    spectrum = F.sign_fixed(
+        tt.cbm_gp_fisher_spectrum(
+            cbm,
+            F.dataset(),
+            tt.MaternSpectrum(sigma=0.3, length_yr=4.0, order=2.0),
+            spike=tt.MiyakeSpike(**F.SPIKE),
+            n_grid=40,
+            prior_sd=0.35,
+        )
+    )
     return dict(
         eigenvalues=spectrum.eigenvalues,
         d_eff=spectrum.d_eff,
@@ -250,7 +286,12 @@ def _gp_spectrum():
 def _relaxation():
     """``relaxation_fisher_modes`` with annual windows 770-778, sigma 1.5, 32 rates in 1e-3..5 /yr."""
     result = tt.relaxation_fisher_modes(
-        np.arange(770.0, 778.0), np.arange(771.0, 779.0), sigma_d=1.5, s_min=1e-3, s_max=5.0, n_rates=32
+        np.arange(770.0, 778.0),
+        np.arange(771.0, 779.0),
+        sigma_d=1.5,
+        s_min=1e-3,
+        s_max=5.0,
+        n_rates=32,
     )
     return dict(
         rates=result.rates,
@@ -270,7 +311,9 @@ def _fisher_helpers():
     """
     params = jnp.array([0.7, 1.3])
     fmat = tt.expected_fisher(
-        lambda p: jnp.stack([p[0] + p[1] ** 2, p[0] * p[1], jnp.sin(p[1])]), params, np.array([0.5, 0.8, 0.4])
+        lambda p: jnp.stack([p[0] + p[1] ** 2, p[0] * p[1], jnp.sin(p[1])]),
+        params,
+        np.array([0.5, 0.8, 0.4]),
     )
     hessian = jnp.array([[2.0, 0.3], [0.3, 1.0]])
     matrix = np.array([[4.0, 1.0, 0.0], [1.0, 3.0, 0.0], [0.0, 0.0, 1e-3]])

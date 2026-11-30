@@ -7,8 +7,6 @@ name: golden-generate
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["golden-generate/**"]  # lets a branch run this before it reaches the default branch
 
 permissions:
   contents: read

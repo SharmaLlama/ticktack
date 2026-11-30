@@ -27,7 +27,9 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.modules.setdefault("generate", sys.modules[__name__])  # entry modules import this module by name
+sys.modules.setdefault(
+    "generate", sys.modules[__name__]
+)  # entry modules import this module by name
 
 ENTRIES: dict = {}
 ENTRY_MODULES = (
@@ -248,7 +250,14 @@ def coverage_report(only: list[str] | None = None) -> str:
     lines += [f"- `{n}`" for n in missing] or ["(none)"]
     lines += ["", "## Functions executed by each entry", ""]
     for name in names:
-        lines += [f"### `{name}`", "", f"{len(hits[name])} functions", "", "<details><summary>list</summary>", ""]
+        lines += [
+            f"### `{name}`",
+            "",
+            f"{len(hits[name])} functions",
+            "",
+            "<details><summary>list</summary>",
+            "",
+        ]
         lines += [f"- `{item}`" for item in sorted(hits[name])] + ["", "</details>", ""]
     return "\n".join(lines) + "\n"
 
@@ -270,7 +279,9 @@ def main(argv=None) -> None:
     if args.command == "run":
         args.out.write_text(json.dumps(generate(args.only)) + "\n")
     elif args.command == "calibrate":
-        merged = calibrate(json.loads(args.reference.read_text()), json.loads(args.other.read_text()))
+        merged = calibrate(
+            json.loads(args.reference.read_text()), json.loads(args.other.read_text())
+        )
         args.out.write_text(json.dumps(merged) + "\n")
     else:
         args.out.write_text(coverage_report(args.only))

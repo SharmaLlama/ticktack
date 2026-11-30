@@ -86,8 +86,10 @@ def _reversible():
     """
     topology = tt.Topology(
         ["Stratosphere", "Troposphere", "Ocean"],
-        [0, 1, 1, 2], [1, 0, 2, 1],
-        prod_box_indices=[0, 1], trop_box_indices=[1],
+        [0, 1, 1, 2],
+        [1, 0, 2, 1],
+        prod_box_indices=[0, 1],
+        trop_box_indices=[1],
     )
     cbm = tt.ReversibleCBM(topology, np.log([1.0, 2.0, 50.0]), np.log([10.0, 20.0]))
     return single_series_model(cbm)
@@ -143,7 +145,9 @@ def production_terms():
     terms = dict(
         steady=tt.SteadyProduction(rate=1.9),
         trend=tt.LinearTrend(slope=0.01, t_ref=775.0, switched_on=True),
-        solar=tt.HarmonicSolar(periods=[11.0, 22.0], c_cos=[0.12, 0.05], c_sin=[-0.08, 0.03], t_ref=775.0),
+        solar=tt.HarmonicSolar(
+            periods=[11.0, 22.0], c_cos=[0.12, 0.05], c_sin=[-0.08, 0.03], t_ref=775.0
+        ),
         gridded=tt.GriddedProduction(knots, [0.0, 0.2, -0.1, 0.4, 0.0, 0.1]),
         gp=tt.GPProduction(matern(), n_modes=16, coefficients=COEFFS_16, domain=(765.0, 785.0)),
         log_gp=tt.LogGPProduction(matern(), COEFFS_16, domain=(765.0, 785.0)),
@@ -168,7 +172,10 @@ def _production_terms():
         out[f"{name}.Q"] = term(T_PROD)
     terms = production_terms()
     total = tt.ProductionSum(
-        steady=terms["steady"], trend=terms["trend"], solar=terms["solar"], spike=terms["spike_gamma"]
+        steady=terms["steady"],
+        trend=terms["trend"],
+        solar=terms["solar"],
+        spike=terms["spike_gamma"],
     )
     out["sum.Q"] = total(T_PROD)
     return out
