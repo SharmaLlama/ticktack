@@ -206,7 +206,7 @@ def _cbm_spectrum():
 
     Inputs: windows ``T_S``/``T_E`` (6 annual-ish windows from 770.3), spike (774.5, 0.3, 6.2),
     box index 1, sigma 1.5, prior sd 0.35; impulse modes (0, 1, 2) at lags 0..6 (13 points),
-    north only.  Mode signs are fixed (largest loading positive), see ``fixtures.sign_fixed``.
+    north only.  Mode signs are fixed (positive dot product with a fixed generic vector), see ``fixtures.sign_fixed``.
     """
     cbm, spectrum = fisher_spectrum()
     lags = np.linspace(0.0, 6.0, 13)

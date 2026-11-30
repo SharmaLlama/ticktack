@@ -78,13 +78,14 @@ def dataset(preset="Brehm21"):
 
 
 def sign_fixed(spectrum):
-    """A ``FisherSpectrumResult`` whose mode columns are signed so the largest loading is positive.
+    """A ``FisherSpectrumResult`` whose mode columns are signed so that each has a positive dot product with a fixed generic vector.
 
     Eigenvector signs are arbitrary and differ between platforms; fixing them makes the modes,
     and every plot drawn from them, comparable.  (Degenerate eigenvalues would need more.)
     """
     loadings = np.asarray(spectrum.parameter_loadings)
-    signs = np.sign(loadings[np.argmax(np.abs(loadings), axis=0), np.arange(loadings.shape[1])])
+    reference = np.cos(1.0 + 0.7 * np.arange(loadings.shape[0]))  # generic fixed direction
+    signs = np.sign(reference @ loadings)
     signs = np.where(signs == 0.0, 1.0, signs)
     flipped = {}
     for name in ("prior_whitened_modes", "parameter_loadings", "mass_loadings", "flux_loadings"):
