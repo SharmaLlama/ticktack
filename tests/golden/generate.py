@@ -27,6 +27,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.modules.setdefault("generate", sys.modules[__name__])  # entry modules import this module by name
 
 ENTRIES: dict = {}
 ENTRY_MODULES = (
