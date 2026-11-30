@@ -810,8 +810,8 @@ def test_short_gap_extreme_prior_to_noise_ratio_and_rational_gcd_steps() -> None
             dt=1.0 / 24.0, alpha_unit=1.4, obs_matrix=c_ext,
         ).loglike
     )
-    np.testing.assert_allclose(ll_ext, ll_ext_oracle, rtol=5e-11, atol=5e-11)
-    np.testing.assert_allclose(ll_ext_marg, ll_ext_oracle, rtol=5e-11, atol=5e-11)
+    np.testing.assert_allclose(ll_ext, ll_ext_oracle, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(ll_ext_marg, ll_ext_oracle, rtol=1e-11, atol=1e-11)
 
     def _ext_grad_obj(th: jax.Array) -> jax.Array:
         k_th = tgq.Matern52(scale=jnp.exp(th[1]), sigma=jnp.exp(th[0]))
