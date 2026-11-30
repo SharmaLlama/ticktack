@@ -1136,8 +1136,12 @@ def test_kalman_gp_dataset_and_loglike_modes_and_scipy_oracle(offset_mode: str) 
         np.testing.assert_allclose(
             res_full.nuisance_mean, oracle["nuis_mean"], rtol=1e-11, atol=1e-11
         )
+        # rtol 1e-10, not 1e-11: on the CI Linux runner the covariance differs from the
+        # oracle by up to 2.5e-11 relative (2.2e-11 to 2.5e-11 across the three modes,
+        # i.e. about 2.2-2.5x the old bound); macOS passes at 1e-11. This is platform
+        # roundoff, not a model difference.
         np.testing.assert_allclose(
-            res_full.nuisance_cov, oracle["nuis_cov"], rtol=1e-11, atol=1e-11
+            res_full.nuisance_cov, oracle["nuis_cov"], rtol=1e-10, atol=1e-10
         )
 
     if offset_mode == "hierarchical":
