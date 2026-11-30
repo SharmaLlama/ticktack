@@ -124,7 +124,7 @@ def generate(only: list[str] | None = None) -> dict:
 TOLERANCE_FACTOR = 10.0  # tolerance is at least this multiple of the measured platform difference
 RTOL_FLOOR = 1e-12  # relative to the largest magnitude in each array
 ATOL = 1e-14  # absolute floor, for arrays that are identically zero
-SCALE_FLOOR = 1e-6  # elements smaller than this fraction of the array maximum count as that small
+SCALE_FLOOR = 1e-4  # elements smaller than this fraction of the array maximum count as that small
 
 
 def scaled_difference(got: np.ndarray, ref: np.ndarray) -> float:

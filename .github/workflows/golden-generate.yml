@@ -7,8 +7,6 @@ name: golden-generate
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["golden-generate/**"]  # temporary: lets this branch run the workflow before it reaches main
 
 permissions:
   contents: read

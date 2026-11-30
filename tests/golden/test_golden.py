@@ -25,10 +25,11 @@ ENTRIES = generate.load_entries()
 # Entries that must change when the decay constant changes by 0.3 per cent (the size of the v1 to v2
 # change).  They are the fast entries that build a carbon box model through ``fixtures``; the
 # one-off whole-suite run recorded in the pull request checks the rest.
-DECAY_SENSITIVE = [name for name in ENTRIES if name.startswith("forward.")] + [
-    "solvers.exact_linear",
-    "kalman.gp_marginal_guttler15",
-]
+# ``forward.one_box`` is left out on purpose: its sink rate is calibrated to hold the reference activity
+# fixed, so the calibration absorbs a change of lambda_14 and its predictions do not move.
+DECAY_SENSITIVE = [
+    name for name in ENTRIES if name.startswith("forward.") and name != "forward.one_box"
+] + ["solvers.exact_linear", "kalman.gp_marginal_guttler15"]
 
 
 def test_reference_covers_exactly_the_registered_entries():

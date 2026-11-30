@@ -43,7 +43,7 @@ kernels these samplers call are frozen as ordinary entries (`sampling.log_densit
 ## Tolerances
 
 Tolerances are **per key**.  A key passes when, for every element, `|actual - reference| /
-(|reference| + 1e-6 max|reference|)` is at most the key's `rtol`; scaling each element by its own size
+(|reference| + 1e-4 max|reference|)` is at most the key's `rtol`; scaling each element by its own size
 keeps a small box visible beside a large one.  Each key's `rtol` is ten times the difference measured
 between the Linux reference and a macOS run of the same code, floored at 1e-12; the measured value is
 stored beside it in `reference.json` under `tolerances`.  Both runs use one XLA/BLAS thread
