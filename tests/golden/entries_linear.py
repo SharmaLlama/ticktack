@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import tinygp.kernels.quasisep as tgq
 
+import fixtures as F
 import ticktack as tt
 from generate import entry
 
@@ -135,8 +136,9 @@ def _gp_basis():
 @entry("linear.stationary_cov")
 def _stationary():
     """``stationary_cbm_gp_cov(A_MAT, B_VEC, Matern32(3.2, 1.4))`` (Smith doubling, defaults)."""
-    outputs = tt.stationary_cbm_gp_cov(A_MAT, B_VEC, kernel())
-    return {f"out{pos}": value for pos, value in enumerate(outputs)}
+    cov, root = tt.stationary_cbm_gp_cov(A_MAT, B_VEC, kernel())[:2]
+    # The root is an eigenvector basis whose signs are arbitrary; its product with itself is not.
+    return dict(cov=cov, root_gram=np.asarray(root) @ np.asarray(root).T)
 
 
 @entry("linear.causal_gp_projection")
@@ -184,6 +186,69 @@ def _kalman():
         nuisance_design=np.ones((8, 1)),
         nuisance_prior_sd=25.0,
         box_indices=0,
+    )
+    return {
+        name: getattr(result, name) for name in result._fields if getattr(result, name) is not None
+    }
+
+
+def kalman_inputs_mixed():
+    """Observation windows of every kind ``kalman_gp_marginal`` accepts, eight in all.
+
+    Six half-year seasonal windows ``[y + 0.25, y + 0.75]`` for ``y = 770..775``, one five-year
+    (IntCal-style) block ``[776, 781]`` and one point observation at 781.5.
+    """
+    starts = np.array([770.25, 771.25, 772.25, 773.25, 774.25, 775.25, 776.0, 781.5])
+    ends = np.array([770.75, 771.75, 772.75, 773.75, 774.75, 775.75, 781.0, 781.5])
+    return starts, ends
+
+
+@entry("kalman.gp_marginal_windows")
+def _kalman_windows():
+    """``kalman_gp_marginal`` on the 3-box system with half-year, five-year and point observations.
+
+    Inputs: as ``kalman.gp_marginal`` but with the windows of ``kalman_inputs_mixed`` (the
+    five-year block needs ``dt = 0.25``, as before).
+    """
+    starts, ends = kalman_inputs_mixed()
+    result = tt.kalman_gp_marginal(
+        A_MAT,
+        B_VEC,
+        kernel(),
+        RESID,
+        SIGMA,
+        starts,
+        ends,
+        dt=0.25,
+        nuisance_design=np.ones((8, 1)),
+        nuisance_prior_sd=25.0,
+        box_indices=0,
+    )
+    return {
+        name: getattr(result, name) for name in result._fields if getattr(result, name) is not None
+    }
+
+
+@entry("kalman.gp_marginal_guttler15")
+def _kalman_guttler15():
+    """``kalman_gp_marginal`` on the Guttler15 11-box matrix and production vector.
+
+    Inputs: ``load_preset("Guttler15")`` ``matrix_A()`` and ``production_vector()``; kernel
+    Matern32(3.2, 1.4); ``RESID``, ``SIGMA``, annual windows 770-778,
+    ``dt = 0.5``, no nuisance, ``box_indices = 1``.  This is the entry in which a change to the
+    decay constant or to how presets build ``A`` reaches the Kalman code.
+    """
+    cbm = tt.load_preset("Guttler15", **F.decay_kwargs())
+    result = tt.kalman_gp_marginal(
+        cbm.matrix_A(),
+        cbm.production_vector(),
+        kernel(),
+        RESID,
+        SIGMA,
+        T_START,
+        T_END,
+        dt=0.5,
+        box_indices=1,
     )
     return {
         name: getattr(result, name) for name in result._fields if getattr(result, name) is not None

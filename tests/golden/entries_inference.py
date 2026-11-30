@@ -72,20 +72,22 @@ def _offset_modes():
     }
 
 
-LINEAR_POSTERIOR_ILL_CONDITIONED = (
-    "coeff_cov",
-    "coeff_draws",
-    "d14c_fine_draws",
-    "q_fine_draws",
-    "coeff_mean",
-)
+LINEAR_POSTERIOR_DRAWS = ("coeff_draws", "d14c_fine_draws", "q_fine_draws")
 
 
-def linear_posterior_fields():
-    """All populated fields of ``linear_posterior`` on the marginal model, standard dataset.
+@entry("likelihood.linear_posterior")
+def _linear_posterior():
+    """All basis-independent fields of ``linear_posterior`` on the marginal model.
 
     Inputs: ``marginal_model()``; ``F.dataset()``; default config; ``t_fine = linspace(768, 782, 29)``;
     ``rng_key = PRNGKey(9)`` with 6 draws.
+
+    Not stored, because they depend on the arbitrary sign of the eigenvector basis that
+    ``_safe_psd_root`` returns for the initial-state block (so they differ between platforms for the
+    same key): the three ``*_draws`` arrays, and the initial-state block of ``coeff_mean`` and
+    ``coeff_cov`` (the last ``n_boxes`` coordinates).  The physical content of that block is stored as
+    ``initial_state_mean`` and ``initial_state_sd``.  The leading block (all other coefficients) is
+    stored in full.  A deterministic sign convention in ``_utils.py`` is a separate fix.
     """
     result = tt.linear_posterior(
         marginal_model(),
@@ -95,29 +97,15 @@ def linear_posterior_fields():
         n_draws=6,
         t_fine=np.linspace(768.0, 782.0, 29),
     )
-    names = result._fields if hasattr(result, "_fields") else type(result).__dataclass_fields__
-    return {
-        name: getattr(result, name) for name in names if getattr(result, name, None) is not None
+    fields = {
+        name: getattr(result, name)
+        for name in result._fields
+        if getattr(result, name) is not None and name not in LINEAR_POSTERIOR_DRAWS
     }
-
-
-@entry("likelihood.linear_posterior")
-def _linear_posterior():
-    """``linear_posterior`` on the marginal model: offsets, fine-grid means and standard deviations.
-
-    See ``linear_posterior_fields`` for the inputs.  Coefficients and draws are in
-    ``likelihood.linear_posterior_coefficients``: the GP, solar, trend and offset coefficients are
-    weakly determined, so those differ more between platforms.
-    """
-    fields = linear_posterior_fields()
-    return {k: v for k, v in fields.items() if k not in LINEAR_POSTERIOR_ILL_CONDITIONED}
-
-
-@entry("likelihood.linear_posterior_coefficients")
-def _linear_posterior_coefficients():
-    """Coefficient mean, covariance and draws of ``linear_posterior`` (loose: ill-conditioned)."""
-    fields = linear_posterior_fields()
-    return {k: v for k, v in fields.items() if k in LINEAR_POSTERIOR_ILL_CONDITIONED}
+    n_head = fields["coeff_mean"].size - fields["initial_state_mean"].size
+    fields["coeff_mean"] = fields["coeff_mean"][:n_head]
+    fields["coeff_cov"] = fields["coeff_cov"][:n_head, :n_head]
+    return fields
 
 
 @entry("fitting.fit_map")
@@ -153,7 +141,7 @@ def posterior_summary(idata, names=("production__spike__t_start", "production__s
     return out
 
 
-@entry("sampling.nuts")
+@entry("characterisation.nuts")
 def _nuts():
     """``sample_nuts``: 1 chain, 25 warmup, 25 draws, ``rng_key=PRNGKey(1)``, light model, spike space."""
     model = light_model()
@@ -189,7 +177,7 @@ def _svi():
     return out
 
 
-@entry("sampling.smc")
+@entry("characterisation.smc")
 def _smc():
     """``sample_smc``: 64 particles, 2 MCMC steps, ``PRNGKey(3)``, light model, spike space."""
     model = light_model()
@@ -218,7 +206,7 @@ T_E = T_S + 0.4
 
 def fisher_spectrum():
     """Guttler15 balanced chart, spike forward model on 6 windows, prior sd 0.35, sigma 1.5."""
-    cbm = tt.load_preset("Guttler15", chart="balanced")
+    cbm = tt.load_preset("Guttler15", chart="balanced", **F.decay_kwargs())
     solver = tt.ExactLinearSolver()
     production = tt.SteadyProduction(1.76) + tt.MiyakeSpike(774.5, 0.3, 6.2)
     spectrum = tt.cbm_fisher_spectrum(
@@ -264,7 +252,7 @@ def _gp_spectrum():
     Inputs: ``F.dataset()``; ``MaternSpectrum(sigma=0.3, length_yr=4, order=2)``; ``n_grid=40``;
     ``prior_sd=0.35``; the standard boxcar spike; defaults elsewhere.
     """
-    cbm = tt.load_preset("Guttler15", chart="balanced")
+    cbm = tt.load_preset("Guttler15", chart="balanced", **F.decay_kwargs())
     spectrum = F.sign_fixed(
         tt.cbm_gp_fisher_spectrum(
             cbm,
@@ -307,7 +295,8 @@ def _fisher_helpers():
 
     Inputs: forward ``f(p) = (p0 + p1^2, p0 * p1, sin p1)`` at ``p = (0.7, 1.3)``, sigma
     ``(0.5, 0.8, 0.4)``; negative log-posterior ``0.5 p^T H p`` with ``H = [[2, .3], [.3, 1]]``
-    at the origin; matrix ``[[4, 1, 0], [1, 3, 0], [0, 0, 1e-3]]`` with ridge 1e-8.
+    at the origin; matrix ``[[4, 1, 0], [1, 3, 0], [0, 0, 1e-3]]`` with ridge 1e-8, and the singular matrix
+    ``diag(4, 3, 0)`` with ridge 1e-3 (the case the ridge exists for).
     """
     params = jnp.array([0.7, 1.3])
     fmat = tt.expected_fisher(
@@ -322,4 +311,61 @@ def _fisher_helpers():
         projection=tt.fisher_projection(fmat),
         laplace_cov=tt.laplace_covariance(lambda p: 0.5 * p @ hessian @ p, jnp.zeros(2)),
         inverse=tt.regularized_inverse(matrix, ridge=1e-8),
+        singular_inverse=tt.regularized_inverse(np.diag([4.0, 3.0, 0.0]), ridge=1e-3),
     )
+
+
+@entry("sampling.log_density_kernels")
+def _log_density_kernels():
+    """The deterministic functions the samplers call: log posterior and its gradient at three points.
+
+    NUTS and SMC decide on the last bit of these numbers (U-turns, resampling), so a pure refactor
+    may legitimately change their short runs (see ``characterisation.*``); it must not change
+    these.  Inputs: ``light_model()``, ``F.dataset()``, ``spike_space``, default config; unconstrained
+    points ``(774.2, ln 6)``, ``(774.6, ln 8)`` and ``(774.4, ln 7)``.
+    """
+    model, ds = light_model(), F.dataset()
+    space, cfg = spike_space(model), tt.LinearMarginalConfig()
+    points = np.array([[774.2, math.log(6.0)], [774.6, math.log(8.0)], [774.4, math.log(7.0)]])
+    value_and_grad = jax.value_and_grad(
+        lambda u: tt.marginal_log_posterior(model, ds, space, u, cfg)
+    )
+    values, grads = zip(*(value_and_grad(jnp.asarray(u)) for u in points))
+    return dict(points=points, log_posterior=jnp.stack(values), gradient=jnp.stack(grads))
+
+
+@entry("sampling.reweight_exact_marginal")
+def _reweight_exact():
+    """``reweight_exact_marginal`` on 30 fixed spike-parameter draws.
+
+    Inputs: ``light_model()``, ``F.dataset()``, ``spike_space``; one chain of 30 draws with
+    ``t_start = 774.4 + 0.2 cos(i)`` and ``fluence = 7 exp(0.2 sin(i))``; the exact configuration is
+    the default ``LinearMarginalConfig()`` and the stand-in surrogate is the same with
+    ``offset_mode="shared"``; every draw is evaluated.
+    """
+    import arviz as az
+
+    model = light_model()
+    i = np.arange(30)
+    idata = az.from_dict(
+        {
+            "posterior": {
+                "production__spike__t_start": (774.4 + 0.2 * np.cos(i))[None, :],
+                "production__spike__fluence": (7.0 * np.exp(0.2 * np.sin(i)))[None, :],
+            }
+        }
+    )
+    reweighted, diagnostics = tt.reweight_exact_marginal(
+        idata,
+        model,
+        F.dataset(),
+        spike_space(model),
+        tt.LinearMarginalConfig(),
+        tt.LinearMarginalConfig(offset_mode="shared"),
+    )
+    out = {"log_weight_is": np.asarray(reweighted.sample_stats["log_weight_is"])}
+    for key, value in diagnostics.items():
+        array = np.asarray(value)
+        if array.dtype.kind in "fiu" and np.all(np.isfinite(array)):
+            out[f"diagnostics.{key}"] = array
+    return out

@@ -17,13 +17,22 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.metadata
 import json
+import os
 import platform
 import sys
 import time
 from pathlib import Path
 
-import numpy as np
+# One thread for XLA and BLAS, before JAX starts: reductions then do not depend on the core count
+# of the machine, so the reference and any other run differ only by platform and library versions.
+os.environ.setdefault(
+    "XLA_FLAGS", "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
+)
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+import numpy as np  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -80,13 +89,19 @@ def environment() -> dict:
 
     import ticktack
 
+    packages = sorted(
+        f"{dist.metadata['Name']}=={dist.version}" for dist in importlib.metadata.distributions()
+    )
     return dict(
         platform=platform.platform(),
         machine=platform.machine(),
         python=platform.python_version(),
         jax=jax.__version__,
+        jaxlib=importlib.metadata.version("jaxlib"),
         numpy=np.__version__,
         ticktack=ticktack.__version__,
+        xla_flags=os.environ.get("XLA_FLAGS", ""),
+        packages=packages,
     )
 
 
@@ -109,33 +124,38 @@ def generate(only: list[str] | None = None) -> dict:
 TOLERANCE_FACTOR = 10.0  # tolerance is at least this multiple of the measured platform difference
 RTOL_FLOOR = 1e-12  # relative to the largest magnitude in each array
 ATOL = 1e-14  # absolute floor, for arrays that are identically zero
+SCALE_FLOOR = 1e-6  # elements smaller than this fraction of the array maximum count as that small
+
+
+def scaled_difference(got: np.ndarray, ref: np.ndarray) -> float:
+    """Largest element-wise ``|got - ref| / (|ref| + SCALE_FLOOR max|ref|)``.
+
+    Scaling each element by its own size keeps small boxes and small components visible beside
+    large ones (a deep-ocean inventory of 4e4 does not hide a change in a stratospheric anomaly of
+    15).  Shape mismatches and NaNs give ``inf``; an all-zero reference uses the absolute difference.
+    """
+    if got.shape != ref.shape:
+        return float("inf")
+    diff = np.abs(got - ref)
+    if np.isnan(diff).any():
+        return float("inf")
+    biggest = float(np.max(np.abs(ref))) if ref.size else 0.0
+    if biggest == 0.0:
+        return float(diff.max(initial=0.0))
+    return float((diff / (np.abs(ref) + SCALE_FLOOR * biggest)).max(initial=0.0))
 
 
 def array_differences(actual: dict, reference: dict) -> dict:
-    """Per key: largest absolute difference divided by the reference's largest magnitude.
-
-    Missing or reshaped keys give ``inf``.  Zero-magnitude references use the absolute difference.
-    """
-    out = {}
-    for key, ref in reference.items():
-        ref = np.asarray(ref, dtype=np.float64)
-        got = np.asarray(actual.get(key, np.nan), dtype=np.float64)
-        if got.shape != ref.shape:
-            out[key] = float("inf")
-            continue
-        scale = float(np.max(np.abs(ref))) if ref.size else 0.0
-        diff = np.abs(got - ref)
-        worst = float("inf") if np.isnan(diff).any() else float(diff.max(initial=0.0))
-        out[key] = worst / scale if scale > 0.0 else worst
-    for key in actual:
-        if key not in reference:
-            out[key] = float("inf")
+    """``scaled_difference`` per key; keys present on only one side give ``inf``."""
+    out = {
+        key: scaled_difference(
+            np.asarray(actual.get(key, np.nan), dtype=np.float64),
+            np.asarray(ref, dtype=np.float64),
+        )
+        for key, ref in reference.items()
+    }
+    out.update({key: float("inf") for key in actual if key not in reference})
     return out
-
-
-def entry_difference(actual: dict, reference: dict) -> float:
-    """Largest ``array_differences`` over the keys of one entry."""
-    return max(array_differences(actual, reference).values(), default=0.0)
 
 
 def tolerance_for(measured: float) -> float:
@@ -143,32 +163,40 @@ def tolerance_for(measured: float) -> float:
     return max(TOLERANCE_FACTOR * measured, RTOL_FLOOR)
 
 
-def failures(actual: dict, reference: dict, rtol: float) -> list[str]:
-    """Keys whose scaled difference exceeds ``rtol`` (plus ``ATOL`` for all-zero arrays)."""
-    return [
-        f"{key}: {diff:.3e} > {rtol:.3e}"
-        for key, diff in array_differences(actual, reference).items()
-        if diff > rtol + ATOL
-    ]
+def failures(actual: dict, reference: dict, rtols: dict) -> list[str]:
+    """Keys whose scaled difference exceeds that key's tolerance in ``rtols`` (``RTOL_FLOOR`` if absent)."""
+    out = []
+    for key, diff in array_differences(actual, reference).items():
+        rtol = rtols.get(key, {}).get("rtol", RTOL_FLOOR)
+        if diff > rtol + ATOL:
+            out.append(f"{key}: {diff:.3e} > {rtol:.3e}")
+    return out
 
 
 def calibrate(reference: dict, other: dict) -> dict:
-    """Add per-entry measured differences and tolerances to ``reference`` (entries untouched)."""
+    """Add per-key measured differences and tolerances to ``reference`` (entries untouched)."""
     tolerances = {}
     for name, ref_entry in reference["entries"].items():
-        measured = entry_difference(other["entries"][name], ref_entry)
-        tolerances[name] = dict(
-            measured_difference=measured, rtol=tolerance_for(measured), factor=TOLERANCE_FACTOR
-        )
+        measured = array_differences(other["entries"][name], ref_entry)
+        unmatched = [key for key, value in measured.items() if not np.isfinite(value)]
+        if unmatched:
+            raise ValueError(
+                f"{name}: keys missing, reshaped or NaN in the comparison run: {unmatched}"
+            )
+        tolerances[name] = {
+            key: dict(measured_difference=value, rtol=tolerance_for(value))
+            for key, value in measured.items()
+        }
     return {
         **reference,
         "tolerance_rule": (
-            "An entry passes when, for every key, max|actual - reference| / max|reference| <= rtol "
-            f"(+{ATOL} absolute for all-zero arrays).  rtol = max({TOLERANCE_FACTOR} x measured "
-            f"difference between the reference platform and {other['environment']['platform']}, "
-            f"{RTOL_FLOOR})."
+            "A key passes when max over elements of |actual - reference| / (|reference| + "
+            f"{SCALE_FLOOR} max|reference|) <= rtol (+{ATOL} absolute).  An all-zero reference uses the "
+            f"absolute difference.  rtol = max({TOLERANCE_FACTOR} x the difference measured between "
+            f"the reference platform and {other['environment']['platform']}, {RTOL_FLOOR}), per key."
         ),
         "comparison_environment": other["environment"],
+        "tolerance_factor": TOLERANCE_FACTOR,
         "tolerances": tolerances,
     }
 
@@ -221,9 +249,43 @@ def executed_functions(name: str) -> set[str]:
     return hit
 
 
+def unexecuted_public_names(executed: set[str]) -> list[str]:
+    """Public callables of ``ticktack`` whose own code no entry runs.
+
+    Each name is resolved to the function or class it really is (so an alias counts as its target)
+    through ``__module__`` and ``__qualname__``.  A function is run when its ``module:qualname`` is in
+    ``executed``; a class when any of its methods is.  Classes with no methods of their own (result
+    tuples, plain dataclasses) have no code to run and are skipped.
+    """
+    import inspect
+
+    import ticktack
+
+    package = Path(ticktack.__file__).parent
+    spans: dict = {}
+    missing = set()
+    for name in ticktack.__all__:
+        obj = getattr(ticktack, name)
+        module = getattr(obj, "__module__", "") or ""
+        if not callable(obj) or not module.startswith("ticktack"):
+            continue
+        short = module.removeprefix("ticktack.").replace(".", "/")
+        path = package / f"{short}.py" if short != "ticktack" else package / "__init__.py"
+        if not path.exists():
+            path = package / short / "__init__.py"
+        spans.setdefault(path, [q for q, _, _ in function_spans(path)] if path.exists() else [])
+        key = f"{module.removeprefix('ticktack.')}:{obj.__qualname__}"
+        if inspect.isclass(obj):
+            methods = [q for q in spans[path] if q.startswith(obj.__qualname__ + ".")]
+            if methods and not any(f"{key.split(':')[0]}:{q}" in executed for q in methods):
+                missing.add(name)
+        elif key not in executed:
+            missing.add(name)
+    return sorted(missing)
+
+
 def coverage_report(only: list[str] | None = None) -> str:
     """Markdown table of the ticktack functions each entry executes, plus unexecuted public names."""
-    import ticktack
 
     entries = load_entries()
     names = [n for n in entries if not only or any(n.startswith(p) for p in only)]
@@ -244,10 +306,7 @@ def coverage_report(only: list[str] | None = None) -> str:
         "## Public names no entry executes",
         "",
     ]
-    bare = {part for item in union for part in item.split(":")[1].split(".")}
-    public = [n for n in ticktack.__all__ if callable(getattr(ticktack, n))]
-    missing = sorted(n for n in public if n not in bare)
-    lines += [f"- `{n}`" for n in missing] or ["(none)"]
+    lines += [f"- `{n}`" for n in unexecuted_public_names(union)] or ["(none)"]
     lines += ["", "## Functions executed by each entry", ""]
     for name in names:
         lines += [

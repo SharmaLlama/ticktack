@@ -21,7 +21,7 @@ def field_dataset():
 
 
 def guttler():
-    return tt.load_preset("Guttler15")
+    return tt.load_preset("Guttler15", **F.decay_kwargs())
 
 
 def gaussian_model(cbm=None, ds=None):
@@ -74,15 +74,17 @@ def _kernel_spectra():
 @entry("fields.stationary_spectral_cov")
 def _stationary_spectral():
     """``stationary_cbm_spectral_cov(A_MAT, B_VEC, MaternSpectrum(0.3, 5, 2))`` (defaults)."""
-    outputs = tt.stationary_cbm_spectral_cov(A_MAT, B_VEC, tt.MaternSpectrum(0.3, 5.0, 2.0))
-    return {f"out{pos}": value for pos, value in enumerate(outputs)}
+    cov, root = tt.stationary_cbm_spectral_cov(A_MAT, B_VEC, tt.MaternSpectrum(0.3, 5.0, 2.0))[:2]
+    # The root is an eigenvector basis whose signs are arbitrary; its product with itself is not.
+    return dict(cov=cov, root_gram=np.asarray(root) @ np.asarray(root).T)
 
 
 @entry("fields.operators")
 def _operators():
     """DCT response matrix, operator and linearised operator.
 
-    Inputs: Guttler15; NH series of the standard dataset; ``n_grid=48``.  The linearised operator
+    Inputs: Guttler15; NH series of the standard dataset; ``n_grid=48``; then Brehm21 with the
+    two-series (NH + SH) standard dataset.  The linearised operator
     uses ``to_subspace`` of the balanced Guttler15 chart with the 2-column
     ``fixtures.fixed_basis`` and ``dt_target=1``.
     """
@@ -90,8 +92,12 @@ def _operators():
     cbm, ds = guttler(), field_dataset()
     op = tt.build_dct_response_operator(cbm, ds, n_grid=N_GRID)
     matrix = tt.build_dct_response_matrix(cbm, ds, op.t_start, op.t_end, N_GRID)
-    balanced = tt.load_preset("Guttler15", chart="balanced")
+    balanced = tt.load_preset("Guttler15", chart="balanced", **F.decay_kwargs())
     lin = tt.build_linearized_dct_operator(balanced.to_subspace(F.fixed_basis(balanced, 2)), ds)
+    # Brehm21 with both hemispheres: the southern series must be routed to its own response.
+    both = F.dataset()
+    brehm = tt.load_preset("Brehm21", **F.decay_kwargs())
+    op_both = tt.build_dct_response_operator(brehm, both, n_grid=N_GRID)
     return dict(
         matrix=matrix,
         w_dct=op.w_dct,
@@ -99,6 +105,10 @@ def _operators():
         steady_unit_response=op.steady_unit_response,
         lin_w_ref=lin.w_ref,
         lin_dw_dalpha=lin.dw_dalpha,
+        two_series_w_dct=op_both.w_dct,
+        two_series_matrix=tt.build_dct_response_matrix(
+            brehm, both, op_both.t_start, op_both.t_end, N_GRID
+        ),
     )
 
 
@@ -190,7 +200,7 @@ def _optimize_kernel():
     )
 
 
-@entry("fields.select_gp_kernel")
+@entry("characterisation.select_gp_kernel")
 def _select_kernel():
     """``select_gp_kernel`` over ``matern12``, ``matern32``, ``squared_exp``: 2 starts, ``n_grid=48``.
 
@@ -228,7 +238,7 @@ def _subspace_fit():
     """
     import math
 
-    balanced = tt.load_preset("Guttler15", chart="balanced")
+    balanced = tt.load_preset("Guttler15", chart="balanced", **F.decay_kwargs())
     subspace = balanced.to_subspace(F.fixed_basis(balanced, 2))
     ds = F.dataset()
     op = tt.build_dct_response_operator(subspace, ds, n_grid=32)

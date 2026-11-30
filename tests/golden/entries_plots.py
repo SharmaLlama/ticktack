@@ -17,6 +17,7 @@ import numpy as np  # noqa: E402
 
 import fixtures as F  # noqa: E402
 import ticktack as tt  # noqa: E402
+from ticktack.plotting import _to_chain_df_and_weights  # noqa: E402
 from entries_fields import N_GRID, field_dataset, gaussian_model, guttler  # noqa: E402
 from entries_inference import fisher_spectrum  # noqa: E402
 from generate import entry  # noqa: E402
@@ -127,7 +128,19 @@ def _field_plots():
 
 @entry("plots.corner")
 def _corner():
-    """``plot_corner`` of 200 fixed samples (``default_rng(0)``, 2 parameters, correlation 0.6)."""
-    rng = np.random.default_rng(0)
-    samples = rng.multivariate_normal([0.0, 1.0], [[1.0, 0.6], [0.6, 1.0]], size=200)
-    return figure_arrays(tt.plot_corner(samples, param_names=["a", "b"]))
+    """``plot_corner`` of 200 fixed samples, 2 parameters.
+
+    Samples: ``x = 2 sin(1.3 i)``, ``y = 1 + 0.6 x + 0.8 cos(0.7 i)`` for ``i = 0..199`` (a fixed,
+    correlated cloud with no random numbers).  Frozen: the samples handed to ChainConsumer
+    (``_to_chain_df_and_weights``), the 1-D lines and the scatter offsets.
+    """
+    i = np.arange(200.0)
+    x = 2.0 * np.sin(1.3 * i)
+    samples = np.stack([x, 1.0 + 0.6 * x + 0.8 * np.cos(0.7 * i)], axis=1)
+    figure = figure_arrays(tt.plot_corner(samples, param_names=["a", "b"]))
+    frame, _ = _to_chain_df_and_weights(samples, param_names=["a", "b"], weights=None)
+    # ChainConsumer computes the contour vertices (``paths``); they move with its releases, so only
+    # the samples ticktack hands over, the 1-D lines and the scatter offsets are frozen.
+    out = {key: value for key, value in figure.items() if "paths" not in key}
+    out["chain_samples"] = frame.to_numpy()
+    return out

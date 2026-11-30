@@ -91,20 +91,28 @@ def _reversible():
         prod_box_indices=[0, 1],
         trop_box_indices=[1],
     )
-    cbm = tt.ReversibleCBM(topology, np.log([1.0, 2.0, 50.0]), np.log([10.0, 20.0]))
+    cbm = tt.ReversibleCBM(
+        topology, np.log([1.0, 2.0, 50.0]), np.log([10.0, 20.0]), **F.decay_kwargs()
+    )
     return single_series_model(cbm)
 
 
 @entry("forward.effective_k3")
 def _effective():
-    """``CarbonBoxModel.effective(K=3)`` with default chart parameters, one NH series."""
-    return single_series_model(tt.CarbonBoxModel.effective(K=3))
+    """``CarbonBoxModel.effective(K=3)`` with default chart parameters, one NH series.
+
+    Also the back-compatibility constructor ``EffectiveCBM(K=3)``, whose matrix is stored as
+    ``effective_cbm_matrix_A`` (it must equal ``matrix_A``).
+    """
+    out = single_series_model(tt.CarbonBoxModel.effective(K=3, **F.decay_kwargs()))
+    out["effective_cbm_matrix_A"] = tt.EffectiveCBM(K=3, **F.decay_kwargs()).matrix_A()
+    return out
 
 
 @entry("forward.one_box")
 def _one_box():
     """``CarbonBoxModel.one_box()`` with default mass and calibrated sink, one NH series."""
-    return single_series_model(tt.CarbonBoxModel.one_box())
+    return single_series_model(tt.CarbonBoxModel.one_box(**F.decay_kwargs()))
 
 
 @entry("forward.subspace_balanced")
@@ -113,13 +121,22 @@ def _subspace():
 
     Basis columns are ``cos``/``sin`` ramps over the free log-rates (see code).
     """
-    base = tt.load_preset("Brehm21", chart="balanced")
+    base = tt.load_preset("Brehm21", chart="balanced", **F.decay_kwargs())
     n = int(base.chart.active_parameter_mask().sum())
     idx = np.arange(n)
     basis = np.stack([np.cos(idx), np.sin(idx)], axis=1) * 0.1
     sub = base.to_subspace(basis, alpha=np.array([0.1, -0.2]))
     out = forward_outputs(tt.RadiocarbonModel(sub, F.spike_production()))
     out["unprojected_A"] = sub.unproject().matrix_A()
+    direct = tt.SubspaceCBM(
+        base.topology,
+        base.chart.log_rates_free,
+        basis,
+        base.chart.log_total_mass,
+        alpha=np.array([0.1, -0.2]),
+        **F.decay_kwargs(),
+    )
+    out["subspace_cbm_matrix_A"] = direct.matrix_A()  # the constructor; must equal matrix_A
     out["basis"] = basis
     return out
 
@@ -193,22 +210,30 @@ def _eigenpairs():
 # ---------------------------------------------------------------------------
 
 
-def solver_outputs(solver):
-    """Binned prediction and trajectory of Guttler15 under ``solver``."""
-    cbm = tt.load_preset("Guttler15")
-    prod = F.spike_production()
+def solver_outputs(solver, production=None, **solve_kwargs):
+    """Binned prediction, trajectory anomaly and binned anomaly of Guttler15 under ``solver``.
+
+    The trajectory is stored as its anomaly from the steady state, so that the small stratospheric
+    box is compared on its own scale and not on that of the deep ocean.  ``solve_kwargs`` (``t0``,
+    ``y0``) go to the trajectory and binned solves.
+    """
+    cbm = tt.load_preset("Guttler15", **F.decay_kwargs())
+    prod = production or F.spike_production()
     model = tt.RadiocarbonModel(cbm, prod, solver=solver)
     ds = tt.Dataset([F.series(np.zeros(len(F.YEARS)), name="nh")])
+    trajectory = solver.solve_trajectory(cbm, prod, T_FINE, **solve_kwargs)
     return dict(
         d14c_binned=model.predict_d14c(ds),
-        trajectory=solver.solve_trajectory(cbm, prod, T_FINE),
-        delta_binned=solver.solve_delta_binned(cbm, prod, ds.t_starts_flat, ds.t_ends_flat),
+        trajectory_anomaly=trajectory - cbm.steady_state_c14()[None, :],
+        delta_binned=solver.solve_delta_binned(
+            cbm, prod, ds.t_starts_flat, ds.t_ends_flat, **solve_kwargs
+        ),
     )
 
 
 @entry("solvers.exact_linear")
 def _exact_linear():
-    """Guttler15 + boxcar spike under ``ExactLinearSolver()``: binned d14C, trajectory, delta."""
+    """Guttler15 + boxcar spike under ``ExactLinearSolver()``: binned d14C, trajectory anomaly, delta."""
     return solver_outputs(tt.ExactLinearSolver())
 
 
@@ -227,6 +252,48 @@ def _kvaerno():
     return solver_outputs(tt.DiffraxSolver("Kvaerno5"))
 
 
+def all_terms_production():
+    """Steady + linear trend + two-period solar + piecewise-linear gridded + 16-mode GP + gamma spike.
+
+    The same terms as ``production_terms`` (a smooth, non-boxcar mixture), so that every solver
+    meets each term's own integration path.
+    """
+    terms = production_terms()
+    return tt.ProductionSum(
+        steady=terms["steady"],
+        trend=terms["trend"],
+        solar=terms["solar"],
+        gridded=terms["gridded"],
+        gp=terms["gp"],
+        spike=terms["spike_gamma"],
+    )
+
+
+def _all_terms_entry(label, solver):
+    @entry(f"solvers.all_terms_{label}")
+    def run():
+        """``all_terms_production`` under the named solver, started in equilibrium, then from a
+        perturbed state.
+
+        Inputs: ``t_eval = T_FINE``; second run with ``t0 = 766`` and ``y0 = 0.1`` times the
+        steady-state inventory (a 10 per cent excess in every box at the start).
+        """
+        prod = all_terms_production()
+        y_ss = tt.load_preset("Guttler15", **F.decay_kwargs()).steady_state_c14()
+        out = solver_outputs(solver, prod)
+        perturbed = solver_outputs(solver, prod, t0=766.0, y0=0.1 * y_ss)
+        out.update({f"perturbed.{key}": value for key, value in perturbed.items()})
+        return out
+
+
+for _label, _solver in (
+    ("exact_linear", tt.ExactLinearSolver()),
+    ("tsit5", tt.DiffraxSolver("Tsit5")),
+    ("kvaerno5", tt.DiffraxSolver("Kvaerno5")),
+):
+    _all_terms_entry(_label, _solver)
+
+
 @entry("solvers.wrap_jvp_only_scalar_fn")
 def _wrap_jvp():
     """Value and ``jax.grad`` of the wrapped ``sum(p**3)`` at ``p=(1, 2)`` (expected 9; 3, 12)."""
@@ -242,18 +309,24 @@ def _wrap_jvp():
 
 @entry("data.bundled_events")
 def _bundled_events():
-    """``load_bundled_event`` for ``775CE``, ``993CE`` and ``660BCE`` (package data only).
+    """``load_bundled_event`` for every event with package data, plus ``load_bundled_series`` of one.
 
-    Stores, per event, the concatenated years, ``Delta14C``, errors and series indices, plus the
-    catalogue size and ``load_bundled_series`` for one series of each event.
+    Stores the catalogue size and, per event, the number of rings and the sums of the midpoints,
+    ``Delta14C`` and errors; for ``775CE`` the full arrays and series indices as well.
     """
     out = dict(catalogue_size=len(tt.BUNDLED_DATASET_CATALOGUE))
-    for event in ("775CE", "993CE", "660BCE"):
+    events = sorted(
+        {e.event for e in tt.BUNDLED_DATASET_CATALOGUE.values() if e.location == "package_data"}
+    )
+    for event in events:
         ds = tt.load_bundled_event(event)
-        out[f"{event}.t_mid"] = ds.t_midpoints_flat
-        out[f"{event}.d14c"] = ds.d14c_flat
-        out[f"{event}.sigma"] = ds.sigma_flat
-        out[f"{event}.series"] = ds.series_indices
+        out[f"{event}.n_rings"] = len(ds.d14c_flat)
+        out[f"{event}.sum_t_mid"] = np.sum(ds.t_midpoints_flat)
+        out[f"{event}.sum_d14c"] = np.sum(ds.d14c_flat)
+        out[f"{event}.sum_sigma"] = np.sum(ds.sigma_flat)
+        if event == "775CE":
+            out["775CE.t_mid"], out["775CE.d14c"] = ds.t_midpoints_flat, ds.d14c_flat
+            out["775CE.sigma"], out["775CE.series"] = ds.sigma_flat, ds.series_indices
     series = tt.load_bundled_series("775AD-early-S/Büntgen18_TAS01.csv")
     out["tas01.years"], out["tas01.d14c"] = series.t_midpoints, series.d14c
     return out
