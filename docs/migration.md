@@ -139,7 +139,7 @@ If you also use `astropy.units` in legacy analysis scripts, install the optional
 | Preset | Default / legacy | Cause |
 | :--- | :--- | :--- |
 | `Guttler15`, `Brehm21`, `Buntgen18` | $0.996$ (0.4% smaller) | Half-life $5700\to5730$ yr lowers the decay constant by 0.52%; the CODATA production conversion changes it by 0.12%. |
-| `Miyake17` | about $12.8\times$ larger | Marine-surface sink added and fluxes divided by $14.003242/12$ (section 2.1). Year 5 of the same response is $13.3\times$ larger. |
+| `Miyake17` | about $12.8\times$ larger | Marine-surface sink added and fluxes divided by $14.003242/12$ (section 2.1). The sixth annual window of the same response is $13.3\times$ larger. |
 
 The `Miyake17` factor depends on the window and the signal, so quote it with its definition. With `legacy_v1_units=True` the ratio is exactly 1.
 
