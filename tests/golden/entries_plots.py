@@ -54,16 +54,16 @@ def _fisher_plots():
     """``plot_fisher_spectrum``, ``plot_cbm_eigenmodes``, ``plot_cbm_mode_impulse_responses``,
     ``plot_cbm_tikz_modes`` of the ``fisher_spectrum()`` result (Guttler15 balanced).
 
-    Impulse responses: modes (0, 1, 2), lags 0..6 in 13 points, one-column grid, defaults otherwise.
+    Impulse responses: modes (0, 1) (the Fisher matrix has rank 2), lags 0..6 in 13 points, one-column grid, defaults otherwise.
     """
     cbm, spectrum = fisher_spectrum()
     plots = dict(
         spectrum=tt.plot_fisher_spectrum(spectrum),
-        eigenmodes=tt.plot_cbm_eigenmodes(spectrum, n_modes=3),
+        eigenmodes=tt.plot_cbm_eigenmodes(spectrum, n_modes=2),
         impulse=tt.plot_cbm_mode_impulse_responses(
-            cbm, spectrum, t_lag=np.linspace(0.0, 6.0, 13), modes=(0, 1, 2), ncols=3
+            cbm, spectrum, t_lag=np.linspace(0.0, 6.0, 13), modes=(0, 1), ncols=2
         ),
-        tikz=tt.plot_cbm_tikz_modes(cbm, spectrum, modes=(0, 1, 2)),
+        tikz=tt.plot_cbm_tikz_modes(cbm, spectrum, modes=(0, 1)),
     )
     out = {}
     for name, result in plots.items():

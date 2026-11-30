@@ -205,19 +205,19 @@ def _cbm_spectrum():
     """``cbm_fisher_spectrum`` and ``cbm_mode_impulse_responses`` on Guttler15 (balanced chart).
 
     Inputs: windows ``T_S``/``T_E`` (6 annual-ish windows from 770.3), spike (774.5, 0.3, 6.2),
-    box index 1, sigma 1.5, prior sd 0.35; impulse modes (0, 1, 2) at lags 0..6 (13 points),
-    north only.  Mode signs are fixed (positive dot product with a fixed generic vector), see ``fixtures.sign_fixed``.
+    box index 1, sigma 1.5, prior sd 0.35; impulse modes (0, 1) at lags 0..6 (13 points),
+    north only.  Mode signs are fixed (see ``fixtures.sign_fixed``).  Only the two modes with nonzero eigenvalue are stored: the Fisher matrix has rank 2, so later eigenvectors are arbitrary rotations of the null space.
     """
     cbm, spectrum = fisher_spectrum()
     lags = np.linspace(0.0, 6.0, 13)
     impulse = tt.cbm_mode_impulse_responses(
-        cbm, lags, spectrum, modes=(0, 1, 2), hemispheres=("north",), prior_cbm_sd=0.35
+        cbm, lags, spectrum, modes=(0, 1), hemispheres=("north",), prior_cbm_sd=0.35
     )
     out = dict(
         eigenvalues=spectrum.eigenvalues,
         d_eff=spectrum.d_eff,
         info_nats=spectrum.info_nats,
-        loadings=np.asarray(spectrum.parameter_loadings)[:, :4],
+        loadings=np.asarray(spectrum.parameter_loadings)[:, :2],
         lags=impulse.t_lag,
     )
     for name, value in impulse.baseline.items():
