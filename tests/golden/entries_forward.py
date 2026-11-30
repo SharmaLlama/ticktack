@@ -226,3 +226,27 @@ def _wrap_jvp():
     fn = tt.wrap_jvp_only_scalar_fn(lambda p: jnp.sum(p**3))
     p = jnp.array([1.0, 2.0])
     return dict(value=fn(p), grad=jax.grad(fn)(p))
+
+
+# ---------------------------------------------------------------------------
+# Bundled data
+# ---------------------------------------------------------------------------
+
+
+@entry("data.bundled_events")
+def _bundled_events():
+    """``load_bundled_event`` for ``775CE``, ``993CE`` and ``660BCE`` (package data only).
+
+    Stores, per event, the concatenated years, ``Delta14C``, errors and series indices, plus the
+    catalogue size and ``load_bundled_series`` for one series of each event.
+    """
+    out = dict(catalogue_size=len(tt.BUNDLED_DATASET_CATALOGUE))
+    for event in ("775CE", "993CE", "660BCE"):
+        ds = tt.load_bundled_event(event)
+        out[f"{event}.t_mid"] = ds.t_midpoints_flat
+        out[f"{event}.d14c"] = ds.d14c_flat
+        out[f"{event}.sigma"] = ds.sigma_flat
+        out[f"{event}.series"] = ds.series_indices
+    series = tt.load_bundled_series("775AD-early-S/Büntgen18_TAS01.csv")
+    out["tas01.years"], out["tas01.d14c"] = series.years, series.d14c
+    return out
