@@ -1,0 +1,47 @@
+name: golden-generate
+
+# Regenerates the golden-suite reference on the CI Linux runner (see tests/golden/README.md).
+# Run it from the Actions tab (workflow_dispatch), download the `golden-reference` artifact and
+# commit it through the calibration step described in the README.  Nothing else should ever
+# write tests/golden/reference.json.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["golden-generate/**"]  # lets a branch run this before it reaches the default branch
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    name: generate-golden-reference
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install ticktack and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pip freeze > golden-pip-freeze.txt
+
+      - name: Generate reference entries
+        run: python tests/golden/generate.py run --out reference-linux.json
+
+      - name: Generate coverage report
+        run: python tests/golden/generate.py coverage --out COVERAGE.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: golden-reference
+          path: |
+            reference-linux.json
+            COVERAGE.md
+            golden-pip-freeze.txt
