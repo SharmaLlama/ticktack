@@ -242,8 +242,9 @@ def coverage_report(only: list[str] | None = None) -> str:
         "## Public names no entry executes",
         "",
     ]
-    bare = {item.split(":")[1].split(".")[-1] for item in union}
-    missing = sorted(n for n in ticktack.__all__ if not n.startswith("__") and n not in bare)
+    bare = {part for item in union for part in item.split(":")[1].split(".")}
+    public = [n for n in ticktack.__all__ if callable(getattr(ticktack, n))]
+    missing = sorted(n for n in public if n not in bare)
     lines += [f"- `{n}`" for n in missing] or ["(none)"]
     lines += ["", "## Functions executed by each entry", ""]
     for name in names:

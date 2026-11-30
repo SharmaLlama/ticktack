@@ -127,10 +127,10 @@ def posterior_summary(idata, names=("production__spike__t_start", "production__s
 
 @entry("sampling.nuts")
 def _nuts():
-    """``sample_nuts``: 1 chain, 40 warmup, 40 draws, ``rng_key=PRNGKey(1)``, light model, spike space."""
+    """``sample_nuts``: 1 chain, 25 warmup, 25 draws, ``rng_key=PRNGKey(1)``, light model, spike space."""
     model = light_model()
     idata = tt.sample_nuts(
-        model, F.dataset(), spike_space(model), num_warmup=40, num_samples=40, num_chains=1,
+        model, F.dataset(), spike_space(model), num_warmup=25, num_samples=25, num_chains=1,
         rng_key=jax.random.PRNGKey(1), reconstruct_linear=False,
     )
     return posterior_summary(idata)

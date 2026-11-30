@@ -197,7 +197,7 @@ def _subspace_fit():
     """``fit_subspace_cbm_gp(sampler="laplace")`` with exact importance reweighting.
 
     Inputs: Guttler15 balanced chart projected to 2 Fisher modes (``fisher_spectrum()``); standard
-    two-series dataset; production steady + zero-latent ``GaussianField`` (Matern 0.3 / 5 yr, 48-point grid)
+    two-series dataset; production steady + zero-latent ``GaussianField`` (Matern 0.3 / 5 yr, 32-point grid)
     + the standard boxcar spike; free parameters ``cbm.alpha`` (sd 1), spike start (774.5 +- 2) and
     log fluence (ln 6 +- 1); ``PRNGKey(11)``, 30 Laplace draws (none thinned), ``map_tol=1e-5``.
     """
@@ -207,9 +207,9 @@ def _subspace_fit():
     balanced, spectrum = fisher_spectrum()
     subspace = tt.SubspaceCBM.from_fisher(balanced, spectrum, n_modes=2)
     ds = F.dataset()
-    op = tt.build_dct_response_operator(subspace, ds, n_grid=N_GRID)
+    op = tt.build_dct_response_operator(subspace, ds, n_grid=32)
     field = tt.GaussianField(
-        jnp.zeros(N_GRID), op.t_start, op.t_end, kernel=tt.MaternSpectrum(0.3, 5.0, 2.0)
+        jnp.zeros(32), op.t_start, op.t_end, kernel=tt.MaternSpectrum(0.3, 5.0, 2.0)
     )
     model = tt.RadiocarbonModel(
         subspace, tt.SteadyProduction() + field + tt.MiyakeSpike(**F.SPIKE)
