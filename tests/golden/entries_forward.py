@@ -248,5 +248,5 @@ def _bundled_events():
         out[f"{event}.sigma"] = ds.sigma_flat
         out[f"{event}.series"] = ds.series_indices
     series = tt.load_bundled_series("775AD-early-S/Büntgen18_TAS01.csv")
-    out["tas01.years"], out["tas01.d14c"] = series.years, series.d14c
+    out["tas01.years"], out["tas01.d14c"] = series.t_midpoints, series.d14c
     return out
