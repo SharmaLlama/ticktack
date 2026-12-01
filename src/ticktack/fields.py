@@ -2499,11 +2499,7 @@ def predict_field_d14c(
             f"Expected RadiocarbonModel or IFTFieldFitResult, got {type(model_or_result)!r}."
         )
 
-    solver = (
-        model.solver
-        if isinstance(model.solver, ExactLinearSolver)
-        else ExactLinearSolver()
-    )
+    solver = model.solver if isinstance(model.solver, ExactLinearSolver) else ExactLinearSolver()
     field, _, extras = _extract_field_and_extras(model.production)
 
     if t_fine is not None:

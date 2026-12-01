@@ -363,7 +363,7 @@ def _resolve_chain_method(chain_method: str, num_chains: int) -> str:
     return chain_method
 
 
-def sample_nuts(
+def sample_nuts(  # shape-exempt(carbon): required hemisphere arg (code-shape rule 6, F7); Ben approved 1 Dec 2026 while Carbon waived; U6 will group these params
     model: RadiocarbonModel,
     dataset: Dataset,
     parameter_space: ParameterSpace,

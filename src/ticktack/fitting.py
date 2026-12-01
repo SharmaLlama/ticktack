@@ -518,7 +518,7 @@ def _laplace_covariance(
     return _laplace_cov_rev_jit(u_map, spec, reg_flt, map_space)
 
 
-def fit_map(
+def fit_map(  # shape-exempt(carbon): required hemisphere arg (code-shape rule 6, F7); Ben approved 1 Dec 2026 while Carbon waived; U6 will group these params
     model: RadiocarbonModel,
     dataset: Dataset,
     parameter_space: ParameterSpace,
