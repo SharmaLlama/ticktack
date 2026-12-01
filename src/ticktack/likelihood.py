@@ -72,7 +72,7 @@ from .linear import (
     project_causal_gp,
     solin_sarkka_basis,
 )
-from .model import RadiocarbonModel
+from .model import RadiocarbonModel, _require_hemisphere_for_t_fine
 from .production import (
     GPProduction,
     HarmonicSolar,
@@ -2165,7 +2165,7 @@ def _linear_posterior_impl(
     rng_key: jax.Array | None,
     n_draws: int,
     t_fine_arr: jax.Array | None,
-    hemisphere: Literal["north", "south"],
+    hemisphere: Literal["north", "south"] | None,
     box: int | None,
     sigma_jitter_arr: jax.Array | None,
 ) -> LinearPosteriorResult:
@@ -2504,11 +2504,16 @@ def linear_posterior(
     rng_key: jax.Array | None = None,
     n_draws: int = 0,
     t_fine: ArrayLike | None = None,
-    hemisphere: Literal["north", "south"] = "north",
+    hemisphere: Literal["north", "south"] | None = None,
     box: int | None = None,
     sigma_jitter: ArrayLike | None = None,
 ) -> LinearPosteriorResult:
-    """Closed-form Gaussian posterior over all marginalized linear parameters and trajectories."""
+    """Closed-form Gaussian posterior over all marginalized linear parameters and trajectories.
+
+    ``hemisphere`` (``"north"`` or ``"south"``) is required, with no default, whenever ``t_fine`` is
+    given and ``box`` is ``None``: it selects the tropospheric box of the fine-grid trajectories.
+    """
+    _require_hemisphere_for_t_fine("linear_posterior", t_fine, hemisphere, box=box)
     cfg_eff = LinearMarginalConfig() if cfg is None else cfg
     n_draws_int = int(n_draws)
     if n_draws_int > 0 and rng_key is None:

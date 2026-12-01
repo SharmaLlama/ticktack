@@ -33,7 +33,7 @@ from .likelihood import (
     _whiten_model_data,
     linear_posterior,
 )
-from .model import RadiocarbonModel
+from .model import RadiocarbonModel, _require_hemisphere_for_t_fine
 from .solvers import ModaxSolver
 
 __all__ = [
@@ -535,6 +535,7 @@ def fit_map(
     compute_laplace: bool = True,
     compute_linear_posterior: bool = True,
     t_fine: ArrayLike | None = None,
+    hemisphere: Literal["north", "south"] | None = None,
     n_fine_draws: int = 0,
 ) -> MAPResult:
     """MAP estimation via ``optimistix`` (``BFGS``, ``LevenbergMarquardt``) or ``optax`` (``adam``).
@@ -557,6 +558,7 @@ def fit_map(
         raise ValueError(
             f"map_space must be 'unconstrained' or 'constrained'; got {map_space!r}."
         )
+    _require_hemisphere_for_t_fine("fit_map", t_fine, hemisphere, active=compute_linear_posterior)
     if cfg is None:
         cfg = LinearMarginalConfig()
 
@@ -572,6 +574,7 @@ def fit_map(
                 rng_key=rng_key,
                 n_draws=n_fine_draws,
                 t_fine=t_fine,
+                hemisphere=hemisphere,
                 sigma_jitter=sigma_jitter,
             )
             if compute_linear_posterior
@@ -703,6 +706,7 @@ def fit_map(
             rng_key=rng_key,
             n_draws=n_fine_draws,
             t_fine=t_fine,
+            hemisphere=hemisphere,
             sigma_jitter=sigma_jitter,
         )
 

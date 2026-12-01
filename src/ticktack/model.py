@@ -52,6 +52,35 @@ __all__ = [
     "RadiocarbonModel",
 ]
 
+_ALLOWED_HEMISPHERES = ("north", "south")
+
+
+def _require_hemisphere(hemisphere: object, *, caller: str, needed_for: str) -> str:
+    """Return ``hemisphere`` if it is ``"north"`` or ``"south"``; otherwise raise ``ValueError``.
+
+    ticktack never assumes a hemisphere: v1.1.0 routed southern series to the northern box because
+    the hemisphere was defaulted silently.  The caller must state it (for a series, its own
+    ``TreeRingSeries.hemisphere``).
+    """
+    if hemisphere not in _ALLOWED_HEMISPHERES:
+        raise ValueError(
+            f"{caller}: hemisphere={hemisphere!r} is missing or invalid, but it is needed to "
+            f"{needed_for}. Allowed values are 'north' or 'south'. Pass hemisphere=... "
+            "explicitly, e.g. the hemisphere of the series being predicted "
+            "(series.hemisphere); ticktack does not assume one."
+        )
+    return str(hemisphere)
+
+
+def _require_hemisphere_for_t_fine(
+    caller: str, t_fine: object, hemisphere: object, *, box: object = None, active: bool = True
+) -> None:
+    """Require ``hemisphere`` when ``t_fine`` trajectories need a box and no ``box`` is given."""
+    if active and t_fine is not None and box is None:
+        _require_hemisphere(
+            hemisphere, caller=caller, needed_for="choose the box for the t_fine trajectories"
+        )
+
 
 class RadiocarbonModel(zdx.Base):
     """Immutable ``zodiax`` top-level radiocarbon model.
@@ -333,7 +362,7 @@ class RadiocarbonModel(zdx.Base):
         t_eval: ArrayLike,
         *,
         box: int | None = None,
-        hemisphere: Literal["north", "south"] = "north",
+        hemisphere: Literal["north", "south"],
     ) -> jax.Array:
         """Predict ``Delta14C`` (‰) on a continuous time grid ``t_eval``.
 
@@ -388,6 +417,9 @@ class RadiocarbonModel(zdx.Base):
         """Resolve a box index by hemisphere when ``box`` is ``None``."""
         if box is not None:
             return int(box)
+        hemisphere = _require_hemisphere(
+            hemisphere, caller="RadiocarbonModel", needed_for="select the tropospheric box"
+        )
         try:
             return self.cbm.box_index("Troposphere", hemisphere=hemisphere)
         except (ValueError, AttributeError, KeyError):
@@ -410,7 +442,7 @@ class RadiocarbonModel(zdx.Base):
         t_lag: ArrayLike,
         *,
         box: int | None = None,
-        hemisphere: Literal["north", "south"] = "north",
+        hemisphere: Literal["north", "south"],
     ) -> jax.Array:
         """Tropospheric impulse response ``g_c(tau)`` = ``e_c^T exp(A tau) b`` (``yr^-1``).
 
@@ -445,7 +477,7 @@ class RadiocarbonModel(zdx.Base):
         omegas: ArrayLike,
         *,
         box: int | None = None,
-        hemisphere: Literal["north", "south"] = "north",
+        hemisphere: Literal["north", "south"],
     ) -> jax.Array:
         """Complex tropospheric transfer function ``H_c(omega)`` = ``e_c^T (i omega I - A)^{-1} b``.
 

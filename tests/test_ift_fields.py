@@ -1302,7 +1302,7 @@ def test_likelihood_and_fit_map_ift_integration_and_edge_cases() -> None:
     )
 
     t_fine = jnp.linspace(765.0, 790.0, 50, dtype=jnp.float64)
-    lp_gf = linear_posterior(m_gf, ds_tas, cfg, rng_key=jax.random.PRNGKey(4), n_draws=8, t_fine=t_fine)
+    lp_gf = linear_posterior(m_gf, ds_tas, cfg, rng_key=jax.random.PRNGKey(4), n_draws=8, t_fine=t_fine, hemisphere="north")
     assert lp_gf.q_fine_draws is not None and lp_gf.q_fine_draws.shape == (8, 50)
     assert lp_gf.d14c_fine_draws is not None and lp_gf.d14c_fine_draws.shape == (8, 50)
 
@@ -1477,7 +1477,7 @@ def test_spike_on_marginalized_gp_fit_nuts_and_select_kernel() -> None:
 
     t_fine = jnp.linspace(756.0, 799.0, 300, dtype=jnp.float64)
     lp_gf = linear_posterior(
-        map_joint.model, ds, cfg_gf, rng_key=jax.random.PRNGKey(23), n_draws=16, t_fine=t_fine
+        map_joint.model, ds, cfg_gf, rng_key=jax.random.PRNGKey(23), n_draws=16, t_fine=t_fine, hemisphere="north"
     )
     assert lp_gf.q_fine_mean is not None and lp_gf.q_fine_std is not None
     assert jnp.all(jnp.isfinite(lp_gf.q_fine_mean)) and jnp.all(lp_gf.q_fine_std > 0.0)
@@ -1507,7 +1507,7 @@ def test_spike_on_marginalized_gp_fit_nuts_and_select_kernel() -> None:
     )
     assert jnp.all(jnp.isfinite(jnp.asarray(idata_gp.posterior["production__spike__fluence"])))
     lp_gp = linear_posterior(
-        map_gp.model, ds, cfg_gp, rng_key=jax.random.PRNGKey(25), n_draws=16, t_fine=t_fine
+        map_gp.model, ds, cfg_gp, rng_key=jax.random.PRNGKey(25), n_draws=16, t_fine=t_fine, hemisphere="north"
     )
     assert lp_gp.q_fine_mean is not None and lp_gp.q_fine_std is not None
     assert jnp.all(jnp.isfinite(lp_gp.q_fine_mean)) and jnp.all(lp_gp.q_fine_std > 0.0)
@@ -1797,7 +1797,7 @@ def test_stationary_cbm_spectral_cov_and_initial_state_posteriors() -> None:
     # 3. Initial-state posterior mean & SD match linear_posterior AND dense Schur complement
     t_fine = jnp.linspace(760.0, 790.0, 40, dtype=jnp.float64)
     lp_res = linear_posterior(
-        model, ds, cfg, rng_key=jax.random.PRNGKey(71), n_draws=12, t_fine=t_fine
+        model, ds, cfg, rng_key=jax.random.PRNGKey(71), n_draws=12, t_fine=t_fine, hemisphere="north"
     )
     lp_nofine = linear_posterior(model, ds, cfg)
     assert fit_res.initial_state_mean is not None
@@ -2282,7 +2282,7 @@ def test_stationary_cbm_spectral_cov_high_q_ou_correlated_field_and_t_fine_prest
         include_field_initial_cov=True,
     )
     t_fine_pre = jnp.array([750.0, 759.5, 760.0, 765.0], dtype=jnp.float64)
-    lp_pre = linear_posterior(m_gf, ds, cfg_no_off, t_fine=t_fine_pre)
+    lp_pre = linear_posterior(m_gf, ds, cfg_no_off, t_fine=t_fine_pre, hemisphere="north")
     assert lp_pre.d14c_fine_mean is not None and lp_pre.d14c_fine_std is not None
     ss_nh = float(cbm_b.steady_state_d14c(q_std=DEFAULT_Q_STD)[cbm_b.box_index("Troposphere", hemisphere="north")])
     np.testing.assert_allclose(lp_pre.d14c_fine_mean[:2], ss_nh, rtol=1e-12, atol=1e-12)
@@ -2326,7 +2326,7 @@ def test_audit_gp_init_state_predict_field_fractional_matern_and_cf_band() -> No
         marginalize_gp=True,
         include_gp_initial_cov=True,
     )
-    lp_gp = linear_posterior(m_gp, ds_decay, cfg_gp, t_fine=jnp.array([t0_obs], dtype=jnp.float64))
+    lp_gp = linear_posterior(m_gp, ds_decay, cfg_gp, t_fine=jnp.array([t0_obs], dtype=jnp.float64), hemisphere="north")
     assert lp_gp.initial_state_d14c_mean is not None and lp_gp.initial_state_d14c_sd is not None
     assert lp_gp.d14c_fine_mean is not None and lp_gp.d14c_fine_std is not None
     np.testing.assert_allclose(
@@ -2361,13 +2361,13 @@ def test_audit_gp_init_state_predict_field_fractional_matern_and_cf_band() -> No
     np.testing.assert_allclose(pred_val, fit_res.d14c_pred[:5], rtol=1e-11, atol=1e-11)
 
     t_fine_chk = jnp.array([765.0, 770.0, 772.5, 778.0], dtype=jnp.float64)
-    pred_fine = predict_field_d14c(fit_res, t_fine=t_fine_chk)
+    pred_fine = predict_field_d14c(fit_res, t_fine=t_fine_chk, hemisphere="north")
     cfg_gf = LinearMarginalConfig(
         offset_mode="none",
         marginalize_field=True,
         include_field_initial_cov=True,
     )
-    lp_gf = linear_posterior(m_gf, ds_decay, cfg_gf, t_fine=t_fine_chk)
+    lp_gf = linear_posterior(m_gf, ds_decay, cfg_gf, t_fine=t_fine_chk, hemisphere="north")
     assert lp_gf.d14c_fine_mean is not None
     np.testing.assert_allclose(pred_fine, lp_gf.d14c_fine_mean, rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(pred_fine[0], ss_trop, rtol=1e-12, atol=1e-12)

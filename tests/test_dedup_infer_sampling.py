@@ -257,6 +257,7 @@ def test_sample_nuts_decomposed_end_to_end() -> None:
         num_chains=2,
         reconstruct_linear=True,
         t_fine=t_fine,
+        hemisphere="north",
         rng_key=jax.random.PRNGKey(7),
     )
     t_draws = idata.posterior["production__spike__t_start"].values

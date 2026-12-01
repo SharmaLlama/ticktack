@@ -61,7 +61,7 @@ from .likelihood import (
     marginal_log_likelihood,
 )
 from .linear import LinearMarginal
-from .model import RadiocarbonModel
+from .model import RadiocarbonModel, _require_hemisphere_for_t_fine
 from .solvers import ModaxSolver
 
 __all__ = [
@@ -167,6 +167,7 @@ def _nuts_cond_draw_one(
     fast_lk_spec: FastLogLikeSpec,
     lin_cfg: LinearMarginalConfig,
     t_fine_arr: jax.Array | None,
+    hemisphere: Literal["north", "south"] | None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]:
     model = fast_lk_spec.base_model
     dataset = fast_lk_spec.dataset
@@ -181,6 +182,7 @@ def _nuts_cond_draw_one(
         rng_key=key_one,
         n_draws=1,
         t_fine=t_fine_arr,
+        hemisphere=hemisphere,
         sigma_jitter=fast_lk_spec.sigma_jitter_arr,
     )
     k_tot = lp.coeff_mean.shape[0]
@@ -206,10 +208,11 @@ def _nuts_cond_draw_batch_jit(
     fast_lk_spec: FastLogLikeSpec,
     lin_cfg: LinearMarginalConfig,
     t_fine_arr: jax.Array | None,
+    hemisphere: Literal["north", "south"] | None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]:
     return jax.lax.map(
         lambda pair: _nuts_cond_draw_one(
-            pair[0], pair[1], fast_lk_spec, lin_cfg, t_fine_arr
+            pair[0], pair[1], fast_lk_spec, lin_cfg, t_fine_arr, hemisphere
         ),
         (u_flat, draw_keys),
         batch_size=16,
@@ -353,6 +356,13 @@ def _precondition_nuts_mass_matrix(
     return None, None
 
 
+def _resolve_chain_method(chain_method: str, num_chains: int) -> str:
+    """Resolve ``"auto"`` to ``"vectorized"`` (several chains) or ``"sequential"`` (one chain)."""
+    if chain_method == "auto":
+        return "vectorized" if num_chains > 1 else "sequential"
+    return chain_method
+
+
 def sample_nuts(
     model: RadiocarbonModel,
     dataset: Dataset,
@@ -372,11 +382,17 @@ def sample_nuts(
     chain_method: Literal["auto", "vectorized", "sequential", "parallel"] = "auto",
     reconstruct_linear: bool = True,
     t_fine: ArrayLike | None = None,
+    hemisphere: Literal["north", "south"] | None = None,
     rng_key: jax.Array | None = None,
     sigma_jitter: ArrayLike | None = None,
     progress_bar: bool = False,
 ) -> az.InferenceData:
-    """``NumPyro`` NUTS + MCMC sampler warm-started near the MAP estimate."""
+    """``NumPyro`` NUTS + MCMC sampler warm-started near the MAP estimate.
+
+    ``hemisphere`` (``"north"`` or ``"south"``) is required, with no default, when ``t_fine`` is
+    given and ``reconstruct_linear`` is true: it selects the box of the fine-grid trajectories.
+    """
+    _require_hemisphere_for_t_fine("sample_nuts", t_fine, hemisphere, active=reconstruct_linear)
     cfg_eff = LinearMarginalConfig() if cfg is None else cfg
     key = jax.random.PRNGKey(0) if rng_key is None else rng_key
     fast_lk_spec = _make_fast_unconstrained_loglike(
@@ -413,11 +429,7 @@ def sample_nuts(
     if init_cov_u is not None and inv_mass_init is not None:
         nuts_kwargs["step_size"] = 0.5
         nuts_kwargs["find_heuristic_step_size"] = False
-    eff_chain_method = (
-        ("vectorized" if num_chains > 1 else "sequential")
-        if chain_method == "auto"
-        else chain_method
-    )
+    eff_chain_method = _resolve_chain_method(chain_method, num_chains)
     mcmc = MCMC(
         NUTS(_make_numpyro_model(fast_lk_spec), **nuts_kwargs),
         num_warmup=num_warmup,
@@ -431,7 +443,9 @@ def sample_nuts(
 
     idata_groups, u_samples = _build_nuts_idata_groups(mcmc, fast_lk_spec, max_tree_depth)
     if reconstruct_linear:
-        _reconstruct_nuts_linear_posterior(idata_groups, u_samples, fast_lk_spec, key, t_fine)
+        _reconstruct_nuts_linear_posterior(
+            idata_groups, u_samples, fast_lk_spec, key, t_fine, hemisphere
+        )
     return az.from_dict(idata_groups)
 
 
@@ -500,6 +514,7 @@ def _reconstruct_nuts_linear_posterior(
     fast_lk_spec: FastLogLikeSpec,
     rng_key: jax.Array,
     t_fine: ArrayLike | None,
+    hemisphere: Literal["north", "south"] | None,
 ) -> None:
     """Attach conditional Gaussian draws of marginalized linear parameters to ``idata_groups``."""
     model = fast_lk_spec.base_model
@@ -525,7 +540,7 @@ def _reconstruct_nuts_linear_posterior(
     if isinstance(model.solver, ModaxSolver):
         g_all, l_all, s_all, qf_all, df_all = jax.vmap(
             lambda u_one, key_one: _nuts_cond_draw_one(
-                u_one, key_one, fast_lk_spec, lin_cfg, t_fine_arr
+                u_one, key_one, fast_lk_spec, lin_cfg, t_fine_arr, hemisphere
             )
         )(u_flat, draw_keys)
     elif (
@@ -553,7 +568,7 @@ def _reconstruct_nuts_linear_posterior(
         qf_all, df_all = None, None
     else:
         g_all, l_all, s_all, qf_all, df_all = _nuts_cond_draw_batch_jit(
-            u_flat, draw_keys, fast_lk_spec, lin_cfg, t_fine_arr
+            u_flat, draw_keys, fast_lk_spec, lin_cfg, t_fine_arr, hemisphere
         )
 
     posterior_dict = idata_groups["posterior"]

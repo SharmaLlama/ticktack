@@ -96,6 +96,7 @@ def _linear_posterior():
         rng_key=jax.random.PRNGKey(9),
         n_draws=6,
         t_fine=np.linspace(768.0, 782.0, 29),
+        hemisphere="north",
     )
     fields = {
         name: getattr(result, name)

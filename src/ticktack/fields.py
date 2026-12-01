@@ -67,7 +67,7 @@ from .linear import (
     stationary_cbm_gp_cov,
     whiten_qr,
 )
-from .model import RadiocarbonModel
+from .model import RadiocarbonModel, _require_hemisphere_for_t_fine
 from .production import (
     GriddedProduction,
     MiyakeSpike,
@@ -2473,13 +2473,19 @@ def predict_field_d14c(
     dataset_or_series: Dataset | TreeRingSeries | None = None,
     *,
     t_fine: ArrayLike | None = None,
-    hemisphere: str | None = "north",
+    hemisphere: Literal["north", "south"] | None = None,
     box_name: str = "troposphere",
     include_offsets: bool = True,
     baseline_d14c: ArrayLike | None = None,
     operator: DCTResponseOperator | None = None,
 ) -> jax.Array:
-    """Predict ring-binned or continuous fine-grid ``Delta14C`` (‰) for an IFT field model."""
+    """Predict ring-binned or continuous fine-grid ``Delta14C`` (‰) for an IFT field model.
+
+    ``hemisphere`` (``"north"`` or ``"south"``) is required, with no default, when ``t_fine`` is
+    given: it selects the box of the continuous prediction.  Ring-binned predictions use each
+    series' own hemisphere and ignore it.
+    """
+    _require_hemisphere_for_t_fine("predict_field_d14c", t_fine, hemisphere)
     if isinstance(model_or_result, IFTFieldFitResult):
         fit_res: IFTFieldFitResult | None = model_or_result
         model = fit_res.model
