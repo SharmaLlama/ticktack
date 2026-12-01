@@ -703,3 +703,40 @@ def test_validation_errors_expand_and_resolve_windows() -> None:
             [770.0],
             [775.0],
         )
+
+
+def test_kalman_dataset_path_uses_per_observation_comb_weights() -> None:
+    """Dataset Kalman windows must use per-row ``sub_weights``, not the 1D template."""
+    from tinygp.kernels import quasisep as tgq
+
+    from ticktack import kalman as tk_kalman
+
+    sw_oak = _ring_porous_oak_weights()
+    s_eb = TreeRingSeries(
+        [774.5],
+        [4.0],
+        [2.4],
+        hemisphere="north",
+        year_convention="explicit_bounds",
+        t_starts=[772.0],
+        t_ends=[777.0],
+        seasonal_weights=sw_oak,
+        name="oak_eb",
+    )
+    s_ann = TreeRingSeries(
+        [771.0, 772.0], [0.5, 0.2], [1.8, 1.8], hemisphere="north",
+        seasonal_weights="april-september", name="nh_annual",
+    )
+    ds = Dataset([s_ann, s_eb], name="kalman_comb")
+    ts, te, w = tk_kalman._concat_concrete_windows(ds)
+    p_ts, p_te, p_w = ds.padded_subwindows()
+    np.testing.assert_allclose(ts, np.asarray(p_ts), atol=1e-13)
+    np.testing.assert_allclose(te, np.asarray(p_te), atol=1e-13)
+    np.testing.assert_allclose(w, np.asarray(p_w), atol=1e-13)
+
+    cbm = tt.load_preset("Brehm21")
+    model = RadiocarbonModel(cbm, SteadyProduction(tt.DEFAULT_Q_STD), solver=ExactLinearSolver())
+    ll = tk_kalman.kalman_gp_dataset_loglike(
+        model, ds, tgq.Matern52(scale=12.0, sigma=0.75), dt=1.0 / 12.0, offset_mode="none"
+    )
+    assert np.isfinite(float(ll))
