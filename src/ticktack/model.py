@@ -418,7 +418,9 @@ class RadiocarbonModel(zdx.Base):
         if box is not None:
             return int(box)
         hemisphere = _require_hemisphere(
-            hemisphere, caller="RadiocarbonModel", needed_for="select the tropospheric box"
+            hemisphere,
+            caller="RadiocarbonModel.predict_fine/impulse_response/transfer_function",
+            needed_for="select the tropospheric box",
         )
         try:
             return self.cbm.box_index("Troposphere", hemisphere=hemisphere)

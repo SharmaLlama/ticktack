@@ -75,3 +75,13 @@ def test_fit_map_t_fine_requires_hemisphere(model, ds):
     space = tt.ParameterSpace(model, [])
     with pytest.raises(ValueError, match="hemisphere.*'north'.*'south'"):
         tt.fit_map(model, ds, space, t_fine=T)
+
+
+def test_sample_nuts_t_fine_requires_hemisphere(model, ds):
+    space = tt.ParameterSpace(model, [])
+    with pytest.raises(ValueError, match="hemisphere.*'north'.*'south'"):
+        tt.sample_nuts(model, ds, space, t_fine=T)
+
+
+def test_t_fine_with_explicit_box_needs_no_hemisphere(model, ds):
+    tt.linear_posterior(model, ds, tt.LinearMarginalConfig(), t_fine=T, box=1)
