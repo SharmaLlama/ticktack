@@ -1476,6 +1476,70 @@ def reweight_exact_marginal(
     return idata_out, diagnostics
 
 
+def _group_names(idata: az.InferenceData) -> list[str]:
+    """Names of the groups in an ArviZ 0.x ``InferenceData`` or 1.x ``DataTree``."""
+    if hasattr(xr, "DataTree") and isinstance(idata, xr.DataTree):
+        return list(idata.children)
+    return list(idata.groups())
+
+
+def _resample_idata_by_weights(
+    idata: az.InferenceData,
+    weights: np.ndarray,
+    key: jax.Array,
+) -> az.InferenceData:
+    """Resample the posterior draws with replacement in proportion to ``weights``.
+
+    Returns an equally weighted ``idata`` with the same ``(chain, draw)`` shape as the input.
+    Every ``(chain, draw)`` variable of ``posterior`` and ``sample_stats`` is indexed by the
+    same resampling, so per-draw sampler diagnostics stay aligned with their draws.
+    ``sample_stats`` also carries ``log_weight_is`` and ``resample_index`` of the source draws.
+    Other groups are not carried over.
+    """
+    post = idata.posterior
+    post_ds = post.to_dataset() if hasattr(post, "to_dataset") else post
+    n_c, n_d = int(post_ds.sizes["chain"]), int(post_ds.sizes["draw"])
+    w = np.asarray(weights, dtype=np.float64).reshape(-1)
+    if w.shape[0] != n_c * n_d:
+        raise ValueError(f"weights has {w.shape[0]} entries; idata has {n_c * n_d} draws.")
+    if not np.all(np.isfinite(w)) or float(np.sum(w)) <= 0.0:
+        raise ValueError(
+            "importance weights are not finite and positive (the exact and tangent "
+            "likelihoods may be non-finite at every draw); cannot resample."
+        )
+    seed = int(np.asarray(jax.random.randint(key, (), 0, 2**31 - 1)))
+    rng = np.random.default_rng(seed)
+    idx = rng.choice(w.shape[0], size=w.shape[0], replace=True, p=w / np.sum(w))
+    def _take(ds: xr.Dataset) -> xr.Dataset:
+        """Copy ``ds`` with every ``(chain, draw, ...)`` variable indexed by ``idx``."""
+        taken = {}
+        for name, da in ds.data_vars.items():
+            if tuple(da.dims[:2]) == ("chain", "draw"):
+                flat = np.asarray(da.values).reshape((n_c * n_d,) + da.shape[2:])
+                taken[name] = da.copy(data=flat[idx].reshape(da.shape))
+        return ds.assign(taken)
+
+    ss_obj = getattr(idata, "sample_stats", None) if "sample_stats" in _group_names(idata) else None
+    ds_ss = xr.Dataset() if ss_obj is None else _take(
+        ss_obj.to_dataset() if hasattr(ss_obj, "to_dataset") else ss_obj
+    )
+    coords = {c: post_ds.coords[c] for c in ("chain", "draw")}
+    ds_ss = ds_ss.assign(
+        log_weight_is=xr.DataArray(
+            np.log(np.maximum(w, 1e-300))[idx].reshape(n_c, n_d),
+            dims=("chain", "draw"),
+            coords=coords,
+        ),
+        resample_index=xr.DataArray(
+            idx.reshape(n_c, n_d), dims=("chain", "draw"), coords=coords
+        ),
+    )
+    groups = {"posterior": _take(post_ds), "sample_stats": ds_ss}
+    if hasattr(xr, "DataTree") and isinstance(idata, xr.DataTree):
+        return xr.DataTree.from_dict(groups)
+    return az.InferenceData(**groups)
+
+
 def _run_subspace_stage2_sampler(
     sampler: str,
     dataset: Dataset,
@@ -1657,6 +1721,47 @@ def _reweight_smc_particles(
     }
 
 
+def _finish_exact_reweighting(
+    idata: az.InferenceData,
+    is_diag: dict[str, Any],
+    resample_key: jax.Array,
+    allow_high_pareto_k: bool,
+    diagnostics: dict[str, Any],
+) -> az.InferenceData:
+    """Guard on Pareto-``k``, resample by the weights, and record the IS diagnostics.
+
+    Raises ``ValueError`` when ``pareto_k > 0.7`` unless ``allow_high_pareto_k`` (then warns).
+    Stores the unweighted proposal in ``diagnostics["idata_proposal"]`` and returns the
+    weight-resampled posterior.
+    """
+    pareto_k = float(is_diag["pareto_k"])
+    if pareto_k > 0.7:
+        msg = (
+            f"fit_subspace_cbm_gp: Pareto-k of the exact importance weights is "
+            f"{pareto_k:.3f} > 0.7, so the reweighted posterior is unreliable "
+            "(the tangent-linear proposal is too narrow or too far from the exact target)."
+        )
+        if not allow_high_pareto_k:
+            raise ValueError(msg + " Pass allow_high_pareto_k=True to proceed anyway.")
+        warnings.warn(
+            msg + " Proceeding because allow_high_pareto_k=True.", UserWarning, stacklevel=3
+        )
+    diagnostics["idata_proposal"] = idata
+    out = _resample_idata_by_weights(idata, is_diag["weights_is"], resample_key)
+    diagnostics.update(is_diag)
+    eff_ratio = float(is_diag.get("is_ess_ratio", is_diag["kish_ess_ratio"]))
+    if math.isfinite(eff_ratio) and eff_ratio < 0.85:
+        warnings.warn(
+            f"fit_subspace_cbm_gp exact IS efficiency is low "
+            f"(is_ess_ratio={eff_ratio:.3f} < 0.85, "
+            f"max|ΔlnL|={is_diag['max_abs_dlnL']:.3f} nats); consider checking "
+            "posterior multimodality or sampling with exact marginal_log_likelihood.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    return out
+
+
 def _is_subspace_cbm(cbm: CarbonBoxModel) -> bool:
     """Return True for ``SubspaceCBM`` or a ``CarbonBoxModel`` carrying a subspace chart."""
     return isinstance(cbm, SubspaceCBM) or (
@@ -1666,7 +1771,7 @@ def _is_subspace_cbm(cbm: CarbonBoxModel) -> bool:
     )
 
 
-def fit_subspace_cbm_gp(
+def fit_subspace_cbm_gp(  # shape-exempt(carbon): named allow_high_pareto_k keyword (F2) takes the signature to 11 params; Ben approved 3 Dec 2026 while Carbon waived; U6 will group these params
     model: RadiocarbonModel,
     dataset: Dataset,
     parameter_space: ParameterSpace,
@@ -1674,6 +1779,7 @@ def fit_subspace_cbm_gp(
     *,
     sampler: Literal["nuts", "smc", "laplace"] = "nuts",
     reweight_exact: bool = True,
+    allow_high_pareto_k: bool = False,
     is_max_draws: int | None = None,
     rng_key: jax.Array | None = None,
     sigma_jitter: ArrayLike | None = None,
@@ -1692,6 +1798,31 @@ def fit_subspace_cbm_gp(
     Stage 3 (when ``reweight_exact=True``) applies exact importance reweighting:
     ``ln L_exact(u_s) - ln L_tan(u_s)`` for ``sampler`` in ``{"nuts", "smc"}`` and
     ``ln L_exact(u_s) + ln p(u_s) - ln N(u_s | u_map, Sigma_spd)`` for ``sampler="laplace"``.
+
+    With ``reweight_exact=True`` the returned ``idata`` is the *reweighted* posterior: the
+    (possibly thinned) proposal draws are resampled with replacement in proportion to the
+    importance weights, so plain means, quantiles and ArviZ summaries target the exact
+    posterior.  ``sample_stats["log_weight_is"]`` and ``["resample_index"]`` record, for each
+    returned draw, the log weight and the flat index of the proposal draw it was copied from.
+    The unweighted proposal is kept in ``diagnostics["idata_proposal"]`` and the normalized
+    weights in ``diagnostics["weights_is"]``.
+
+    Notes: the returned ``log_weight_is`` is ``ln`` of the *normalized* weight of the source
+    draw (the raw ``ln L_exact - ln L_tan`` is ``diagnostics["log_weight_is"]``).  Only the
+    posterior and ``sample_stats`` are returned, each indexed by the same resampling, so
+    per-draw sampler diagnostics (e.g. ``diverging``) stay with their draws.  Resampling is
+    with replacement within the (possibly thinned, see ``is_max_draws``) draws, so
+    duplicates occur and ESS and
+    R-hat computed on the returned draws are optimistic; use ``kish_ess`` for the effective
+    sample size.  A NaN Pareto-``k`` (too few draws to estimate it) warns but does not raise.
+
+    Raises
+    ------
+    ValueError
+        If the PSIS Pareto-``k`` diagnostic of the importance weights exceeds 0.7, because
+        the reweighted posterior is then unreliable.  Pass ``allow_high_pareto_k=True`` to
+        proceed anyway; a ``UserWarning`` is then emitted and the result should not be
+        trusted without further checks.
     """
     if not _is_subspace_cbm(model.cbm):
         raise TypeError(
@@ -1813,17 +1944,9 @@ def fit_subspace_cbm_gp(
                 is_max_draws=is_max_draws,
                 sigma_jitter=sigma_jitter,
             )
-        diagnostics.update(is_diag)
-        eff_ratio = float(is_diag.get("is_ess_ratio", is_diag["kish_ess_ratio"]))
-        if math.isfinite(eff_ratio) and eff_ratio < 0.85:
-            warnings.warn(
-                f"fit_subspace_cbm_gp exact IS efficiency is low "
-                f"(is_ess_ratio={eff_ratio:.3f} < 0.85, "
-                f"max|ΔlnL|={is_diag['max_abs_dlnL']:.3f} nats); consider checking "
-                "posterior multimodality or sampling with exact marginal_log_likelihood.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+        idata = _finish_exact_reweighting(
+            idata, is_diag, jax.random.fold_in(samp_key, 1), allow_high_pareto_k, diagnostics
+        )
 
     return SubspaceGPFitResult(
         idata=idata,
