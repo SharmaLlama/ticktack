@@ -57,6 +57,19 @@ def test_resample_helper_follows_weights() -> None:
     assert set(idx) <= {3, 12}
     assert idx.count(3) > idx.count(12)
 
+    # Per-draw sampler diagnostics and named dims follow the same resampling.
+    div = (np.arange(20) % 3 == 0).reshape(2, 10)
+    idata_ss = az.from_dict(
+        {"posterior": {"x": vals}, "sample_stats": {"diverging": div}},
+        dims={"x": ["k"]},
+    )
+    out_ss = samp._resample_idata_by_weights(idata_ss, w2, jax.random.PRNGKey(5))
+    idx_ss = np.asarray(out_ss.sample_stats["resample_index"]).reshape(-1)
+    np.testing.assert_array_equal(
+        np.asarray(out_ss.sample_stats["diverging"]).reshape(-1), div.reshape(-1)[idx_ss]
+    )
+    assert out_ss.posterior["x"].dims == ("chain", "draw", "k")
+
     # The resampled mean matches the weighted mean of the proposal (direction check).
     rng2 = np.random.default_rng(1)
     big = az.from_dict({"posterior": {"x": rng2.normal(size=(1, 4000))}})

@@ -1476,6 +1476,13 @@ def reweight_exact_marginal(
     return idata_out, diagnostics
 
 
+def _group_names(idata: az.InferenceData) -> list[str]:
+    """Names of the groups in an ArviZ 0.x ``InferenceData`` or 1.x ``DataTree``."""
+    if hasattr(xr, "DataTree") and isinstance(idata, xr.DataTree):
+        return list(idata.children)
+    return list(idata.groups())
+
+
 def _resample_idata_by_weights(
     idata: az.InferenceData,
     weights: np.ndarray,
@@ -1484,7 +1491,10 @@ def _resample_idata_by_weights(
     """Resample the posterior draws with replacement in proportion to ``weights``.
 
     Returns an equally weighted ``idata`` with the same ``(chain, draw)`` shape as the input.
-    ``sample_stats`` carries ``log_weight_is`` and ``resample_index`` of the source draws.
+    Every ``(chain, draw)`` variable of ``posterior`` and ``sample_stats`` is indexed by the
+    same resampling, so per-draw sampler diagnostics stay aligned with their draws.
+    ``sample_stats`` also carries ``log_weight_is`` and ``resample_index`` of the source draws.
+    Other groups are not carried over.
     """
     post = idata.posterior
     post_ds = post.to_dataset() if hasattr(post, "to_dataset") else post
@@ -1500,25 +1510,34 @@ def _resample_idata_by_weights(
     seed = int(np.asarray(jax.random.randint(key, (), 0, 2**31 - 1)))
     rng = np.random.default_rng(seed)
     idx = rng.choice(w.shape[0], size=w.shape[0], replace=True, p=w / np.sum(w))
-    resampled = {
-        name: np.asarray(da.values).reshape((n_c * n_d,) + da.shape[2:])[idx].reshape(da.shape)
-        for name, da in post_ds.data_vars.items()
-    }
-    out = az.from_dict({"posterior": resampled})
-    log_w = np.log(np.maximum(w, 1e-300))[idx].reshape(n_c, n_d)
-    out = _attach_log_weight_is(out, log_w)
-    ss_obj = out.sample_stats
-    ds_ss = ss_obj.to_dataset() if hasattr(ss_obj, "to_dataset") else ss_obj
-    ds_ss = ds_ss.assign(
-        resample_index=xr.DataArray(
-            idx.reshape(n_c, n_d), dims=("chain", "draw"), coords=ds_ss["log_weight_is"].coords
-        )
+    def _take(ds: xr.Dataset) -> xr.Dataset:
+        """Copy ``ds`` with every ``(chain, draw, ...)`` variable indexed by ``idx``."""
+        taken = {}
+        for name, da in ds.data_vars.items():
+            if tuple(da.dims[:2]) == ("chain", "draw"):
+                flat = np.asarray(da.values).reshape((n_c * n_d,) + da.shape[2:])
+                taken[name] = da.copy(data=flat[idx].reshape(da.shape))
+        return ds.assign(taken)
+
+    ss_obj = getattr(idata, "sample_stats", None) if "sample_stats" in _group_names(idata) else None
+    ds_ss = xr.Dataset() if ss_obj is None else _take(
+        ss_obj.to_dataset() if hasattr(ss_obj, "to_dataset") else ss_obj
     )
-    if hasattr(xr, "DataTree") and isinstance(out, xr.DataTree):
-        out["sample_stats"] = xr.DataTree(ds_ss)
-    else:
-        out.sample_stats = ds_ss
-    return out
+    coords = {c: post_ds.coords[c] for c in ("chain", "draw")}
+    ds_ss = ds_ss.assign(
+        log_weight_is=xr.DataArray(
+            np.log(np.maximum(w, 1e-300))[idx].reshape(n_c, n_d),
+            dims=("chain", "draw"),
+            coords=coords,
+        ),
+        resample_index=xr.DataArray(
+            idx.reshape(n_c, n_d), dims=("chain", "draw"), coords=coords
+        ),
+    )
+    groups = {"posterior": _take(post_ds), "sample_stats": ds_ss}
+    if hasattr(xr, "DataTree") and isinstance(idata, xr.DataTree):
+        return xr.DataTree.from_dict(groups)
+    return az.InferenceData(**groups)
 
 
 def _run_subspace_stage2_sampler(
@@ -1789,9 +1808,10 @@ def fit_subspace_cbm_gp(
 
     Notes: the returned ``log_weight_is`` is ``ln`` of the *normalized* weight of the source
     draw (the raw ``ln L_exact - ln L_tan`` is ``diagnostics["log_weight_is"]``).  Only the
-    posterior and these two ``sample_stats`` are returned; sampler diagnostics (divergences,
-    energy) stay in ``diagnostics["idata_proposal"]``.  Resampling is with replacement within
-    the (possibly thinned, see ``is_max_draws``) draws, so duplicates occur and ESS and
+    posterior and ``sample_stats`` are returned, each indexed by the same resampling, so
+    per-draw sampler diagnostics (e.g. ``diverging``) stay with their draws.  Resampling is
+    with replacement within the (possibly thinned, see ``is_max_draws``) draws, so
+    duplicates occur and ESS and
     R-hat computed on the returned draws are optimistic; use ``kish_ess`` for the effective
     sample size.  A NaN Pareto-``k`` (too few draws to estimate it) warns but does not raise.
 

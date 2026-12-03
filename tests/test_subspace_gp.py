@@ -649,8 +649,9 @@ def test_fit_subspace_cbm_gp_recovery_and_ringdown_reduction(
     # Explicit subsampling (is_max_draws < s_total) must thin idata cleanly: zero NaNs
     # and exact shape alignment with weights_is.
     cfg_tan = eqx.tree_at(lambda c: c.dct_operator, cfg_gf, lin_op, is_leaf=lambda x: x is None)
+    idata_prop = diag["idata_proposal"]  # weights_is is aligned with the proposal draws
     idata_sub, diag_sub = tt.reweight_exact_marginal(
-        idata,
+        idata_prop,
         mod_sub3,
         ds_sim,
         ps_sub3,
@@ -671,7 +672,7 @@ def test_fit_subspace_cbm_gp_recovery_and_ringdown_reduction(
 
     # Weighted posterior recovery within 2.5σ of injected truth
     w_is = diag["weights_is"]
-    alpha_draws = np.asarray(idata.posterior["cbm__alpha"]).reshape(-1, 3)
+    alpha_draws = np.asarray(idata_prop.posterior["cbm__alpha"]).reshape(-1, 3)
     alpha_mean = np.sum(w_is[:, None] * alpha_draws, axis=0)
     alpha_sd = np.sqrt(np.sum(w_is[:, None] * (alpha_draws - alpha_mean[None, :]) ** 2, axis=0))
     z_alpha = np.abs(alpha_mean - alpha_true) / alpha_sd
@@ -682,7 +683,7 @@ def test_fit_subspace_cbm_gp_recovery_and_ringdown_reduction(
         ("production__spike__duration", float(spike_true.duration)),
         ("production__spike__fluence", float(spike_true.fluence)),
     ):
-        draws_k = np.asarray(idata.posterior[key]).reshape(-1)
+        draws_k = np.asarray(idata_prop.posterior[key]).reshape(-1)
         mu_k = float(np.sum(w_is * draws_k))
         sd_k = float(np.sqrt(np.sum(w_is * (draws_k - mu_k) ** 2)))
         assert abs(mu_k - truth_val) / sd_k < 2.5, (
@@ -765,16 +766,16 @@ def test_fit_subspace_cbm_gp_joint_gp_hyperparameters_and_laplace(
 
     w_is = res_nuts.diagnostics["weights_is"]
     assert w_is.shape == (40,)
-    sig_draws = np.asarray(res_nuts.idata.posterior["production__field__kernel__sigma"]).reshape(-1)
-    per_draws = np.asarray(
-        res_nuts.idata.posterior["production__field__kernel__period_yr"]
-    ).reshape(-1)
+    # res.idata is the weight-resampled posterior; the weighted means below use the proposal.
+    prop_nuts = res_nuts.diagnostics["idata_proposal"].posterior
+    sig_draws = np.asarray(prop_nuts["production__field__kernel__sigma"]).reshape(-1)
+    per_draws = np.asarray(prop_nuts["production__field__kernel__period_yr"]).reshape(-1)
     sig_mean = float(np.sum(w_is * sig_draws))
     per_mean = float(np.sum(w_is * per_draws))
     assert 0.10 < sig_mean < 0.60
     assert 7.5 < per_mean < 16.0
 
-    a_draws = np.asarray(res_nuts.idata.posterior["cbm__alpha"]).reshape(-1, 3)
+    a_draws = np.asarray(prop_nuts["cbm__alpha"]).reshape(-1, 3)
     a_mean = np.sum(w_is[:, None] * a_draws, axis=0)
     a_sd = np.sqrt(np.sum(w_is[:, None] * (a_draws - a_mean[None, :]) ** 2, axis=0))
     assert np.all(np.abs(a_mean - alpha_true) / a_sd < 2.5)
@@ -794,8 +795,9 @@ def test_fit_subspace_cbm_gp_joint_gp_hyperparameters_and_laplace(
         map_tol=1e-5,
         reconstruct_linear=False,
     )
-    lw_lap = np.asarray(res_lap.idata.sample_stats["log_weight_is"]).reshape(-1)
+    lw_lap = np.asarray(res_lap.diagnostics["log_weight_is"]).reshape(-1)  # raw, proposal order
     assert lw_lap.shape == (12,)
+    assert np.asarray(res_lap.idata.sample_stats["log_weight_is"]).shape == (1, 12)
     assert np.all(np.isfinite(lw_lap))
     assert res_lap.diagnostics["weights_is"].shape == (12,)
     assert math.isfinite(float(res_lap.diagnostics["log_evidence_exact"]))
@@ -804,7 +806,10 @@ def test_fit_subspace_cbm_gp_joint_gp_hyperparameters_and_laplace(
     u0_parts = []
     for spec in ps_joint.specs:
         key_arviz = spec.path.replace(".", "__")
-        val_phys = jnp.asarray(res_lap.idata.posterior[key_arviz].values[0, 0], dtype=jnp.float64)
+        val_phys = jnp.asarray(
+            res_lap.diagnostics["idata_proposal"].posterior[key_arviz].values[0, 0],
+            dtype=jnp.float64,
+        )
         u0_parts.append(spec.unconstrain(val_phys).reshape(-1))
     u0 = jnp.concatenate(u0_parts)
     mod_u0 = ps_joint.constrain(u0, mod_joint)
@@ -849,7 +854,7 @@ def test_fit_subspace_cbm_gp_joint_gp_hyperparameters_and_laplace(
         map_tol=1e-5,
     )
     assert res_smc.smc_result is not None
-    lw_smc = np.asarray(res_smc.idata.sample_stats["log_weight_is"]).reshape(-1)
+    lw_smc = np.asarray(res_smc.diagnostics["log_weight_is"]).reshape(-1)
     assert lw_smc.shape == (12,)
     assert np.all(np.isfinite(lw_smc))
     assert math.isfinite(float(res_smc.diagnostics["log_evidence_exact"]))
