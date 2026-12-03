@@ -1379,7 +1379,7 @@ def _resolve_gp_fisher_model_and_cfg(
             t_start=float(span_lo - float(pad_years)),
             t_end=float(span_hi + 0.5),
             kernel=gp_or_field,
-            zero_mode=getattr(gp_or_field, "zero_mode", False),
+            zero_mode=gp_or_field.zero_mode,
         )
     elif isinstance(gp_or_field, (GaussianField, GPProduction)):
         stoch_prod = gp_or_field
