@@ -1702,6 +1702,47 @@ def _reweight_smc_particles(
     }
 
 
+def _finish_exact_reweighting(
+    idata: az.InferenceData,
+    is_diag: dict[str, Any],
+    resample_key: jax.Array,
+    allow_high_pareto_k: bool,
+    diagnostics: dict[str, Any],
+) -> az.InferenceData:
+    """Guard on Pareto-``k``, resample by the weights, and record the IS diagnostics.
+
+    Raises ``ValueError`` when ``pareto_k > 0.7`` unless ``allow_high_pareto_k`` (then warns).
+    Stores the unweighted proposal in ``diagnostics["idata_proposal"]`` and returns the
+    weight-resampled posterior.
+    """
+    pareto_k = float(is_diag["pareto_k"])
+    if pareto_k > 0.7:
+        msg = (
+            f"fit_subspace_cbm_gp: Pareto-k of the exact importance weights is "
+            f"{pareto_k:.3f} > 0.7, so the reweighted posterior is unreliable "
+            "(the tangent-linear proposal is too narrow or too far from the exact target)."
+        )
+        if not allow_high_pareto_k:
+            raise ValueError(msg + " Pass allow_high_pareto_k=True to proceed anyway.")
+        warnings.warn(
+            msg + " Proceeding because allow_high_pareto_k=True.", UserWarning, stacklevel=3
+        )
+    diagnostics["idata_proposal"] = idata
+    out = _resample_idata_by_weights(idata, is_diag["weights_is"], resample_key)
+    diagnostics.update(is_diag)
+    eff_ratio = float(is_diag.get("is_ess_ratio", is_diag["kish_ess_ratio"]))
+    if math.isfinite(eff_ratio) and eff_ratio < 0.85:
+        warnings.warn(
+            f"fit_subspace_cbm_gp exact IS efficiency is low "
+            f"(is_ess_ratio={eff_ratio:.3f} < 0.85, "
+            f"max|ΔlnL|={is_diag['max_abs_dlnL']:.3f} nats); consider checking "
+            "posterior multimodality or sampling with exact marginal_log_likelihood.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    return out
+
+
 def _is_subspace_cbm(cbm: CarbonBoxModel) -> bool:
     """Return True for ``SubspaceCBM`` or a ``CarbonBoxModel`` carrying a subspace chart."""
     return isinstance(cbm, SubspaceCBM) or (
@@ -1719,7 +1760,6 @@ def fit_subspace_cbm_gp(
     *,
     sampler: Literal["nuts", "smc", "laplace"] = "nuts",
     reweight_exact: bool = True,
-    allow_high_pareto_k: bool = False,
     is_max_draws: int | None = None,
     rng_key: jax.Array | None = None,
     sigma_jitter: ArrayLike | None = None,
@@ -1759,7 +1799,7 @@ def fit_subspace_cbm_gp(
     ------
     ValueError
         If the PSIS Pareto-``k`` diagnostic of the importance weights exceeds 0.7, because
-        the reweighted posterior is then unreliable.  Pass ``allow_high_pareto_k=True`` to
+        the reweighted posterior is then unreliable.  Pass the keyword ``allow_high_pareto_k=True`` to
         proceed anyway; a ``UserWarning`` is then emitted and the result should not be
         trusted without further checks.
     """
@@ -1794,6 +1834,7 @@ def fit_subspace_cbm_gp(
     map_method = skw.pop("map_method", "BFGS")
     map_max_steps = int(skw.pop("map_max_steps", 1000))
     map_tol = float(skw.pop("map_tol", 1e-6))
+    allow_high_pareto_k = bool(skw.pop("allow_high_pareto_k", False))
 
     map_result = fit_map(
         model,
@@ -1883,32 +1924,9 @@ def fit_subspace_cbm_gp(
                 is_max_draws=is_max_draws,
                 sigma_jitter=sigma_jitter,
             )
-        pareto_k = float(is_diag["pareto_k"])
-        if pareto_k > 0.7:
-            msg = (
-                f"fit_subspace_cbm_gp: Pareto-k of the exact importance weights is "
-                f"{pareto_k:.3f} > 0.7, so the reweighted posterior is unreliable "
-                "(the tangent-linear proposal is too narrow or too far from the exact target)."
-            )
-            if not allow_high_pareto_k:
-                raise ValueError(msg + " Pass allow_high_pareto_k=True to proceed anyway.")
-            warnings.warn(
-                msg + " Proceeding because allow_high_pareto_k=True.", UserWarning, stacklevel=2
-            )
-        diagnostics["idata_proposal"] = idata
-        resample_key = jax.random.fold_in(samp_key, 1)  # independent of the Stage-2 draws
-        idata = _resample_idata_by_weights(idata, is_diag["weights_is"], resample_key)
-        diagnostics.update(is_diag)
-        eff_ratio = float(is_diag.get("is_ess_ratio", is_diag["kish_ess_ratio"]))
-        if math.isfinite(eff_ratio) and eff_ratio < 0.85:
-            warnings.warn(
-                f"fit_subspace_cbm_gp exact IS efficiency is low "
-                f"(is_ess_ratio={eff_ratio:.3f} < 0.85, "
-                f"max|ΔlnL|={is_diag['max_abs_dlnL']:.3f} nats); consider checking "
-                "posterior multimodality or sampling with exact marginal_log_likelihood.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+        idata = _finish_exact_reweighting(
+            idata, is_diag, jax.random.fold_in(samp_key, 1), allow_high_pareto_k, diagnostics
+        )
 
     return SubspaceGPFitResult(
         idata=idata,
