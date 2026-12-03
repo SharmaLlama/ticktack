@@ -793,6 +793,7 @@ def test_ragged_unpadded_windows_parity_and_dataset_sub_weights() -> None:
     s_mock_2 = SimpleNamespace(
         sub_t_starts=np.array([[2.0]], dtype=np.float64),
         sub_t_ends=np.array([[3.0]], dtype=np.float64),
+        sub_weights=np.array([[1.0]], dtype=np.float64),
         seasonal_weights=SimpleNamespace(weights=np.array([1.0])),
     )
     rw = _dataset_ragged_windows(SimpleNamespace(series=[s_mock_1, s_mock_2]))  # type: ignore[arg-type]
