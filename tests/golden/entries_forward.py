@@ -24,10 +24,10 @@ def forward_outputs(model, dataset=None):
         steady_state=model.steady_state(),
         r_ref=model.reference_specific_activity(),
         d14c_binned=model.predict_d14c(ds, offsets=jnp.asarray(F.TRUE_OFFSETS)),
-        d14c_nh=model.predict_fine(T_FINE),
+        d14c_nh=model.predict_fine(T_FINE, hemisphere="north"),
         d14c_sh=model.predict_fine(T_FINE, hemisphere="south"),
-        impulse=model.impulse_response(T_LAG),
-        transfer=model.transfer_function(OMEGAS),
+        impulse=model.impulse_response(T_LAG, hemisphere="north"),
+        transfer=model.transfer_function(OMEGAS, hemisphere="north"),
     )
 
 

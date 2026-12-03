@@ -134,7 +134,7 @@ def _fit_gaussian():
         chi2=fit.chi2,
         log_evidence=tt.log_evidence(fit, ds),
         error_scale=tt.error_scale(fit, ds),
-        predicted=tt.predict_field_d14c(fit, ds, t_fine=np.linspace(768.0, 782.0, 15)),
+        predicted=tt.predict_field_d14c(fit, ds, t_fine=np.linspace(768.0, 782.0, 15), hemisphere="north"),
         scaled_sigma=tt.apply_error_scale(ds, 0.8).sigma_flat,
     )
     out.update({f"laplace.{name}": value for name, value in samples.items()})

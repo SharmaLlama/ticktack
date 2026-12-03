@@ -85,7 +85,7 @@ def _data_plots():
     ring_pred = model.predict_d14c(ds, offsets=jnp.asarray(F.TRUE_OFFSETS))
     plots = dict(
         fit=tt.plot_d14c_fit(
-            ds, t_fine=T_PLOT, d14c_pred=model.predict_fine(T_PLOT), ring_pred=ring_pred
+            ds, t_fine=T_PLOT, d14c_pred=model.predict_fine(T_PLOT, hemisphere="north"), ring_pred=ring_pred
         ),
         residual=tt.plot_residual_map(ds, ring_pred),
         correlation=tt.plot_data_model_correlation(ds, ring_pred),
