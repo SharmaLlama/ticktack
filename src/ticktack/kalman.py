@@ -1846,7 +1846,7 @@ def kalman_gp_loglike(
 def _concat_concrete_windows(dataset: _data.Dataset) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Validate and pad per-series concrete ``(sub_t_starts, sub_t_ends, sub_weights)`` in NumPy."""
     per_s = [
-        _normalize_concrete_windows(s.sub_t_starts, s.sub_t_ends, s.seasonal_weights.weights)
+        _normalize_concrete_windows(s.sub_t_starts, s.sub_t_ends, s.sub_weights)
         for s in dataset.series
     ]
     m_max = max(ts.shape[1] for ts, _, _ in per_s)

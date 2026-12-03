@@ -1064,43 +1064,6 @@ def _build_base_production(
     return ProductionSum({f"t{i}": term for i, term in enumerate(unmarginalized)})
 
 
-def _concat_padded_windows(
-    dataset: Dataset,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Concatenate ``(sub_t_starts, sub_t_ends, sub_weights)`` across all series with zero-weight padding."""
-    m_max = max(int(s.sub_t_starts.shape[1]) for s in dataset.series)
-    ts_parts: list[jax.Array] = []
-    te_parts: list[jax.Array] = []
-    w_parts: list[jax.Array] = []
-
-    for s in dataset.series:
-        n_s, m_s = s.sub_t_starts.shape
-        w_s = jnp.broadcast_to(
-            jnp.asarray(s.seasonal_weights.weights, dtype=jnp.float64),
-            (n_s, m_s),
-        )
-        if m_s < m_max:
-            pad_k = m_max - m_s
-            ts_pad = jnp.repeat(s.sub_t_starts[:, -1:], pad_k, axis=1)
-            te_pad = jnp.repeat(s.sub_t_ends[:, -1:], pad_k, axis=1)
-            w_pad = jnp.zeros((n_s, pad_k), dtype=jnp.float64)
-            ts_s = jnp.concatenate([s.sub_t_starts, ts_pad], axis=1)
-            te_s = jnp.concatenate([s.sub_t_ends, te_pad], axis=1)
-            w_s = jnp.concatenate([w_s, w_pad], axis=1)
-        else:
-            ts_s = s.sub_t_starts
-            te_s = s.sub_t_ends
-        ts_parts.append(ts_s)
-        te_parts.append(te_s)
-        w_parts.append(w_s)
-
-    return (
-        jnp.concatenate(ts_parts, axis=0),
-        jnp.concatenate(te_parts, axis=0),
-        jnp.concatenate(w_parts, axis=0),
-    )
-
-
 def _gp_anchor_state_map(
     A: jax.Array,
     b_eff: jax.Array,
@@ -1241,7 +1204,7 @@ def _build_marginal_design_with_projections(
     )
 
     if (solar_terms or trend_terms or gp_terms) and n_tot > 0:
-        all_ts, all_te, all_w = _concat_padded_windows(dataset)
+        all_ts, all_te, all_w = dataset.padded_subwindows()
         all_obs_scale = 1000.0 / (y_trop * m_rel[box_indices_flat])
     else:
         all_ts = all_te = all_w = all_obs_scale = jnp.zeros((0,), dtype=jnp.float64)
@@ -1296,7 +1259,7 @@ def _build_marginal_design_with_projections(
                     unit_trend,
                     series.sub_t_starts,
                     series.sub_t_ends,
-                    sub_weights=series.seasonal_weights.weights,
+                    sub_weights=series.sub_weights,
                     q_std=model.q_std,
                     alpha_unit=model.alpha_unit,
                 )
@@ -1613,7 +1576,7 @@ class FastLogLikeSpec(eqx.Module):
         cbm_obs: _StaticCBMObs,
     ) -> jax.Array:
         assert isinstance(m_eval.solver, ExactLinearSolver)
-        all_ts, all_te, all_w = _concat_padded_windows(self.dataset)
+        all_ts, all_te, all_w = self.dataset.padded_subwindows()
         dy = m_eval.solver.solve_delta_binned(
             m_eval.cbm,
             prod,

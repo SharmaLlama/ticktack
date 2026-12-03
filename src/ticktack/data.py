@@ -42,10 +42,30 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import zodiax as zdx
+from jax.typing import ArrayLike
 
 CalendarType = Literal["astronomical_ce", "cal_bp", "historical_bce"]
 YearConvention = Literal["schulman_start", "end_year", "explicit_bounds"]
 HemisphereType = Literal["north", "south"]
+
+__all__ = [
+    "BUNDLED_DATASET_CATALOGUE",
+    "BundledDatasetEntry",
+    "CalendarType",
+    "Dataset",
+    "HemisphereType",
+    "SeasonalWeights",
+    "TreeRingSeries",
+    "VALID_CALENDARS",
+    "VALID_HEMISPHERES",
+    "VALID_YEAR_CONVENTIONS",
+    "YearConvention",
+    "convert_calendar_years",
+    "expand_explicit_bounds_seasonal_comb",
+    "load_bundled_event",
+    "load_bundled_series",
+    "parse_growth_season_bounds",
+]
 
 VALID_CALENDARS: tuple[CalendarType, ...] = (
     "astronomical_ce",
@@ -396,13 +416,257 @@ class SeasonalWeights(zdx.Base):
         return sub_starts, sub_ends, self.weights
 
 
+def _core_season_span(seasonal_weights: SeasonalWeights) -> tuple[float, float]:
+    """Return ``(s_core, e_core)`` for the dominant contiguous growing-season lobe."""
+    off_s = np.asarray(seasonal_weights.offset_starts, dtype=np.float64)
+    off_e = np.asarray(seasonal_weights.offset_ends, dtype=np.float64)
+    w_raw = np.asarray(seasonal_weights.weights, dtype=np.float64)
+    s_min = float(np.min(off_s))
+    e_max = float(np.max(off_e))
+    if e_max - s_min <= 1.0 + 1e-9:
+        return s_min, e_max
+
+    intervals = sorted(zip(off_s.tolist(), off_e.tolist(), w_raw.tolist()))
+    cur_s, cur_e, cur_w = intervals[0]
+    best = (cur_w, cur_s, cur_e)
+    for si, ei, wi in intervals[1:]:
+        if si <= cur_e + 1e-9:
+            cur_e = max(cur_e, ei)
+            cur_w += wi
+        else:
+            if cur_w > best[0]:
+                best = (cur_w, cur_s, cur_e)
+            cur_s, cur_e, cur_w = si, ei, wi
+    if cur_w > best[0]:
+        best = (cur_w, cur_s, cur_e)
+    return best[1], best[2]
+
+
+def _validate_explicit_bounds(
+    t_starts: ArrayLike,
+    t_ends: ArrayLike,
+    expected_len: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate 1D finite ``(t_starts, t_ends)`` arrays satisfying ``t_ends > t_starts``."""
+    ts_np = np.asarray(t_starts, dtype=np.float64)
+    te_np = np.asarray(t_ends, dtype=np.float64)
+    if ts_np.ndim != 1 or te_np.ndim != 1:
+        raise ValueError("t_starts and t_ends must be 1D arrays.")
+    if ts_np.size == 0 or ts_np.size != te_np.size:
+        raise ValueError("t_starts and t_ends must be non-empty 1D arrays of equal length.")
+    if expected_len is not None and ts_np.size != expected_len:
+        raise ValueError("t_starts and t_ends must match length of years.")
+    if np.any(~np.isfinite(ts_np)) or np.any(~np.isfinite(te_np)):
+        raise ValueError("Explicit bounds must contain only finite values.")
+    if np.any(te_np <= ts_np):
+        raise ValueError("Explicit bounds must satisfy t_ends > t_starts.")
+    return ts_np, te_np
+
+
+def expand_explicit_bounds_seasonal_comb(
+    t_starts: ArrayLike,
+    t_ends: ArrayLike,
+    seasonal_weights: SeasonalWeights,
+    *,
+    min_annual_span: float = 0.95,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Expand explicit bounds into padded integer-anchored annual seasonal combs.
+
+    Each row ``[a, b]`` in continuous astronomical CE is mapped deterministically
+    onto integer-anchored annual growing-season sub-windows:
+
+    * **Integer-aligned enclosed seasonal blocks**
+      (``|a - s_core - round(a - s_core)| <= 1e-4`` and
+      ``|b - e_core - round(b - e_core)| <= 1e-4`` with ``y_end >= y_start``),
+      including single-ring ``K = 1`` rows, expand to ``y_start .. y_end`` so
+      multi-lobe and non-uniform ``SeasonalWeights`` templates are preserved.
+    * **Sub-annual micro-slices** (``b - a < min_annual_span`` and not matching
+      an integer-aligned enclosed growing season) stay verbatim as a single
+      sub-window ``[a, b]`` with weight ``1.0``.
+    * **Phase-aligned calendar blocks** where both endpoints lie within ``1e-6``
+      of integers (``a_snap = round(a)``) or centred half-integers
+      (``a_snap = round(a + 0.5) - 0.5``) expand across ``K = round(b - a)``
+      annual anchors starting at ``y0 = ceil(a_snap - s_core - 1e-9)`` (the
+      first integer year with ``y0 + s_core >= a_snap``), which aligns both NH
+      IntCal and SH SHCal20 half-integer blocks cleanly and is invariant between
+      ``schulman_start`` and ``end_year`` templates.
+    * **Arbitrary multi-year spans** snap the symmetric start anchor
+      ``round(0.5 * (a + b) - 0.5 * (K - 1) - m_core)`` to an integer
+      astronomical year with ``K = max(round(b - a), 1)``.
+
+    Shorter rows repeat their final active sub-window bounds with trailing
+    weight ``0.0`` so every row's weights sum to ``1.0``.
+
+    Parameters
+    ----------
+    t_starts : array-like
+        1D sequence of outer interval start times in astronomical CE years.
+    t_ends : array-like
+        1D sequence of outer interval end times in astronomical CE years.
+    seasonal_weights : SeasonalWeights
+        Annual photosynthesis quadrature template to tile across each ring year.
+    min_annual_span : float, optional
+        Minimum span (years) required before expanding a non-enclosed row into
+        annual combs; shorter sub-annual micro-slices stay verbatim (default ``0.95``).
+
+    Returns
+    -------
+    sub_t_starts : numpy.ndarray
+        Shape ``(N, M_max)`` ``float64`` sub-window start times (astronomical CE).
+    sub_t_ends : numpy.ndarray
+        Shape ``(N, M_max)`` ``float64`` sub-window end times (astronomical CE).
+    sub_weights : numpy.ndarray
+        Shape ``(N, M_max)`` ``float64`` per-observation weights summing to
+        ``1.0`` along each row, with ``0.0`` on trailing padded columns.
+    """
+    if not isinstance(seasonal_weights, SeasonalWeights):
+        raise TypeError("seasonal_weights must be a SeasonalWeights instance.")
+    if not (math.isfinite(min_annual_span) and min_annual_span > 0.0):
+        raise ValueError(f"min_annual_span must be finite and positive, got {min_annual_span}.")
+
+    ts_np, te_np = _validate_explicit_bounds(t_starts, t_ends)
+    n = ts_np.size
+
+    off_s = np.asarray(seasonal_weights.offset_starts, dtype=np.float64)
+    off_e = np.asarray(seasonal_weights.offset_ends, dtype=np.float64)
+    w_raw = np.asarray(seasonal_weights.weights, dtype=np.float64)
+    w_ann = w_raw / float(np.sum(w_raw))
+    s_core, e_core = _core_season_span(seasonal_weights)
+    m_core = 0.5 * (s_core + e_core)
+
+    rows_s: list[np.ndarray] = []
+    rows_e: list[np.ndarray] = []
+    rows_w: list[np.ndarray] = []
+    for a, b in zip(ts_np.tolist(), te_np.tolist()):
+        y_start_f = a - s_core
+        y_end_f = b - e_core
+        y_start = int(round(y_start_f))
+        y_end = int(round(y_end_f))
+        if (
+            abs(y_start_f - y_start) <= 1e-4
+            and abs(y_end_f - y_end) <= 1e-4
+            and y_end >= y_start
+        ):
+            k_rings = y_end - y_start + 1
+            y0 = float(y_start)
+        elif (b - a) < min_annual_span:
+            rows_s.append(np.array([a], dtype=np.float64))
+            rows_e.append(np.array([b], dtype=np.float64))
+            rows_w.append(np.array([1.0], dtype=np.float64))
+            continue
+        else:
+            a_int, b_int = int(round(a)), int(round(b))
+            a_half, b_half = int(round(a + 0.5)), int(round(b + 0.5))
+            if abs(a - a_int) <= 1e-6 and abs(b - b_int) <= 1e-6 and b_int > a_int:
+                k_rings = b_int - a_int
+                y0 = float(math.ceil(float(a_int) - s_core - 1e-9))
+            elif (
+                abs((a + 0.5) - a_half) <= 1e-6
+                and abs((b + 0.5) - b_half) <= 1e-6
+                and b_half > a_half
+            ):
+                k_rings = b_half - a_half
+                y0 = float(math.ceil((float(a_half) - 0.5) - s_core - 1e-9))
+            else:
+                k_rings = max(int(round(b - a)), 1)
+                y0 = float(round(0.5 * (a + b) - 0.5 * (k_rings - 1) - m_core))
+
+        ys = y0 + np.arange(k_rings, dtype=np.float64)
+        rows_s.append((ys[:, None] + off_s[None, :]).reshape(-1))
+        rows_e.append((ys[:, None] + off_e[None, :]).reshape(-1))
+        rows_w.append(np.tile(w_ann / float(k_rings), k_rings))
+
+    m_max = max(r.size for r in rows_s)
+    out_s = np.empty((n, m_max), dtype=np.float64)
+    out_e = np.empty((n, m_max), dtype=np.float64)
+    out_w = np.zeros((n, m_max), dtype=np.float64)
+    for i, (rs, re_, rw) in enumerate(zip(rows_s, rows_e, rows_w)):
+        m_i = rs.size
+        out_s[i, :m_i] = rs
+        out_e[i, :m_i] = re_
+        out_w[i, :m_i] = rw
+        if m_i < m_max:
+            out_s[i, m_i:] = rs[-1]
+            out_e[i, m_i:] = re_[-1]
+    return out_s, out_e, out_w
+
+
+def _resolve_series_windows(
+    years_ce_arr: jax.Array,
+    n: int,
+    hemisphere: HemisphereType,
+    year_convention: YearConvention,
+    seasonal_weights: SeasonalWeights | str | None,
+    t_starts: ArrayLike | None,
+    t_ends: ArrayLike | None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, SeasonalWeights]:
+    """Resolve ``(t_starts, t_ends, sub_t_starts, sub_t_ends, sub_weights, seasonal_weights)``."""
+    if year_convention == "explicit_bounds":
+        if t_starts is None or t_ends is None:
+            raise ValueError(
+                "year_convention='explicit_bounds' requires explicit t_starts and t_ends."
+            )
+        ts_np, te_np = _validate_explicit_bounds(t_starts, t_ends, expected_len=n)
+        t_s = jnp.asarray(ts_np, dtype=jnp.float64)
+        t_e = jnp.asarray(te_np, dtype=jnp.float64)
+        if seasonal_weights is None or (
+            isinstance(seasonal_weights, SeasonalWeights)
+            and seasonal_weights.label == "explicit_bounds"
+        ):
+            return (
+                t_s,
+                t_e,
+                t_s[:, None],
+                t_e[:, None],
+                jnp.ones((n, 1), dtype=jnp.float64),
+                SeasonalWeights([0.0], [1.0], [1.0], label="explicit_bounds"),
+            )
+        if isinstance(seasonal_weights, str):
+            sw_eb = SeasonalWeights.from_string(seasonal_weights)
+        elif isinstance(seasonal_weights, SeasonalWeights):
+            sw_eb = seasonal_weights
+        else:
+            raise TypeError(
+                "seasonal_weights must be a SeasonalWeights instance, month string, or None."
+            )
+        sub_s_np, sub_e_np, sub_w_np = expand_explicit_bounds_seasonal_comb(
+            ts_np, te_np, sw_eb
+        )
+        return (
+            t_s,
+            t_e,
+            jnp.asarray(sub_s_np, dtype=jnp.float64),
+            jnp.asarray(sub_e_np, dtype=jnp.float64),
+            jnp.asarray(sub_w_np, dtype=jnp.float64),
+            sw_eb,
+        )
+
+    if seasonal_weights is None:
+        default_season = "april-september" if hemisphere == "north" else "october-march"
+        sw = SeasonalWeights.from_string(default_season, year_convention=year_convention)
+    elif isinstance(seasonal_weights, str):
+        sw = SeasonalWeights.from_string(seasonal_weights, year_convention=year_convention)
+    elif isinstance(seasonal_weights, SeasonalWeights):
+        sw = seasonal_weights
+    else:
+        raise TypeError(
+            "seasonal_weights must be a SeasonalWeights instance, month string, or None."
+        )
+    sub_s, sub_e, _ = sw.windows_for_years(years_ce_arr)
+    sub_w = jnp.broadcast_to(
+        jnp.asarray(sw.weights, dtype=jnp.float64)[None, :],
+        (n, sub_s.shape[1]),
+    )
+    return jnp.min(sub_s, axis=1), jnp.max(sub_e, axis=1), sub_s, sub_e, sub_w, sw
+
+
 class TreeRingSeries(zdx.Base):
     """Single audited tree-ring ``Delta14C`` time series (:class:`zodiax.Base`).
 
     Stores both the continuous astronomical CE year labels ``years_ce`` and the
     exact physical integration windows ``(t_starts, t_ends)`` and sub-window
-    quadrature ``(sub_t_starts, sub_t_ends)`` so solvers never re-parse strings
-    or guess hemisphere dating conventions at evaluation time.
+    quadrature ``(sub_t_starts, sub_t_ends, sub_weights)`` so solvers never
+    re-parse strings or guess hemisphere dating conventions at evaluation time.
     """
 
     raw_years: jax.Array
@@ -413,6 +677,7 @@ class TreeRingSeries(zdx.Base):
     t_ends: jax.Array
     sub_t_starts: jax.Array
     sub_t_ends: jax.Array
+    sub_weights: jax.Array
     seasonal_weights: SeasonalWeights
     name: str = eqx.field(static=True)
     hemisphere: HemisphereType = eqx.field(static=True)
@@ -463,48 +728,21 @@ class TreeRingSeries(zdx.Base):
             raise ValueError("sigma_d14c uncertainties must be strictly positive.")
 
         years_ce_arr = convert_calendar_years(raw_np, calendar=calendar)
-
-        if year_convention == "explicit_bounds":
-            if t_starts is None or t_ends is None:
-                raise ValueError(
-                    "year_convention='explicit_bounds' requires explicit t_starts and t_ends."
-                )
-            ts_np = np.asarray(t_starts, dtype=np.float64).reshape(-1)
-            te_np = np.asarray(t_ends, dtype=np.float64).reshape(-1)
-            if ts_np.size != n or te_np.size != n:
-                raise ValueError("t_starts and t_ends must match length of years.")
-            if np.any(te_np <= ts_np):
-                raise ValueError("Explicit bounds must satisfy t_ends > t_starts.")
-            self.t_starts = jnp.asarray(ts_np, dtype=jnp.float64)
-            self.t_ends = jnp.asarray(te_np, dtype=jnp.float64)
-            self.sub_t_starts = self.t_starts[:, None]
-            self.sub_t_ends = self.t_ends[:, None]
-            self.seasonal_weights = SeasonalWeights([0.0], [1.0], [1.0], label="explicit_bounds")
-        else:
-            if seasonal_weights is None:
-                default_season = (
-                    "april-september" if hemisphere == "north" else "october-march"
-                )
-                sw = SeasonalWeights.from_string(
-                    default_season, year_convention=year_convention
-                )
-            elif isinstance(seasonal_weights, str):
-                sw = SeasonalWeights.from_string(
-                    seasonal_weights, year_convention=year_convention
-                )
-            elif isinstance(seasonal_weights, SeasonalWeights):
-                sw = seasonal_weights
-            else:
-                raise TypeError(
-                    "seasonal_weights must be a SeasonalWeights instance, month string, or None."
-                )
-            sub_s, sub_e, _ = sw.windows_for_years(years_ce_arr)
-            self.seasonal_weights = sw
-            self.sub_t_starts = sub_s
-            self.sub_t_ends = sub_e
-            self.t_starts = jnp.min(sub_s, axis=1)
-            self.t_ends = jnp.max(sub_e, axis=1)
-
+        t_s, t_e, sub_s, sub_e, sub_w, sw = _resolve_series_windows(
+            years_ce_arr,
+            n,
+            hemisphere,
+            year_convention,
+            seasonal_weights,
+            t_starts,
+            t_ends,
+        )
+        self.t_starts = t_s
+        self.t_ends = t_e
+        self.sub_t_starts = sub_s
+        self.sub_t_ends = sub_e
+        self.sub_weights = sub_w
+        self.seasonal_weights = sw
         self.raw_years = jnp.asarray(raw_np, dtype=jnp.float64)
         self.years_ce = years_ce_arr
         self.d14c = jnp.asarray(d14c_np, dtype=jnp.float64)
@@ -524,11 +762,11 @@ class TreeRingSeries(zdx.Base):
     def t_midpoints(self) -> jax.Array:
         """Weighted physical growth-window midpoint times in astronomical CE."""
         sub_mids = 0.5 * (self.sub_t_starts + self.sub_t_ends)
-        return jnp.sum(sub_mids * self.seasonal_weights.weights[None, :], axis=1)
+        return jnp.sum(sub_mids * self.sub_weights, axis=1)
 
     def quadrature_windows(self) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Return ``(sub_t_starts, sub_t_ends, sub_weights)`` for seasonal integration."""
-        return self.sub_t_starts, self.sub_t_ends, self.seasonal_weights.weights
+        """Return ``(sub_t_starts, sub_t_ends, sub_weights)`` of shape ``(N, M_sub)``."""
+        return self.sub_t_starts, self.sub_t_ends, self.sub_weights
 
     def with_error_scale(self, scale: float | Mapping[str, float]) -> TreeRingSeries:
         """Return a copy of this series with ``sigma_d14c`` multiplied by ``scale > 0``."""
@@ -694,19 +932,7 @@ class TreeRingSeries(zdx.Base):
             return series
 
         idx = jnp.asarray(order, dtype=jnp.int32)
-        if eff_convention == "explicit_bounds":
-            return cls(
-                series.raw_years[idx],
-                series.d14c[idx],
-                series.sigma_d14c[idx],
-                hemisphere=hemisphere,
-                calendar=calendar,
-                year_convention=eff_convention,
-                t_starts=series.t_starts[idx],
-                t_ends=series.t_ends[idx],
-                name=series_name,
-                box_name=box_name,
-            )
+        is_explicit = eff_convention == "explicit_bounds"
         return cls(
             series.raw_years[idx],
             series.d14c[idx],
@@ -715,6 +941,8 @@ class TreeRingSeries(zdx.Base):
             calendar=calendar,
             year_convention=eff_convention,
             seasonal_weights=series.seasonal_weights,
+            t_starts=series.t_starts[idx] if is_explicit else None,
+            t_ends=series.t_ends[idx] if is_explicit else None,
             name=series_name,
             box_name=box_name,
         )
@@ -808,10 +1036,8 @@ class Dataset(zdx.Base):
         m_max = int(all_ts.shape[1])
         w_parts = []
         for s in self.series:
-            n_s, m_s = s.sub_t_starts.shape
-            w_s = jnp.broadcast_to(jnp.asarray(s.seasonal_weights.weights, dtype=jnp.float64), (n_s, m_s))
-            pad_k = m_max - m_s
-            w_parts.append(jnp.pad(w_s, ((0, 0), (0, pad_k))) if pad_k else w_s)
+            pad_k = m_max - int(s.sub_t_starts.shape[1])
+            w_parts.append(jnp.pad(s.sub_weights, ((0, 0), (0, pad_k))) if pad_k else s.sub_weights)
         return all_ts, all_te, jnp.concatenate(w_parts, axis=0)
 
     @property
@@ -873,9 +1099,15 @@ class Dataset(zdx.Base):
 
     @property
     def time_span(self) -> tuple[float, float]:
-        """Overall physical integration span ``(min(t_starts), max(t_ends))`` in CE."""
-        t_min = min(float(jnp.min(s.t_starts)) for s in self.series)
-        t_max = max(float(jnp.max(s.t_ends)) for s in self.series)
+        """Overall physical integration span covering outer and sub-window bounds in CE."""
+        t_min = min(
+            min(float(jnp.min(s.t_starts)), float(jnp.min(s.sub_t_starts)))
+            for s in self.series
+        )
+        t_max = max(
+            max(float(jnp.max(s.t_ends)), float(jnp.max(s.sub_t_ends)))
+            for s in self.series
+        )
         return (t_min, t_max)
 
     def lab_offset_design_matrix(self) -> jax.Array:

@@ -1514,7 +1514,7 @@ def _pack_dataset_quadrature(
     is_traced = False
     cursor = 0
     for s in dataset.series:
-        sub_s, sub_e, w_sub = s.quadrature_windows()  # (N_s, M_s), (N_s, M_s), (M_s,)
+        sub_s, sub_e, w_sub = s.quadrature_windows()  # (N_s, M_s), (N_s, M_s), (N_s, M_s)
         n_s, m_s = int(sub_s.shape[0]), int(sub_s.shape[1])
         box_idx = int(cbm.box_index(s.box_name, hemisphere=s.hemisphere))
         s_np = _concrete(sub_s)
@@ -1692,7 +1692,7 @@ def _compute_dct_operator_jit(  # shape-exempt(carbon): core JIT operator kernel
             v_row = V[box_idx, :]  # (n,)
             sub_box = jnp.einsum("m,qmb->qb", v_row, dy_tilde_sub[inv_slice]).real
             block = sub_box.reshape(n_s, m_s, b_tot)
-            dy_ring = jnp.sum(block * w_sub[None, :, None], axis=1)
+            dy_ring = jnp.sum(block * w_sub[:, :, None], axis=1)
             d14c_exc = 1000.0 * ((dy_ring / y_trop) / m_rel[box_idx])
             series_out.append(d14c_exc)
         full_mat = jnp.concatenate(series_out, axis=0)
@@ -1765,7 +1765,7 @@ def _compute_dct_operator_jit(  # shape-exempt(carbon): core JIT operator kernel
         series_out = []
         for inv_slice, n_s, m_s, w_sub, box_idx in specs:
             block = dy_sub[inv_slice, box_idx, :].reshape(n_s, m_s, b_tot)
-            dy_ring = jnp.sum(block * w_sub[None, :, None], axis=1)
+            dy_ring = jnp.sum(block * w_sub[:, :, None], axis=1)
             d14c_exc = 1000.0 * ((dy_ring / y_trop) / m_rel[box_idx])
             series_out.append(d14c_exc)
         full_mat = jnp.concatenate(series_out, axis=0)
@@ -2411,7 +2411,7 @@ def _eval_packed_term_d14c(
     series_out: list[jax.Array] = []
     for inv_slice, n_s, m_s, w_sub, box_idx in specs:
         block = dy_sub[inv_slice, box_idx].reshape(n_s, m_s)
-        dy_ring = jnp.sum(block * w_sub[None, :], axis=1)
+        dy_ring = jnp.sum(block * w_sub, axis=1)
         series_out.append(1000.0 * ((dy_ring / y_trop) / m_rel[box_idx]))
     return jnp.concatenate(series_out, axis=0)
 
