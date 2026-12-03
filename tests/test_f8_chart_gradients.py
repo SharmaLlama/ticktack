@@ -43,10 +43,23 @@ def _sym_topo() -> Topology:
         prod_box_indices=(0, 1), trop_box_indices=(1,))
 
 
-def _check_grad(chart, topo) -> None:
+def _check_grad(chart, topo, *, perturb: bool = True) -> None:
+    # Note: ``production_vector`` depends only on static ``prod_weights`` so its gradient is
+    # structurally zero (the term guards that it stays constant); ``sink_rates`` is non-trivial
+    # only for Open, Effective(calibrated or explicit deep sink).
     dyn, static = eqx.partition(chart, eqx.is_inexact_array)
-    theta0, unravel = ravel_pytree(dyn)
-    assert theta0.size > 0
+    theta_nom, unravel = ravel_pytree(dyn)
+    assert theta_nom.dtype == jnp.float64
+    assert theta_nom.size > 0
+    # Evaluate at the nominal point and at a small deterministic perturbation of it.
+    pts = [theta_nom]
+    if perturb:
+        pts.append(theta_nom + 0.05 * jnp.asarray(np.random.default_rng(1).normal(size=theta_nom.size)))
+    for theta0 in pts:
+        _check_point(theta0, unravel, static, topo)
+
+
+def _check_point(theta0, unravel, static, topo) -> None:
     rng = np.random.default_rng(0)
     n = topo.n_boxes
     w_k = jnp.asarray(rng.normal(size=(n, n)))
@@ -60,7 +73,7 @@ def _check_grad(chart, topo) -> None:
                 + jnp.sum(w_s * c.sink_rates(topo)) + jnp.sum(w_p * c.production_vector(topo)))
 
     g = np.asarray(jax.grad(f)(theta0))
-    assert np.all(np.isfinite(g)) and np.any(g != 0.0)
+    assert np.all(np.isfinite(g)) and np.all(g != 0.0)  # every leaf component is live
     fd = np.empty_like(g)
     for i in range(theta0.size):
         e = jnp.zeros_like(theta0).at[i].set(H)
@@ -90,3 +103,19 @@ def test_reversible_chart_grad_matches_fd() -> None:
 def test_effective_chart_grad_matches_fd(K: int, deep) -> None:
     topo = Topology.mammillary(K)
     _check_grad(EffectiveChart(K=K, deep_sink_rate=deep), topo)
+
+
+def test_effective_chart_k2_grad_matches_fd() -> None:
+    topo = Topology.mammillary(2)
+    _check_grad(EffectiveChart(K=2), topo)
+
+
+def test_effective_chart_frozen_zero_deep_sink_grad_matches_fd() -> None:
+    topo = Topology.mammillary(4)
+    _check_grad(EffectiveChart(K=4, deep_sink_rate=0.0), topo)
+
+
+def test_balanced_chart_tied_edges_grad_matches_fd() -> None:
+    topo = _asym_topo()
+    _check_grad(BalancedChart(topo, [-0.62, -1.84, -3.72, -5.91], 8.31,
+                              symmetric_edge_groups=[[0, 1]], prod_weights=(0.69, 0.31)), topo)
