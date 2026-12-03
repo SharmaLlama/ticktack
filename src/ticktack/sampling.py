@@ -1771,7 +1771,7 @@ def _is_subspace_cbm(cbm: CarbonBoxModel) -> bool:
     )
 
 
-def fit_subspace_cbm_gp(
+def fit_subspace_cbm_gp(  # shape-exempt(carbon): named allow_high_pareto_k keyword (F2) takes the signature to 11 params; Ben approved 3 Dec 2026 while Carbon waived; U6 will group these params
     model: RadiocarbonModel,
     dataset: Dataset,
     parameter_space: ParameterSpace,
@@ -1779,6 +1779,7 @@ def fit_subspace_cbm_gp(
     *,
     sampler: Literal["nuts", "smc", "laplace"] = "nuts",
     reweight_exact: bool = True,
+    allow_high_pareto_k: bool = False,
     is_max_draws: int | None = None,
     rng_key: jax.Array | None = None,
     sigma_jitter: ArrayLike | None = None,
@@ -1819,7 +1820,7 @@ def fit_subspace_cbm_gp(
     ------
     ValueError
         If the PSIS Pareto-``k`` diagnostic of the importance weights exceeds 0.7, because
-        the reweighted posterior is then unreliable.  Pass the keyword ``allow_high_pareto_k=True`` to
+        the reweighted posterior is then unreliable.  Pass ``allow_high_pareto_k=True`` to
         proceed anyway; a ``UserWarning`` is then emitted and the result should not be
         trusted without further checks.
     """
@@ -1854,7 +1855,6 @@ def fit_subspace_cbm_gp(
     map_method = skw.pop("map_method", "BFGS")
     map_max_steps = int(skw.pop("map_max_steps", 1000))
     map_tol = float(skw.pop("map_tol", 1e-6))
-    allow_high_pareto_k = bool(skw.pop("allow_high_pareto_k", False))
 
     map_result = fit_map(
         model,
