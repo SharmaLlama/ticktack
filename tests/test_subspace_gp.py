@@ -602,7 +602,7 @@ def test_fit_subspace_cbm_gp_recovery_and_ringdown_reduction(
     )
     map_m0 = tt.fit_map(mod_m0, ds_sim, ps_m0, cfg_gf, method="BFGS", max_steps=300, tol=1e-5)
     t_fine = np.linspace(762.0, 797.0, 71)
-    lp_m0 = tt.linear_posterior(map_m0.model, ds_sim, cfg_gf, t_fine=t_fine)
+    lp_m0 = tt.linear_posterior(map_m0.model, ds_sim, cfg_gf, t_fine=t_fine, hemisphere="north")
     q_true_fine = float(tt.DEFAULT_Q_STD) + np.asarray(gf_true.delta_q(t_fine))
     q_field_m0 = np.asarray(lp_m0.q_fine_mean) - np.asarray(
         map_m0.model.production.spike.delta_q(t_fine)
@@ -692,7 +692,7 @@ def test_fit_subspace_cbm_gp_recovery_and_ringdown_reduction(
     # Verify > 1.35x post-spike Q_field ringdown RMSE reduction vs fixed m = 0
     # (under default include_field_initial_cov=True, m=0's 22 stationary initial-state
     # modes absorb part of the baseline offset, while m=3 still cuts ringdown RMSE ~1.5x).
-    lp_sub3 = tt.linear_posterior(map_res.model, ds_sim, cfg_tan, t_fine=t_fine)
+    lp_sub3 = tt.linear_posterior(map_res.model, ds_sim, cfg_tan, t_fine=t_fine, hemisphere="north")
     q_field_sub3 = np.asarray(lp_sub3.q_fine_mean) - np.asarray(
         map_res.model.production.spike.delta_q(t_fine)
     )

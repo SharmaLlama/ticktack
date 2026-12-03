@@ -1537,7 +1537,7 @@ def test_suess_dilution_delta_global_relative_to_predict_fine_and_scalar_offsets
     rm_suess = tt.RadiocarbonModel(
         g15, SteadyProduction(DEFAULT_Q_STD), solver=suess_solver
     )
-    fine_d14c = rm_suess.predict_fine(jnp.array([1845.0, 1900.0, 1950.0]), box=1)
+    fine_d14c = rm_suess.predict_fine(jnp.array([1845.0, 1900.0, 1950.0]), box=1, hemisphere="north")
     assert abs(float(fine_d14c[0])) < 1e-9
     assert float(fine_d14c[2]) < -20.0
 
