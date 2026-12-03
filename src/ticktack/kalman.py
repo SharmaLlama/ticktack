@@ -2475,8 +2475,7 @@ def _dataset_ragged_windows(dataset: _data.Dataset) -> _RaggedWindows:
     w_parts: list[np.ndarray] = []
     len_parts: list[np.ndarray] = []
     for s in dataset.series:
-        w_raw = getattr(s, "sub_weights", s.seasonal_weights.weights)
-        ts, te, w = _normalize_concrete_windows(s.sub_t_starts, s.sub_t_ends, w_raw)
+        ts, te, w = _normalize_concrete_windows(s.sub_t_starts, s.sub_t_ends, s.sub_weights)
         act = w > 0.0
         s_parts.append(ts[act])
         e_parts.append(te[act])
@@ -2486,6 +2485,19 @@ def _dataset_ragged_windows(dataset: _data.Dataset) -> _RaggedWindows:
         np.concatenate(s_parts), np.concatenate(e_parts),
         np.concatenate(w_parts), np.concatenate(len_parts),
     )
+
+
+def _concat_concrete_windows(dataset: _data.Dataset) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Validate and pad per-series concrete ``(sub_t_starts, sub_t_ends, sub_weights)`` in NumPy."""
+    per_s = [
+        _normalize_concrete_windows(s.sub_t_starts, s.sub_t_ends, s.sub_weights)
+        for s in dataset.series
+    ]
+    m_max = max(ts.shape[1] for ts, _, _ in per_s)
+    ts_l = [np.pad(ts, ((0, 0), (0, m_max - ts.shape[1])), mode="edge") for ts, _, _ in per_s]
+    te_l = [np.pad(te, ((0, 0), (0, m_max - te.shape[1])), mode="edge") for _, te, _ in per_s]
+    w_l = [np.pad(w, ((0, 0), (0, m_max - w.shape[1])), mode="constant") for _, _, w in per_s]
+    return np.concatenate(ts_l, axis=0), np.concatenate(te_l, axis=0), np.concatenate(w_l, axis=0)
 
 
 def _prepare_dataset_kalman_inputs(

@@ -520,6 +520,7 @@ class TestLikelihoodAndLinearPosterior:
                 rng_key=jax.random.PRNGKey(9),
                 n_draws=12,
                 t_fine=t_fine,
+                hemisphere="north",
             )
             assert lp.q_fine_mean is not None and lp.q_fine_mean.shape == (40,)
             assert lp.d14c_fine_mean is not None and lp.d14c_fine_mean.shape == (40,)
@@ -718,6 +719,7 @@ class TestNUTSAndSVI:
             num_chains=2,
             reconstruct_linear=True,
             t_fine=t_fine,
+            hemisphere="north",
             rng_key=jax.random.PRNGKey(42),
         )
         assert hasattr(idata, "posterior")

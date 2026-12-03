@@ -17,6 +17,7 @@ Implements three complementary posterior samplers:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import math
 import warnings
 from typing import Any, Literal, NamedTuple
@@ -39,7 +40,7 @@ from jax.typing import ArrayLike
 from numpyro.infer import MCMC, NUTS, SVI, Trace_ELBO, autoguide
 
 from ._utils import _safe_psd_root, _sigma_with_jitter
-from .cbm import SubspaceCBM
+from .cbm import CarbonBoxModel, SubspaceCBM
 from .data import Dataset
 from .fields import LinearizedDCTOperator, build_linearized_dct_operator
 from .fitting import MAPResult, _laplace_covariance, fit_map
@@ -48,6 +49,7 @@ from .likelihood import (
     LinearMarginalConfig,
     ParameterSpace,
     _build_marginal_design,
+    _eval_model_log_likelihood,
     _extract_single_lgf,
     _make_fast_unconstrained_loglike,
     _marginal_design_is_static,
@@ -55,13 +57,11 @@ from .likelihood import (
     _offset_only_cfg,
     _partition_terms_for_cfg,
     _unpack_offset_coeffs,
-    _uses_joint_mode,
-    joint_log_likelihood,
     linear_posterior,
     marginal_log_likelihood,
 )
 from .linear import LinearMarginal
-from .model import RadiocarbonModel
+from .model import RadiocarbonModel, _require_hemisphere_for_t_fine
 from .solvers import ModaxSolver
 
 __all__ = [
@@ -74,28 +74,6 @@ __all__ = [
     "reweight_exact_marginal",
     "fit_subspace_cbm_gp",
 ]
-
-
-def _eval_single_loglike(
-    model_eval: RadiocarbonModel,
-    dataset: Dataset,
-    cfg: LinearMarginalConfig,
-    sigma_jitter: ArrayLike | None,
-    parameter_space: ParameterSpace | None = None,
-) -> jax.Array:
-    if _uses_joint_mode(model_eval, parameter_space, cfg):
-        return joint_log_likelihood(
-            model_eval,
-            dataset,
-            cfg=cfg,
-            sigma_jitter=sigma_jitter,
-        )
-    return marginal_log_likelihood(
-        model_eval,
-        dataset,
-        cfg,
-        sigma_jitter=sigma_jitter,
-    )
 
 
 def _unpack_constrained_samples(
@@ -175,57 +153,67 @@ def _vmap_log_prior_jit(
     return jax.vmap(parameter_space.log_prior_unconstrained)(u_batch)
 
 
+def _solar_coeff_count(model: RadiocarbonModel, lin_cfg: LinearMarginalConfig) -> int:
+    _, solar_terms, _, _, _ = _partition_terms_for_cfg(model.production, lin_cfg)
+    return sum(
+        2 * int(jnp.asarray(s.omegas, dtype=jnp.float64).reshape(-1).size)
+        for s in solar_terms
+    )
+
+
+def _nuts_cond_draw_one(
+    u_one: jax.Array,
+    key_one: jax.Array,
+    fast_lk_spec: FastLogLikeSpec,
+    lin_cfg: LinearMarginalConfig,
+    t_fine_arr: jax.Array | None,
+    hemisphere: Literal["north", "south"] | None,
+) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]:
+    model = fast_lk_spec.base_model
+    dataset = fast_lk_spec.dataset
+    n_series = dataset.n_series
+    n_off = _offset_column_count(lin_cfg, n_series)
+    n_solar = _solar_coeff_count(model, lin_cfg)
+    m_one = fast_lk_spec.parameter_space.constrain(u_one, model)
+    lp = linear_posterior(
+        m_one,
+        dataset,
+        lin_cfg,
+        rng_key=key_one,
+        n_draws=1,
+        t_fine=t_fine_arr,
+        hemisphere=hemisphere,
+        sigma_jitter=fast_lk_spec.sigma_jitter_arr,
+    )
+    k_tot = lp.coeff_mean.shape[0]
+    w_draw = lp.coeff_draws[0] if (lp.coeff_draws is not None and k_tot > 0) else lp.coeff_mean
+    g_draw, l_draw = _unpack_offset_coeffs(w_draw, lin_cfg, n_series)
+    if n_solar > 0:
+        s_draw = (
+            w_draw[n_off : n_off + n_solar]
+            if k_tot >= n_off + n_solar
+            else jnp.zeros((n_solar,), dtype=jnp.float64)
+        )
+    else:
+        s_draw = None
+    qf_d = lp.q_fine_draws[0] if lp.q_fine_draws is not None else None
+    df_d = lp.d14c_fine_draws[0] if lp.d14c_fine_draws is not None else None
+    return g_draw, l_draw, s_draw, qf_d, df_d
+
+
 @eqx.filter_jit
 def _nuts_cond_draw_batch_jit(
     u_flat: jax.Array,
     draw_keys: jax.Array,
-    model: RadiocarbonModel,
-    dataset: Dataset,
-    parameter_space: ParameterSpace,
+    fast_lk_spec: FastLogLikeSpec,
     lin_cfg: LinearMarginalConfig,
     t_fine_arr: jax.Array | None,
-    sigma_jitter_arr: jax.Array | None,
-    n_solar: int = 0,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None, jax.Array | None]:
-    n_series = dataset.n_series
-    n_off = _offset_column_count(lin_cfg, n_series)
-
-    def _cond_draw_one(
-        u_one: jax.Array, key_one: jax.Array
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None, jax.Array | None]:
-        m_one = parameter_space.constrain(u_one, model)
-        lp = linear_posterior(
-            m_one,
-            dataset,
-            lin_cfg,
-            rng_key=key_one,
-            n_draws=1,
-            t_fine=t_fine_arr,
-            sigma_jitter=sigma_jitter_arr,
-        )
-        k_tot = lp.coeff_mean.shape[0]
-        if lp.coeff_draws is not None and k_tot > 0:
-            w_draw = lp.coeff_draws[0]
-        else:
-            w_draw = lp.coeff_mean
-
-        g_draw, l_draw = _unpack_offset_coeffs(w_draw, lin_cfg, n_series)
-
-        if n_solar > 0:
-            s_draw = (
-                w_draw[n_off : n_off + n_solar]
-                if k_tot >= n_off + n_solar
-                else jnp.zeros((n_solar,), dtype=jnp.float64)
-            )
-        else:
-            s_draw = None
-
-        qf_d = lp.q_fine_draws[0] if lp.q_fine_draws is not None else None
-        df_d = lp.d14c_fine_draws[0] if lp.d14c_fine_draws is not None else None
-        return g_draw, l_draw, s_draw, qf_d, df_d
-
+    hemisphere: Literal["north", "south"] | None,
+) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]:
     return jax.lax.map(
-        lambda pair: _cond_draw_one(pair[0], pair[1]),
+        lambda pair: _nuts_cond_draw_one(
+            pair[0], pair[1], fast_lk_spec, lin_cfg, t_fine_arr, hemisphere
+        ),
         (u_flat, draw_keys),
         batch_size=16,
     )
@@ -236,20 +224,23 @@ def _nuts_cond_draw_batch_jit(
 # ---------------------------------------------------------------------------
 
 
-def _make_numpyro_model(
-    base_model: RadiocarbonModel,
-    dataset: Dataset,
-    parameter_space: ParameterSpace,
-    cfg: LinearMarginalConfig,
-    sigma_jitter: ArrayLike | None,
-) -> Any:
+_NUTS_EXTRA_FIELDS = (
+    "potential_energy",
+    "energy",
+    "diverging",
+    "num_steps",
+    "accept_prob",
+    "mean_accept_prob",
+    "adapt_state.step_size",
+)
+
+
+def _make_numpyro_model(fast_lk_spec: FastLogLikeSpec) -> Any:
     """Return a non-centred NumPyro model function over ``z ~ N(0, I_d)``."""
+    parameter_space = fast_lk_spec.parameter_space
     d = parameter_space.n_params
     prior_means = parameter_space.prior_means
     prior_sds = parameter_space.prior_sds
-    fast_lk_fn = _make_fast_unconstrained_loglike(
-        base_model, dataset, parameter_space, cfg, sigma_jitter
-    )
 
     def numpyro_model() -> None:
         z = numpyro.sample(
@@ -260,13 +251,119 @@ def _make_numpyro_model(
             ),
         )
         u_vec = prior_means + prior_sds * z
-        log_lk = fast_lk_fn(u_vec)
-        numpyro.factor("log_likelihood", log_lk)
+        numpyro.factor("log_likelihood", fast_lk_spec(u_vec))
 
     return numpyro_model
 
 
-def sample_nuts(  # shape-exempt(carbon): public NUTS sampler adding Laplace mass-matrix warm-start keyword options
+def _resolve_nuts_center_and_cov(
+    fast_lk_spec: FastLogLikeSpec,
+    rng_key: jax.Array,
+    init_map: bool,
+    init_u: ArrayLike | None,
+    init_cov_u: ArrayLike | None,
+) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
+    """Resolve non-centred warm-start ``z_center`` and ``u``-space Laplace covariance.
+
+    Any failure while computing the optional Laplace covariance emits a
+    ``RuntimeWarning`` and falls back to ``cov_u=None`` (identity mass matrix)
+    across ``init_u``, ``init_map``, and initial-point warm-start branches.
+    """
+    model, dataset = fast_lk_spec.base_model, fast_lk_spec.dataset
+    pspace, cfg, sigma_jitter = (
+        fast_lk_spec.parameter_space,
+        fast_lk_spec.cfg_eff,
+        fast_lk_spec.sigma_jitter_arr,
+    )
+    d, prior_means, prior_sds = pspace.n_params, pspace.prior_means, pspace.prior_sds
+    can_laplace = d <= 16 and not isinstance(model.solver, ModaxSolver)
+    u_anchor: jax.Array | None = None
+    z_center: jax.Array | None = None
+    cov_u: jax.Array | None = None
+    if init_u is not None:
+        u_in = jnp.asarray(init_u, dtype=jnp.float64).reshape(d)
+        z_cand = (u_in - prior_means) / prior_sds
+        if bool(jnp.all(jnp.isfinite(z_cand))):
+            z_center = z_cand
+            u_anchor = u_in
+        if init_cov_u is not None:
+            cov_u = jnp.asarray(init_cov_u, dtype=jnp.float64).reshape(d, d)
+    elif init_map:
+        rng_key, map_key = jax.random.split(rng_key)
+        try:
+            map_res = fit_map(
+                model, dataset, pspace, cfg, method="BFGS", max_steps=500, tol=1e-5,
+                rng_key=map_key, sigma_jitter=sigma_jitter,
+                compute_laplace=(d <= 16), compute_linear_posterior=False,
+            )
+            z_center = (map_res.u_map - prior_means) / prior_sds
+            cov_u = map_res.laplace_cov if d <= 16 else None
+        except Exception as exc:
+            warnings.warn(
+                f"sample_nuts MAP warm-start fallback to prior initialization: {exc}",
+                RuntimeWarning, stacklevel=3,
+            )
+    else:
+        try:
+            u_curr = pspace.unconstrain(model)
+            z_cand = (u_curr - prior_means) / prior_sds
+            if bool(jnp.all(jnp.isfinite(z_cand))):
+                z_center = z_cand
+                u_anchor = u_curr
+        except Exception as exc:
+            warnings.warn(
+                f"sample_nuts initial-point warm-start fallback: {exc}",
+                RuntimeWarning, stacklevel=3,
+            )
+    if cov_u is None and u_anchor is not None and can_laplace:
+        try:
+            cov_u = _laplace_covariance(
+                u_anchor, model, dataset, pspace, cfg, sigma_jitter, fast_lk_spec=fast_lk_spec
+            )
+        except Exception as exc:
+            warnings.warn(
+                f"sample_nuts Laplace covariance warm-start fallback to identity: {exc}",
+                RuntimeWarning, stacklevel=3,
+            )
+    return z_center, cov_u, rng_key
+
+
+def _precondition_nuts_mass_matrix(
+    cov_u: jax.Array,
+    prior_sds: jax.Array,
+    dense_mass: bool,
+) -> tuple[jax.Array | None, dict[tuple[str, ...], jax.Array] | None]:
+    """Convert ``u``-space Laplace covariance to a regularized ``z``-space inverse mass matrix."""
+    try:
+        inv_sds = 1.0 / prior_sds
+        cov_z = 0.5 * (cov_u + cov_u.T) * (inv_sds[:, None] * inv_sds[None, :])
+        cov_z = jnp.clip(cov_z, -1e4, 1e4)
+        eigvals, eigvecs = jnp.linalg.eigh(cov_z)
+        safe_ev = jnp.clip(eigvals, 1e-6, 10.0)
+        cov_z_reg = (eigvecs * safe_ev[None, :]) @ eigvecs.T
+        cov_z_reg = 0.5 * (cov_z_reg + cov_z_reg.T)
+        if bool(jnp.all(jnp.isfinite(cov_z_reg))):
+            return (
+                jnp.linalg.cholesky(cov_z_reg),
+                {("z",): cov_z_reg if dense_mass else jnp.diag(cov_z_reg)},
+            )
+    except Exception as exc:
+        warnings.warn(
+            f"sample_nuts Laplace mass-matrix fallback to identity: {exc}",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    return None, None
+
+
+def _resolve_chain_method(chain_method: str, num_chains: int) -> str:
+    """Resolve ``"auto"`` to ``"vectorized"`` (several chains) or ``"sequential"`` (one chain)."""
+    if chain_method == "auto":
+        return "vectorized" if num_chains > 1 else "sequential"
+    return chain_method
+
+
+def sample_nuts(  # shape-exempt(carbon): required hemisphere arg (code-shape rule 6, F7); Ben approved 1 Dec 2026 while Carbon waived; U6 will group these params
     model: RadiocarbonModel,
     dataset: Dataset,
     parameter_space: ParameterSpace,
@@ -285,122 +382,43 @@ def sample_nuts(  # shape-exempt(carbon): public NUTS sampler adding Laplace mas
     chain_method: Literal["auto", "vectorized", "sequential", "parallel"] = "auto",
     reconstruct_linear: bool = True,
     t_fine: ArrayLike | None = None,
+    hemisphere: Literal["north", "south"] | None = None,
     rng_key: jax.Array | None = None,
     sigma_jitter: ArrayLike | None = None,
     progress_bar: bool = False,
 ) -> az.InferenceData:
-    """``NumPyro`` NUTS + MCMC sampler warm-started near the MAP estimate."""
-    if cfg is None:
-        cfg = LinearMarginalConfig()
-    if rng_key is None:
-        rng_key = jax.random.PRNGKey(0)
+    """``NumPyro`` NUTS + MCMC sampler warm-started near the MAP estimate.
 
+    ``hemisphere`` (``"north"`` or ``"south"``) is required, with no default, when ``t_fine`` is
+    given and ``reconstruct_linear`` is true: it selects the box of the fine-grid trajectories.
+    """
+    _require_hemisphere_for_t_fine("sample_nuts", t_fine, hemisphere, active=reconstruct_linear)
+    cfg_eff = LinearMarginalConfig() if cfg is None else cfg
+    key = jax.random.PRNGKey(0) if rng_key is None else rng_key
+    fast_lk_spec = _make_fast_unconstrained_loglike(
+        model, dataset, parameter_space, cfg_eff, sigma_jitter
+    )
     d = parameter_space.n_params
-    prior_means = parameter_space.prior_means
-    prior_sds = parameter_space.prior_sds
 
-    # --- Warm-start in non-centred z-space + Laplace mass-matrix preconditioning ---
     init_params = None
     inv_mass_init = None
     if d > 0:
-        z_center: jax.Array | None = None
-        cov_u: jax.Array | None = None
-        if init_u is not None:
-            u_in = jnp.asarray(init_u, dtype=jnp.float64).reshape(d)
-            z_cand = (u_in - prior_means) / prior_sds
-            if bool(jnp.all(jnp.isfinite(z_cand))):
-                z_center = z_cand
-            if init_cov_u is not None:
-                cov_u = jnp.asarray(init_cov_u, dtype=jnp.float64).reshape(d, d)
-            elif d <= 16 and not isinstance(model.solver, ModaxSolver):
-                cov_u = _laplace_covariance(
-                    u_in, model, dataset, parameter_space, cfg, sigma_jitter
-                )
-        elif init_map:
-            rng_key, map_key = jax.random.split(rng_key)
-            try:
-                map_result = fit_map(
-                    model,
-                    dataset,
-                    parameter_space,
-                    cfg,
-                    method="BFGS",
-                    max_steps=500,
-                    tol=1e-5,
-                    rng_key=map_key,
-                    sigma_jitter=sigma_jitter,
-                    compute_laplace=(d <= 16),
-                    compute_linear_posterior=False,
-                )
-                z_center = (map_result.u_map - prior_means) / prior_sds
-                if d <= 16:
-                    cov_u = map_result.laplace_cov
-            except Exception as exc:
-                warnings.warn(
-                    f"sample_nuts MAP warm-start fallback to prior initialization: {exc}",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                z_center = None
-        else:
-            try:
-                u_curr = parameter_space.unconstrain(model)
-                z_cand = (u_curr - prior_means) / prior_sds
-                if bool(jnp.all(jnp.isfinite(z_cand))):
-                    z_center = z_cand
-                    if d <= 16 and not isinstance(model.solver, ModaxSolver):
-                        cov_u = _laplace_covariance(
-                            u_curr, model, dataset, parameter_space, cfg, sigma_jitter
-                        )
-            except Exception as exc:
-                warnings.warn(
-                    f"sample_nuts initial-point warm-start fallback: {exc}",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                z_center = None
-
+        z_center, cov_u, key = _resolve_nuts_center_and_cov(
+            fast_lk_spec, key, init_map, init_u, init_cov_u
+        )
         L_z: jax.Array | None = None
         if cov_u is not None:
-            try:
-                inv_sds = 1.0 / prior_sds
-                cov_z = 0.5 * (cov_u + cov_u.T) * (inv_sds[:, None] * inv_sds[None, :])
-                cov_z = jnp.clip(cov_z, -1e4, 1e4)
-                eigvals, eigvecs = jnp.linalg.eigh(cov_z)
-                safe_ev = jnp.clip(eigvals, 1e-6, 10.0)
-                cov_z_reg = (eigvecs * safe_ev[None, :]) @ eigvecs.T
-                cov_z_reg = 0.5 * (cov_z_reg + cov_z_reg.T)
-                if bool(jnp.all(jnp.isfinite(cov_z_reg))):
-                    L_z = jnp.linalg.cholesky(cov_z_reg)
-                    inv_mass_init = {
-                        ("z",): cov_z_reg if dense_mass else jnp.diag(cov_z_reg)
-                    }
-            except Exception as exc:
-                warnings.warn(
-                    f"sample_nuts Laplace mass-matrix fallback to identity: {exc}",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                inv_mass_init = None
-                L_z = None
-
+            L_z, inv_mass_init = _precondition_nuts_mass_matrix(
+                cov_u, parameter_space.prior_sds, dense_mass
+            )
         if z_center is not None:
-            rng_key, perturb_key = jax.random.split(rng_key)
-            raw_eps = jax.random.normal(
-                perturb_key,
-                shape=(num_chains, d),
-                dtype=jnp.float64,
-            )
+            key, perturb_key = jax.random.split(key)
+            raw_eps = jax.random.normal(perturb_key, shape=(num_chains, d), dtype=jnp.float64)
             step_scale = 0.05 if init_u is not None else 0.15
-            perturb = (
-                step_scale * (raw_eps @ L_z.T) if L_z is not None else 0.05 * raw_eps
-            )
+            perturb = step_scale * (raw_eps @ L_z.T) if L_z is not None else 0.05 * raw_eps
             z_starts = z_center[None, :] + perturb
             init_params = {"z": z_starts[0] if num_chains == 1 else z_starts}
 
-    numpyro_model_fn = _make_numpyro_model(
-        model, dataset, parameter_space, cfg, sigma_jitter
-    )
     nuts_kwargs: dict[str, Any] = {
         "target_accept_prob": target_accept_prob,
         "dense_mass": dense_mass,
@@ -411,43 +429,36 @@ def sample_nuts(  # shape-exempt(carbon): public NUTS sampler adding Laplace mas
     if init_cov_u is not None and inv_mass_init is not None:
         nuts_kwargs["step_size"] = 0.5
         nuts_kwargs["find_heuristic_step_size"] = False
-    nuts_kernel = NUTS(numpyro_model_fn, **nuts_kwargs)
-    eff_chain_method = (
-        ("vectorized" if num_chains > 1 else "sequential")
-        if chain_method == "auto"
-        else chain_method
-    )
+    eff_chain_method = _resolve_chain_method(chain_method, num_chains)
     mcmc = MCMC(
-        nuts_kernel,
+        NUTS(_make_numpyro_model(fast_lk_spec), **nuts_kwargs),
         num_warmup=num_warmup,
         num_samples=num_samples,
         num_chains=num_chains,
         chain_method=eff_chain_method,
         progress_bar=progress_bar,
     )
+    key, run_key = jax.random.split(key)
+    mcmc.run(run_key, init_params=init_params, extra_fields=_NUTS_EXTRA_FIELDS)
 
-    extra_fields = (
-        "potential_energy",
-        "energy",
-        "diverging",
-        "num_steps",
-        "accept_prob",
-        "mean_accept_prob",
-        "adapt_state.step_size",
-    )
-    rng_key, run_key = jax.random.split(rng_key)
-    mcmc.run(run_key, init_params=init_params, extra_fields=extra_fields)
+    idata_groups, u_samples = _build_nuts_idata_groups(mcmc, fast_lk_spec, max_tree_depth)
+    if reconstruct_linear:
+        _reconstruct_nuts_linear_posterior(
+            idata_groups, u_samples, fast_lk_spec, key, t_fine, hemisphere
+        )
+    return az.from_dict(idata_groups)
 
+
+def _build_nuts_idata_groups(
+    mcmc: MCMC,
+    fast_lk_spec: FastLogLikeSpec,
+    max_tree_depth: int,
+) -> tuple[dict[str, Any], jax.Array]:
+    """Assemble ``InferenceData`` groups and ``(C, S, d)`` unconstrained samples from ``mcmc``."""
     extra = mcmc.get_extra_fields(group_by_chain=True)
-    pe_np = np.asarray(extra["potential_energy"])
-    en_np = np.asarray(extra["energy"])
     div_np = np.asarray(extra["diverging"], dtype=bool)
     n_steps_np = np.asarray(extra["num_steps"], dtype=np.int64)
-    acc_np = np.asarray(extra["accept_prob"])
-    step_sz_np = np.asarray(extra["adapt_state.step_size"])
-    tree_depth_np = (
-        np.floor(np.log2(np.maximum(n_steps_np, 1))).astype(np.int64) + 1
-    )
+    tree_depth_np = np.floor(np.log2(np.maximum(n_steps_np, 1))).astype(np.int64) + 1
     max_steps_cap = max((1 << int(max_tree_depth)) - 1, 1)
     max_td_np = (n_steps_np >= max_steps_cap) & (~div_np)
 
@@ -458,7 +469,7 @@ def sample_nuts(  # shape-exempt(carbon): public NUTS sampler adding Laplace mas
             f"{div_np.size} post-warmup draws; consider increasing target_accept_prob "
             "or reparameterizing.",
             RuntimeWarning,
-            stacklevel=2,
+            stacklevel=3,
         )
     n_max_td = int(np.sum(max_td_np))
     if n_max_td > 0:
@@ -466,158 +477,115 @@ def sample_nuts(  # shape-exempt(carbon): public NUTS sampler adding Laplace mas
             f"sample_nuts saturated max_tree_depth={max_tree_depth} on {n_max_td} "
             f"out of {max_td_np.size} post-warmup draws; consider increasing max_tree_depth.",
             RuntimeWarning,
-            stacklevel=2,
+            stacklevel=3,
         )
 
+    parameter_space = fast_lk_spec.parameter_space
     z_samples = mcmc.get_samples(group_by_chain=True)["z"]  # (C, S, d)
-    u_samples = prior_means[None, None, :] + prior_sds[None, None, :] * z_samples
-
-    posterior_dict = _unpack_constrained_samples(parameter_space, u_samples)
-
-    fast_lk_batch_fn = _make_fast_unconstrained_loglike(
-        model, dataset, parameter_space, cfg, sigma_jitter
+    num_chains, num_samples, d = z_samples.shape
+    u_samples = (
+        parameter_space.prior_means[None, None, :]
+        + parameter_space.prior_sds[None, None, :] * z_samples
     )
-    u_flat = u_samples.reshape(-1, d)
-    log_lk_arr = _vmap_fast_lk_jit(fast_lk_batch_fn, u_flat).reshape(
+    posterior_dict = _unpack_constrained_samples(parameter_space, u_samples)
+    log_lk_arr = _vmap_fast_lk_jit(fast_lk_spec, u_samples.reshape(-1, d)).reshape(
         num_chains, num_samples
     )
-
     idata_groups: dict[str, Any] = {
         "posterior": posterior_dict,
         "sample_stats": {
-            "lp": -pe_np,
-            "energy": en_np,
+            "lp": -np.asarray(extra["potential_energy"]),
+            "energy": np.asarray(extra["energy"]),
             "diverging": div_np,
             "n_steps": n_steps_np,
             "tree_depth": tree_depth_np,
             "reached_max_treedepth": max_td_np,
-            "acceptance_rate": acc_np,
-            "step_size": step_sz_np,
+            "acceptance_rate": np.asarray(extra["accept_prob"]),
+            "step_size": np.asarray(extra["adapt_state.step_size"]),
         },
         "log_likelihood": {"obs": np.asarray(log_lk_arr[:, :, None])},
     }
+    return idata_groups, u_samples
 
-    # --- Conditional Gaussian reconstruction of marginalized linear parameters ---
-    if reconstruct_linear:
-        joint_mode = _uses_joint_mode(model, parameter_space, cfg)
-        is_lgf_marg = (
-            not joint_mode
-            and _extract_single_lgf(model.production)[0] is not None
-        )
-        lin_cfg = _offset_only_cfg(cfg) if (joint_mode or is_lgf_marg) else cfg
-        n_off = _offset_column_count(lin_cfg, dataset.n_series)
-        n_series = dataset.n_series
-        _, _solar_terms, _, _, _ = _partition_terms_for_cfg(model.production, lin_cfg)
-        n_solar = sum(
-            2 * int(jnp.asarray(s.omegas, dtype=jnp.float64).reshape(-1).size)
-            for s in _solar_terms
-        )
 
-        if n_off > 0 or n_solar > 0 or t_fine is not None:
-            rng_key, lin_key = jax.random.split(rng_key)
-            draw_keys = jax.random.split(lin_key, u_flat.shape[0])
-            t_fine_arr = (
-                jnp.asarray(t_fine, dtype=jnp.float64).reshape(-1)
-                if t_fine is not None
-                else None
+def _reconstruct_nuts_linear_posterior(
+    idata_groups: dict[str, Any],
+    u_samples: jax.Array,
+    fast_lk_spec: FastLogLikeSpec,
+    rng_key: jax.Array,
+    t_fine: ArrayLike | None,
+    hemisphere: Literal["north", "south"] | None,
+) -> None:
+    """Attach conditional Gaussian draws of marginalized linear parameters to ``idata_groups``."""
+    model = fast_lk_spec.base_model
+    dataset = fast_lk_spec.dataset
+    parameter_space = fast_lk_spec.parameter_space
+    cfg = fast_lk_spec.cfg_eff
+    joint_mode = fast_lk_spec.joint_mode
+    is_lgf_marg = not joint_mode and _extract_single_lgf(model.production)[0] is not None
+    lin_cfg = _offset_only_cfg(cfg) if (joint_mode or is_lgf_marg) else cfg
+    n_series = dataset.n_series
+    n_off = _offset_column_count(lin_cfg, n_series)
+    n_solar = _solar_coeff_count(model, lin_cfg)
+    if n_off == 0 and n_solar == 0 and t_fine is None:
+        return
+
+    num_chains, num_samples, d = u_samples.shape
+    u_flat = u_samples.reshape(-1, d)
+    _, lin_key = jax.random.split(rng_key)
+    draw_keys = jax.random.split(lin_key, u_flat.shape[0])
+    t_fine_arr = (
+        jnp.asarray(t_fine, dtype=jnp.float64).reshape(-1) if t_fine is not None else None
+    )
+    if isinstance(model.solver, ModaxSolver):
+        g_all, l_all, s_all, qf_all, df_all = jax.vmap(
+            lambda u_one, key_one: _nuts_cond_draw_one(
+                u_one, key_one, fast_lk_spec, lin_cfg, t_fine_arr, hemisphere
             )
-            jit_arr = (
-                jnp.asarray(sigma_jitter, dtype=jnp.float64)
-                if sigma_jitter is not None
-                else None
-            )
-            if isinstance(model.solver, ModaxSolver):
-                def _cond_draw_mdx(u_one: jax.Array, key_one: jax.Array) -> Any:
-                    m_one = parameter_space.constrain(u_one, model)
-                    lp = linear_posterior(
-                        m_one,
-                        dataset,
-                        lin_cfg,
-                        rng_key=key_one,
-                        n_draws=1,
-                        t_fine=t_fine_arr,
-                        sigma_jitter=jit_arr,
-                    )
-                    w_draw = (
-                        lp.coeff_draws[0]
-                        if (lp.coeff_draws is not None and lp.coeff_mean.shape[0] > 0)
-                        else lp.coeff_mean
-                    )
-                    g_d, l_d = _unpack_offset_coeffs(w_draw, lin_cfg, n_series)
-                    s_d = (
-                        w_draw[n_off : n_off + n_solar]
-                        if n_solar > 0 and w_draw.shape[0] >= n_off + n_solar
-                        else jnp.zeros((n_solar,), dtype=jnp.float64)
-                    )
-                    return (
-                        g_d,
-                        l_d,
-                        s_d,
-                        lp.q_fine_draws[0] if lp.q_fine_draws is not None else None,
-                        lp.d14c_fine_draws[0] if lp.d14c_fine_draws is not None else None,
-                    )
-                g_all, l_all, s_all, qf_all, df_all = jax.vmap(_cond_draw_mdx)(u_flat, draw_keys)
-            elif (
-                t_fine_arr is None
-                and dataset.n_obs > 0
-                and _marginal_design_is_static(model, parameter_space, lin_cfg)
-            ):
-                sigma_eff = _sigma_with_jitter(dataset.sigma_flat, jit_arr)
-                mu_0, gain_T, L_cov = _jit_static_linear_draw_factors(
-                    model, dataset, lin_cfg, sigma_eff
-                )
-                resids_all = _vmap_fast_resid_jit(fast_lk_batch_fn, u_flat)
-                n_draws_tot = u_flat.shape[0]
-                k_tot = mu_0.shape[0]
-                if k_tot > 0:
-                    coeff_means = mu_0[None, :] + resids_all @ gain_T
-                    z_lin = jax.random.normal(
-                        lin_key, (n_draws_tot, k_tot), dtype=jnp.float64
-                    )
-                    w_draws = coeff_means + z_lin @ L_cov.T
-                else:
-                    w_draws = jnp.zeros((n_draws_tot, 0), dtype=jnp.float64)
+        )(u_flat, draw_keys)
+    elif (
+        t_fine_arr is None
+        and dataset.n_obs > 0
+        and _marginal_design_is_static(model, parameter_space, lin_cfg)
+    ):
+        sigma_eff = _sigma_with_jitter(dataset.sigma_flat, fast_lk_spec.sigma_jitter_arr)
+        mu_0, gain_T, L_cov = _jit_static_linear_draw_factors(
+            model, dataset, lin_cfg, sigma_eff
+        )
+        resids_all = _vmap_fast_resid_jit(fast_lk_spec, u_flat)
+        n_draws_tot, k_tot = u_flat.shape[0], mu_0.shape[0]
+        if k_tot > 0:
+            z_lin = jax.random.normal(lin_key, (n_draws_tot, k_tot), dtype=jnp.float64)
+            w_draws = (mu_0[None, :] + resids_all @ gain_T) + z_lin @ L_cov.T
+        else:
+            w_draws = jnp.zeros((n_draws_tot, 0), dtype=jnp.float64)
+        g_all, l_all = _unpack_offset_coeffs(w_draws, lin_cfg, n_series)
+        s_all = (
+            w_draws[:, n_off : n_off + n_solar]
+            if n_solar > 0 and k_tot >= n_off + n_solar
+            else jnp.zeros((n_draws_tot, n_solar), dtype=jnp.float64)
+        )
+        qf_all, df_all = None, None
+    else:
+        g_all, l_all, s_all, qf_all, df_all = _nuts_cond_draw_batch_jit(
+            u_flat, draw_keys, fast_lk_spec, lin_cfg, t_fine_arr, hemisphere
+        )
 
-                g_all, l_all = _unpack_offset_coeffs(w_draws, lin_cfg, n_series)
-                if n_solar > 0 and k_tot >= n_off + n_solar:
-                    s_all = w_draws[:, n_off : n_off + n_solar]
-                else:
-                    s_all = jnp.zeros((n_draws_tot, n_solar), dtype=jnp.float64)
-                qf_all, df_all = None, None
-            else:
-                g_all, l_all, s_all, qf_all, df_all = _nuts_cond_draw_batch_jit(
-                    u_flat,
-                    draw_keys,
-                    model,
-                    dataset,
-                    parameter_space,
-                    lin_cfg,
-                    t_fine_arr,
-                    jit_arr,
-                    n_solar=n_solar,
-                )
-            if n_off > 0:
-                posterior_dict["offset_global"] = np.asarray(
-                    g_all.reshape(num_chains, num_samples)
-                )
-                posterior_dict["offset_lab"] = np.asarray(
-                    l_all.reshape(num_chains, num_samples, n_series)
-                )
-            if n_solar > 0 and s_all is not None:
-                posterior_dict["solar_coeffs"] = np.asarray(
-                    s_all.reshape(num_chains, num_samples, n_solar)
-                )
-            if t_fine is not None and qf_all is not None and df_all is not None:
-                idata_groups["posterior_predictive"] = {
-                    "q_fine": np.asarray(
-                        qf_all.reshape(num_chains, num_samples, -1)
-                    ),
-                    "d14c_fine": np.asarray(
-                        df_all.reshape(num_chains, num_samples, -1)
-                    ),
-                }
-
-    return az.from_dict(idata_groups)
+    posterior_dict = idata_groups["posterior"]
+    if n_off > 0:
+        posterior_dict["offset_global"] = np.asarray(g_all.reshape(num_chains, num_samples))
+        posterior_dict["offset_lab"] = np.asarray(
+            l_all.reshape(num_chains, num_samples, n_series)
+        )
+    if n_solar > 0 and s_all is not None:
+        posterior_dict["solar_coeffs"] = np.asarray(
+            s_all.reshape(num_chains, num_samples, n_solar)
+        )
+    if t_fine is not None and qf_all is not None and df_all is not None:
+        idata_groups["posterior_predictive"] = {
+            "q_fine": np.asarray(qf_all.reshape(num_chains, num_samples, -1)),
+            "d14c_fine": np.asarray(df_all.reshape(num_chains, num_samples, -1)),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -668,7 +636,9 @@ def fit_svi(
         rng_key = jax.random.PRNGKey(1)
 
     numpyro_model_fn = _make_numpyro_model(
-        model, dataset, parameter_space, cfg, sigma_jitter
+        _make_fast_unconstrained_loglike(
+            model, dataset, parameter_space, cfg, sigma_jitter
+        )
     )
     if guide == "mvn":
         guide_fn = autoguide.AutoMultivariateNormal(numpyro_model_fn)
@@ -783,11 +753,11 @@ def _smc_mutate_particles_jit(
     chol_cov: jax.Array,
     beta_val: jax.Array,
     fast_lk_spec: FastLogLikeSpec,
-    parameter_space: ParameterSpace,
     num_mcmc_steps_eff: int,
-    rwm_scale: float,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    n_part = parts_in.shape[0]
+    n_part, d = parts_in.shape
+    parameter_space = fast_lk_spec.parameter_space
+    rwm_scale = float(2.38 / math.sqrt(max(d, 1)))
 
     def _one_mh_step(carry: Any, step_key: jax.Array) -> tuple[Any, jax.Array]:
         p_curr, lp_c, lk_c = carry
@@ -809,6 +779,89 @@ def _smc_mutate_particles_jit(
         _one_mh_step, (parts_in, lp_in, lk_in), step_keys
     )
     return p_out, lp_out, lk_out, jnp.mean(step_accs)
+
+
+class _SMCInitState(NamedTuple):
+    """Initialized SMC particle ensemble and pre-calibrated likelihood curvature."""
+
+    particles: jax.Array
+    curr_lp: jax.Array
+    current_log_lks: jax.Array
+    h_lik_fixed: jax.Array | None
+    smc_key: jax.Array
+
+
+class _SMCLoopResult(NamedTuple):
+    """Terminal ensemble, evidence estimates, and diagnostics from SMC tempering."""
+
+    particles: jax.Array
+    weights: jax.Array
+    log_evidence: jax.Array
+    log_evidence_err: jax.Array
+    betas: list[float]
+    ess_list: list[float]
+    root_ess: float
+    mean_accept_prob: float
+    smc_key: jax.Array
+
+
+def _init_smc_tempering_state(
+    fast_lk_spec: FastLogLikeSpec,
+    n_part: int,
+    proposal_mode: str,
+    num_mcmc_steps: int,
+    rng_key: jax.Array,
+) -> _SMCInitState:
+    """Pre-calibrate fixed likelihood curvature and draw exact-prior SMC particles."""
+    model = fast_lk_spec.base_model
+    dataset = fast_lk_spec.dataset
+    pspace = fast_lk_spec.parameter_space
+    cfg = fast_lk_spec.cfg_eff
+    sigma_jitter = fast_lk_spec.sigma_jitter_arr
+    d = pspace.n_params
+    prior_means = pspace.prior_means
+    prior_sds = pspace.prior_sds
+    prec_prior_diag = 1.0 / jnp.square(prior_sds)
+
+    # Pre-estimate likelihood curvature independently of the SMC particle ensemble
+    # so the mutation kernel satisfies Lee & Whiteley's non-interacting Markov assumption.
+    h_lik_fixed: jax.Array | None = None
+    if (
+        proposal_mode == "laplace_tempered"
+        and num_mcmc_steps > 0
+        and d <= 16
+        and not isinstance(model.solver, ModaxSolver)
+    ):
+        rng_key, pre_key = jax.random.split(rng_key)
+        try:
+            pre_map = fit_map(
+                model, dataset, pspace, cfg, method="BFGS", max_steps=300, tol=1e-5,
+                rng_key=pre_key, sigma_jitter=sigma_jitter,
+                compute_laplace=True, compute_linear_posterior=False,
+            )
+            cov_map = 0.5 * (pre_map.laplace_cov + pre_map.laplace_cov.T)
+            h_diff = jnp.linalg.inv(cov_map) - jnp.diag(prec_prior_diag)
+            h_diff = 0.5 * (h_diff + h_diff.T)
+            ev_d, evec_d = jnp.linalg.eigh(h_diff)
+            cand_h = (evec_d * jnp.maximum(ev_d, 0.0)[None, :]) @ evec_d.T
+            if bool(jnp.all(jnp.isfinite(cand_h))):
+                h_lik_fixed = 0.5 * (cand_h + cand_h.T)
+        except Exception as exc:
+            warnings.warn(
+                f"sample_smc Laplace pre-calibration fallback to prior proposal scale: {exc}",
+                RuntimeWarning, stacklevel=3,
+            )
+
+    _, init_key, smc_key = jax.random.split(rng_key, 3)
+    z_init = jax.random.normal(init_key, shape=(n_part, d), dtype=jnp.float64)
+    particles = prior_means[None, :] + prior_sds[None, :] * z_init
+    return _SMCInitState(
+        particles=particles,
+        curr_lp=_vmap_log_prior_jit(pspace, particles),
+        current_log_lks=_vmap_fast_lk_jit(fast_lk_spec, particles),
+        h_lik_fixed=h_lik_fixed,
+        smc_key=smc_key,
+    )
 
 
 def sample_smc(
@@ -838,23 +891,20 @@ def sample_smc(
             "proposal_mode must be 'laplace_tempered', 'prior', or 'ensemble'; "
             f"got {proposal_mode!r}."
         )
-    if cfg is None:
-        cfg = LinearMarginalConfig()
-    if rng_key is None:
-        rng_key = jax.random.PRNGKey(2)
-
+    cfg_eff = LinearMarginalConfig() if cfg is None else cfg
+    key = jax.random.PRNGKey(2) if rng_key is None else rng_key
     d = parameter_space.n_params
     n_part = int(num_particles)
     if n_part < 2:
         raise ValueError(f"num_particles must be >= 2; got {n_part}.")
 
     if d == 0:
-        lk0 = _eval_single_loglike(model, dataset, cfg, sigma_jitter)
-        empty_p = jnp.zeros((n_part, 0), dtype=jnp.float64)
-        unif_w = jnp.ones((n_part,), dtype=jnp.float64) / n_part
+        lk0 = _eval_model_log_likelihood(
+            model, dataset, cfg_eff, sigma_jitter, parameter_space
+        )
         return SMCResult(
-            particles=empty_p,
-            weights=unif_w,
+            particles=jnp.zeros((n_part, 0), dtype=jnp.float64),
+            weights=jnp.ones((n_part,), dtype=jnp.float64) / n_part,
             idata=az.from_dict({"posterior": {"_dummy": np.zeros((1, n_part))}}),
             log_evidence=lk0,
             log_evidence_err=jnp.asarray(0.0, dtype=jnp.float64),
@@ -864,62 +914,143 @@ def sample_smc(
             mean_accept_prob=jnp.asarray(1.0, dtype=jnp.float64),
         )
 
-    prior_means = parameter_space.prior_means
-    prior_sds = parameter_space.prior_sds
-    prec_prior_diag = 1.0 / jnp.square(prior_sds)
-
-    # Pre-estimate likelihood curvature independently of the SMC particle ensemble
-    # so the mutation kernel satisfies Lee & Whiteley's non-interacting Markov assumption.
-    H_lik_fixed: jax.Array | None = None
-    if (
-        proposal_mode == "laplace_tempered"
-        and int(num_mcmc_steps) > 0
-        and d <= 16
-        and not isinstance(model.solver, ModaxSolver)
-    ):
-        rng_key, pre_key = jax.random.split(rng_key)
-        try:
-            pre_map = fit_map(
-                model,
-                dataset,
-                parameter_space,
-                cfg,
-                method="BFGS",
-                max_steps=300,
-                tol=1e-5,
-                rng_key=pre_key,
-                sigma_jitter=sigma_jitter,
-                compute_laplace=True,
-                compute_linear_posterior=False,
-            )
-            cov_map = 0.5 * (pre_map.laplace_cov + pre_map.laplace_cov.T)
-            H_post = jnp.linalg.inv(cov_map)
-            H_diff = H_post - jnp.diag(prec_prior_diag)
-            H_diff = 0.5 * (H_diff + H_diff.T)
-            ev_d, evec_d = jnp.linalg.eigh(H_diff)
-            cand_h = (evec_d * jnp.maximum(ev_d, 0.0)[None, :]) @ evec_d.T
-            if bool(jnp.all(jnp.isfinite(cand_h))):
-                H_lik_fixed = 0.5 * (cand_h + cand_h.T)
-        except Exception as exc:
-            warnings.warn(
-                f"sample_smc Laplace pre-calibration fallback to prior proposal scale: {exc}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-
     fast_lk_smc_fn = _make_fast_unconstrained_loglike(
-        model, dataset, parameter_space, cfg, sigma_jitter
+        model, dataset, parameter_space, cfg_eff, sigma_jitter
     )
-    rwm_scale = float(2.38 / math.sqrt(max(d, 1)))
-    num_mcmc_steps_eff = max(int(num_mcmc_steps), 1)
+    n_mcmc = int(num_mcmc_steps)
+    init_state = _init_smc_tempering_state(
+        fast_lk_smc_fn, n_part, proposal_mode, n_mcmc, key
+    )
+    loop_res = _run_smc_tempering_loop(
+        init_state,
+        fast_lk_smc_fn,
+        target_ess=target_ess,
+        num_mcmc_steps=n_mcmc,
+        proposal_mode=proposal_mode,
+        progress_bar=progress_bar,
+    )
 
-    # --- Initialize particles directly from the exact prior ---
-    rng_key, init_key, smc_key = jax.random.split(rng_key, 3)
-    z_init = jax.random.normal(init_key, shape=(n_part, d), dtype=jnp.float64)
-    particles = prior_means[None, :] + prior_sds[None, :] * z_init
-    curr_lp = _vmap_log_prior_jit(parameter_space, particles)
-    current_log_lks = _vmap_fast_lk_jit(fast_lk_smc_fn, particles)
+    # Low-variance systematic resampling only for equally weighted idata draws;
+    # SMCResult.particles and SMCResult.weights preserve full terminal diversity.
+    if float(jnp.max(loop_res.weights) - jnp.min(loop_res.weights)) > 1e-12:
+        _, sys_key = jax.random.split(loop_res.smc_key)
+        idata_particles = loop_res.particles[
+            bj_resample.systematic(sys_key, loop_res.weights, n_part)
+        ]
+    else:
+        idata_particles = loop_res.particles
 
+    posterior_dict = _unpack_constrained_samples(
+        parameter_space, idata_particles[None, :, :]
+    )
+    return SMCResult(
+        particles=loop_res.particles,
+        weights=loop_res.weights,
+        idata=az.from_dict({"posterior": posterior_dict}),
+        log_evidence=loop_res.log_evidence,
+        log_evidence_err=loop_res.log_evidence_err,
+        tempering_betas=jnp.asarray(loop_res.betas, dtype=jnp.float64),
+        ess_history=jnp.asarray(loop_res.ess_list, dtype=jnp.float64),
+        root_ess=jnp.asarray(loop_res.root_ess, dtype=jnp.float64),
+        mean_accept_prob=jnp.asarray(loop_res.mean_accept_prob, dtype=jnp.float64),
+    )
+
+
+def _select_next_smc_beta(
+    beta: float,
+    lk_np: np.ndarray,
+    target_ess_count: float,
+) -> float:
+    """Bisect ``beta_new in (beta, 1]`` so incremental ESS matches ``target_ess_count``."""
+    def _ess_at_beta(b_cand: float) -> float:
+        lw = (b_cand - beta) * lk_np
+        w = np.exp(lw - float(np.max(lw)))
+        w = w / np.sum(w)
+        return float(1.0 / np.sum(w * w))
+
+    if _ess_at_beta(1.0) >= target_ess_count:
+        return 1.0
+    lo, hi = beta, 1.0
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        if _ess_at_beta(mid) >= target_ess_count:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo < 1e-7:
+            break
+    return min(max(lo, beta + 1e-6), 1.0)
+
+
+def _lee_whiteley_log_evidence_var(
+    eve: jax.Array,
+    w_norm: jax.Array,
+    n_steps: int,
+    step_rel_vars: list[float],
+) -> tuple[float, float]:
+    """Compute Lee & Whiteley (2018) single-run ``Var(ln Z_hat)`` and root-ancestor ESS."""
+    # Single-run ancestor-genealogy estimator (Lee & Whiteley 2018): under multinomial
+    # resampling and non-interacting Markov rejuvenation, distinct time-0 root ancestors
+    # remain conditionally independent. Summing terminal normalized weights by root index
+    # `eve` gives lineage masses B_r; `(N/(N-1))^T * (1 - sum_r B_r^2)` unbiasedly estimates
+    # `Z^2 / E[Z_hat^2] = 1 / (1 + RelVar(Z_hat))`, so `-ln(lw_ratio)` estimates Var(ln Z_hat)
+    # from a single SMC run without independent repeats.
+    n_part = int(w_norm.shape[0])
+    lineage_masses = jnp.zeros((n_part,), dtype=jnp.float64).at[eve].add(w_norm)
+    sum_lin2 = float(jnp.sum(jnp.square(lineage_masses)))
+    root_ess_val = 1.0 / max(sum_lin2, 1e-30)
+    lw_ratio = ((n_part / max(n_part - 1, 1)) ** n_steps) * (1.0 - sum_lin2)
+    indep_var = float(sum(step_rel_vars))
+    if lw_ratio >= 1.0:
+        # Upward finite-sample fluctuation when lineages remain fully diverse
+        return max(indep_var, 1e-12), root_ess_val
+    lw_var = max(-math.log(max(lw_ratio, 1.0 / n_part)), 0.5 * indep_var)
+    if lw_ratio <= 0.05:
+        warnings.warn(
+            f"sample_smc detected severe root-ancestor depletion "
+            f"(lw_ratio={lw_ratio:.4g}, root_ess={root_ess_val:.2f}/{n_part}); "
+            "increase num_particles or num_mcmc_steps.",
+            RuntimeWarning,
+            stacklevel=4,
+        )
+    return lw_var, root_ess_val
+
+
+def _smc_proposal_chol(
+    particles: jax.Array,
+    beta_new: float,
+    proposal_mode: str,
+    h_lik_fixed: jax.Array | None,
+    prior_sds: jax.Array,
+) -> jax.Array:
+    """Return Cholesky factor of the RWM proposal covariance at inverse temperature ``beta_new``."""
+    n_part = particles.shape[0]
+    if proposal_mode == "ensemble":
+        unif_w = jnp.ones((n_part,), dtype=jnp.float64) / n_part
+        cov = _trace_regularized_covariance(particles, unif_w)
+    elif h_lik_fixed is not None:
+        prec_b = jnp.diag(1.0 / jnp.square(prior_sds)) + float(beta_new) * h_lik_fixed
+        ev_b, evec_b = jnp.linalg.eigh(0.5 * (prec_b + prec_b.T))
+        cov = (evec_b * (1.0 / jnp.maximum(ev_b, 1e-12))[None, :]) @ evec_b.T
+        cov = 0.5 * (cov + cov.T)
+    else:
+        cov = jnp.diag(jnp.square(prior_sds))
+    return _safe_psd_root(cov)
+
+
+def _run_smc_tempering_loop(
+    init_state: _SMCInitState,
+    fast_lk_spec: FastLogLikeSpec,
+    *,
+    target_ess: float,
+    num_mcmc_steps: int,
+    proposal_mode: str,
+    progress_bar: bool,
+) -> _SMCLoopResult:
+    """Run adaptive ESS tempering bridges with multinomial resampling and MH rejuvenation."""
+    particles, curr_lp, current_log_lks, h_lik_fixed, smc_key = init_state
+    prior_sds = fast_lk_spec.parameter_space.prior_sds
+    n_part = particles.shape[0]
     beta = 0.0
     log_z = jnp.asarray(0.0, dtype=jnp.float64)
     betas: list[float] = [0.0]
@@ -927,168 +1058,71 @@ def sample_smc(
     step_rel_vars: list[float] = []
     acc_rates: list[float] = []
     eve = jnp.arange(n_part, dtype=jnp.int32)
-    lw_var_final: float | None = None
-    root_ess_val: float = float(n_part)
-    n_steps_total = 0
-    unif_weights = jnp.ones((n_part,), dtype=jnp.float64) / n_part
-    final_weights = unif_weights
 
     try:
         from tqdm.auto import tqdm
 
-        pbar = tqdm(desc="SMC tempering", disable=not progress_bar)
+        pbar_cm: Any = tqdm(desc="SMC tempering", disable=not progress_bar)
     except ImportError:
-        pbar = None
+        pbar_cm = nullcontext(None)
 
-    target_ess_count = float(target_ess) * n_part
-
-    while beta < 1.0:
-        n_steps_total += 1
-        lk_np = np.asarray(current_log_lks, dtype=np.float64)
-
-        def _ess_at_beta(b_cand: float) -> float:
-            lw = (b_cand - beta) * lk_np
-            lw = lw - float(np.max(lw))
-            w = np.exp(lw)
-            w = w / np.sum(w)
-            return float(1.0 / np.sum(w * w))
-
-        if _ess_at_beta(1.0) >= target_ess_count:
-            beta_new = 1.0
-        else:
-            lo, hi = beta, 1.0
-            for _ in range(50):
-                mid = 0.5 * (lo + hi)
-                if _ess_at_beta(mid) >= target_ess_count:
-                    lo = mid
-                else:
-                    hi = mid
-                if hi - lo < 1e-7:
-                    break
-            beta_new = min(max(lo, beta + 1e-6), 1.0)
-
-        log_inc = (beta_new - beta) * current_log_lks
-        log_w_lse = jax.scipy.special.logsumexp(log_inc)
-        w_norm = jnp.exp(log_inc - log_w_lse)
-        ess_now = float(1.0 / jnp.sum(jnp.square(w_norm)))
-        ess_list.append(ess_now)
-
-        # Incremental evidence update: (1/N) sum_i exp((beta_new - beta) * log_lk_i)
-        log_z = log_z + (log_w_lse - math.log(n_part))
-
-        # Per-bridge relative variance increment + Lee & Whiteley (2018) root-lineage estimator
-        sum_w2 = float(jnp.sum(jnp.square(w_norm)))
-        step_rel_vars.append(max(n_part * sum_w2 - 1.0, 0.0) / max(n_part - 1, 1))
-
-        if beta_new >= 1.0:
-            lineage_masses = (
-                jnp.zeros((n_part,), dtype=jnp.float64).at[eve].add(w_norm)
-            )
-            sum_lin2 = float(jnp.sum(jnp.square(lineage_masses)))
-            root_ess_val = 1.0 / max(sum_lin2, 1e-30)
-            lw_ratio = ((n_part / max(n_part - 1, 1)) ** n_steps_total) * (
-                1.0 - sum_lin2
-            )
-            indep_var = float(sum(step_rel_vars))
-            if lw_ratio >= 1.0:
-                # Upward finite-sample fluctuation when lineages remain fully diverse
-                lw_var_final = max(indep_var, 1e-12)
-            else:
-                lw_var_final = max(
-                    -math.log(max(lw_ratio, 1.0 / n_part)),
-                    0.5 * indep_var,
-                )
-                if lw_ratio <= 0.05:
-                    warnings.warn(
-                        f"sample_smc detected severe root-ancestor depletion "
-                        f"(lw_ratio={lw_ratio:.4g}, root_ess={root_ess_val:.2f}/{n_part}); "
-                        "increase num_particles or num_mcmc_steps.",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-            final_weights = w_norm
-            beta = 1.0
-            betas.append(1.0)
+    with pbar_cm as pbar:
+        while True:
+            lk_np = np.asarray(current_log_lks, dtype=np.float64)
+            beta_new = _select_next_smc_beta(beta, lk_np, float(target_ess) * n_part)
+            log_inc = (beta_new - beta) * current_log_lks
+            log_w_lse = jax.scipy.special.logsumexp(log_inc)
+            w_norm = jnp.exp(log_inc - log_w_lse)
+            sum_w2 = float(jnp.sum(jnp.square(w_norm)))
+            ess_now = 1.0 / sum_w2
+            ess_list.append(ess_now)
+            log_z = log_z + (log_w_lse - math.log(n_part))
+            step_rel_vars.append(max(n_part * sum_w2 - 1.0, 0.0) / max(n_part - 1, 1))
+            betas.append(float(min(beta_new, 1.0)))
             if pbar is not None:
                 pbar.update(1)
-                pbar.set_postfix(beta=f"{beta:.3f}", ESS=f"{ess_now:.0f}")
-            break
+                pbar.set_postfix(beta=f"{betas[-1]:.3f}", ESS=f"{ess_now:.0f}")
 
-        # Multinomial resampling on intermediate bridges (mandatory for unbiased Lee-Whiteley estimator)
-        smc_key, resample_key, mut_key = jax.random.split(smc_key, 3)
-        indices = bj_resample.multinomial(resample_key, w_norm, n_part)
-        particles = particles[indices]
-        curr_lp = curr_lp[indices]
-        current_log_lks = current_log_lks[indices]
-        eve = eve[indices]
+            if beta_new >= 1.0:
+                lw_var, root_ess_val = _lee_whiteley_log_evidence_var(
+                    eve, w_norm, len(ess_list), step_rel_vars
+                )
+                mean_acc = float(np.mean(acc_rates)) if acc_rates else (1.0 if num_mcmc_steps > 0 else 0.0)
+                return _SMCLoopResult(
+                    particles=particles,
+                    weights=w_norm,
+                    log_evidence=log_z,
+                    log_evidence_err=jnp.asarray(math.sqrt(max(lw_var, 0.0)), dtype=jnp.float64),
+                    betas=betas,
+                    ess_list=ess_list,
+                    root_ess=root_ess_val,
+                    mean_accept_prob=mean_acc,
+                    smc_key=smc_key,
+                )
 
-        if int(num_mcmc_steps) > 0:
-            if proposal_mode == "ensemble":
-                cov = _trace_regularized_covariance(particles, unif_weights)
-            elif H_lik_fixed is not None:
-                prec_b = jnp.diag(prec_prior_diag) + float(beta_new) * H_lik_fixed
-                ev_b, evec_b = jnp.linalg.eigh(0.5 * (prec_b + prec_b.T))
-                cov = (evec_b * (1.0 / jnp.maximum(ev_b, 1e-12))[None, :]) @ evec_b.T
-                cov = 0.5 * (cov + cov.T)
-            else:
-                cov = jnp.diag(jnp.square(prior_sds))
-            L_cov = _safe_psd_root(cov)
-            particles, curr_lp, current_log_lks, stage_acc = _smc_mutate_particles_jit(
-                mut_key,
-                particles,
-                curr_lp,
-                curr_lp * 0.0 + current_log_lks,
-                L_cov,
-                jnp.asarray(beta_new, dtype=jnp.float64),
-                fast_lk_smc_fn,
-                parameter_space,
-                num_mcmc_steps_eff,
-                rwm_scale,
-            )
-            acc_rates.append(float(stage_acc))
-
-        beta = beta_new
-        betas.append(float(beta))
-        if pbar is not None:
-            pbar.update(1)
-            pbar.set_postfix(beta=f"{beta:.3f}", ESS=f"{ess_now:.0f}")
-
-    if pbar is not None:
-        pbar.close()
-
-    var_lnz = lw_var_final if lw_var_final is not None else float(sum(step_rel_vars))
-    log_evidence_err = jnp.asarray(math.sqrt(max(var_lnz, 0.0)), dtype=jnp.float64)
-
-    # Low-variance systematic resampling only for equally weighted idata draws;
-    # SMCResult.particles and SMCResult.weights preserve full terminal diversity.
-    if float(jnp.max(final_weights) - jnp.min(final_weights)) > 1e-12:
-        smc_key, sys_key = jax.random.split(smc_key)
-        idata_idx = bj_resample.systematic(sys_key, final_weights, n_part)
-        idata_particles = particles[idata_idx]
-    else:
-        idata_particles = particles
-
-    posterior_dict = _unpack_constrained_samples(
-        parameter_space, idata_particles[None, :, :]
-    )
-    idata = az.from_dict({"posterior": posterior_dict})
-
-    if acc_rates:
-        mean_acc_val = float(np.mean(acc_rates))
-    else:
-        mean_acc_val = 1.0 if int(num_mcmc_steps) > 0 else 0.0
-
-    return SMCResult(
-        particles=particles,
-        weights=final_weights,
-        idata=idata,
-        log_evidence=log_z,
-        log_evidence_err=log_evidence_err,
-        tempering_betas=jnp.asarray(betas, dtype=jnp.float64),
-        ess_history=jnp.asarray(ess_list, dtype=jnp.float64),
-        root_ess=jnp.asarray(root_ess_val, dtype=jnp.float64),
-        mean_accept_prob=jnp.asarray(mean_acc_val, dtype=jnp.float64),
-    )
+            # Multinomial resampling on intermediate bridges (mandatory for unbiased Lee-Whiteley)
+            smc_key, resample_key, mut_key = jax.random.split(smc_key, 3)
+            indices = bj_resample.multinomial(resample_key, w_norm, n_part)
+            particles = particles[indices]
+            curr_lp = curr_lp[indices]
+            current_log_lks = current_log_lks[indices]
+            eve = eve[indices]
+            if num_mcmc_steps > 0:
+                l_cov = _smc_proposal_chol(
+                    particles, beta_new, proposal_mode, h_lik_fixed, prior_sds
+                )
+                particles, curr_lp, current_log_lks, stage_acc = _smc_mutate_particles_jit(
+                    mut_key,
+                    particles,
+                    curr_lp,
+                    current_log_lks,
+                    l_cov,
+                    jnp.asarray(beta_new, dtype=jnp.float64),
+                    fast_lk_spec,
+                    max(num_mcmc_steps, 1),
+                )
+                acc_rates.append(float(stage_acc))
+            beta = beta_new
 
 
 # ---------------------------------------------------------------------------
@@ -1418,6 +1452,10 @@ def reweight_exact_marginal(
         log_w_eval, center_for_spread=False
     )
     log_w_2d = log_w_eval.reshape(n_c_out, n_d_out)
+    # Fit a generalized Pareto distribution to the upper tail of exp(ln L_exact - ln L_tan):
+    # if the tangent-linear surrogate is narrower than the exact target, the right tail of
+    # the importance ratios decays as w^{-(1 + 1/k)} with infinite variance for k > 0.5 and
+    # unreliable PSIS-stabilized importance estimates once k > 0.7 (Vehtari et al. 2024).
     pareto_k = _compute_psis_pareto_k(log_w_2d)
     _warn_if_high_pareto_k(pareto_k, "reweight_exact_marginal", n_eval=int(eval_idx.shape[0]))
     idata_out = _attach_log_weight_is(idata_sel, log_w_2d)
@@ -1440,7 +1478,6 @@ def reweight_exact_marginal(
 
 def _run_subspace_stage2_sampler(
     sampler: str,
-    model: RadiocarbonModel,
     dataset: Dataset,
     parameter_space: ParameterSpace,
     cfg_tan: LinearMarginalConfig,
@@ -1448,7 +1485,7 @@ def _run_subspace_stage2_sampler(
     samp_key: jax.Array,
     sigma_jitter: ArrayLike | None,
     skw: dict[str, Any],
-) -> tuple[az.InferenceData, dict[str, Any], jax.Array | None, jax.Array | None]:  # shape-exempt(carbon): internal Stage-2 dispatch forwarding model/dataset/config/MAP state
+) -> tuple[az.InferenceData, dict[str, Any], jax.Array | None, jax.Array | None]:
     """Run Stage-2 NUTS, SMC, or Laplace sampling under the MAP-centred tangent operator."""
     extra_diag: dict[str, Any] = {}
     if sampler == "nuts":
@@ -1457,7 +1494,7 @@ def _run_subspace_stage2_sampler(
         for k_ignore in ("init_map", "init_u", "init_cov_u"):
             skw.pop(k_ignore, None)
         idata = sample_nuts(
-            model,
+            map_result.model,
             dataset,
             parameter_space,
             cfg_tan,
@@ -1473,7 +1510,7 @@ def _run_subspace_stage2_sampler(
         return idata, extra_diag, None, None
     if sampler == "smc":
         smc_res = sample_smc(
-            model,
+            map_result.model,
             dataset,
             parameter_space,
             cfg_tan,
@@ -1504,7 +1541,6 @@ def _run_subspace_stage2_sampler(
 
 
 def _reweight_laplace_draws(
-    idata: az.InferenceData,
     laplace_u_draws: jax.Array,
     laplace_log_q: jax.Array,
     model: RadiocarbonModel,
@@ -1514,11 +1550,14 @@ def _reweight_laplace_draws(
     *,
     is_max_draws: int | None = None,
     sigma_jitter: ArrayLike | None = None,
-) -> tuple[az.InferenceData, dict[str, Any]]:  # shape-exempt(carbon): internal Stage-3 Laplace IS evaluator matching reweight_exact_marginal
+) -> tuple[az.InferenceData, dict[str, Any]]:
     """Compute exact IS weights and PSIS Pareto-``k`` for Gaussian Laplace draws."""
     n_c_lap, n_d_lap, d_lap = laplace_u_draws.shape
+    idata_raw = az.from_dict(
+        {"posterior": _unpack_constrained_samples(parameter_space, laplace_u_draws)}
+    )
     idata_sel, eval_idx, n_c_out, n_d_out = _thin_idata_for_is(
-        idata, n_c_lap, n_d_lap, is_max_draws
+        idata_raw, n_c_lap, n_d_lap, is_max_draws
     )
     u_eval = laplace_u_draws.reshape(-1, d_lap)[eval_idx]
     log_q_eval = laplace_log_q.reshape(-1)[eval_idx]
@@ -1618,7 +1657,16 @@ def _reweight_smc_particles(
     }
 
 
-def fit_subspace_cbm_gp(  # shape-exempt(carbon): public two-stage sampler accepting **sampler_kwargs passthrough
+def _is_subspace_cbm(cbm: CarbonBoxModel) -> bool:
+    """Return True for ``SubspaceCBM`` or a ``CarbonBoxModel`` carrying a subspace chart."""
+    return isinstance(cbm, SubspaceCBM) or (
+        isinstance(cbm, CarbonBoxModel)
+        and bool(getattr(cbm, "is_subspace", False))
+        and hasattr(cbm, "alpha")
+    )
+
+
+def fit_subspace_cbm_gp(
     model: RadiocarbonModel,
     dataset: Dataset,
     parameter_space: ParameterSpace,
@@ -1645,10 +1693,10 @@ def fit_subspace_cbm_gp(  # shape-exempt(carbon): public two-stage sampler accep
     ``ln L_exact(u_s) - ln L_tan(u_s)`` for ``sampler`` in ``{"nuts", "smc"}`` and
     ``ln L_exact(u_s) + ln p(u_s) - ln N(u_s | u_map, Sigma_spd)`` for ``sampler="laplace"``.
     """
-    if not isinstance(model.cbm, SubspaceCBM):
+    if not _is_subspace_cbm(model.cbm):
         raise TypeError(
-            "fit_subspace_cbm_gp requires model.cbm to be a SubspaceCBM; "
-            f"got {type(model.cbm).__name__}."
+            "fit_subspace_cbm_gp requires a subspace CarbonBoxModel "
+            f"(SubspaceCBM or cbm.to_subspace(...)); got {type(model.cbm).__name__}."
         )
     if sampler not in ("nuts", "smc", "laplace"):
         raise ValueError(
@@ -1698,7 +1746,6 @@ def fit_subspace_cbm_gp(  # shape-exempt(carbon): public two-stage sampler accep
             RuntimeWarning,
             stacklevel=2,
         )
-    assert isinstance(map_result.model.cbm, SubspaceCBM)
     lin_op = build_linearized_dct_operator(
         map_result.model.cbm,
         dataset,
@@ -1726,7 +1773,7 @@ def fit_subspace_cbm_gp(  # shape-exempt(carbon): public two-stage sampler accep
     }
 
     idata, stage2_diag, lap_u, lap_lq = _run_subspace_stage2_sampler(
-        sampler, model, dataset, parameter_space, cfg_tan, map_result, samp_key, sigma_jitter, skw
+        sampler, dataset, parameter_space, cfg_tan, map_result, samp_key, sigma_jitter, skw
     )
     diagnostics.update(stage2_diag)
 
@@ -1734,7 +1781,6 @@ def fit_subspace_cbm_gp(  # shape-exempt(carbon): public two-stage sampler accep
         if sampler == "laplace":
             assert lap_u is not None and lap_lq is not None
             idata, is_diag = _reweight_laplace_draws(
-                idata,
                 lap_u,
                 lap_lq,
                 model,

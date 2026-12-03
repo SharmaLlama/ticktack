@@ -1,7 +1,7 @@
 """Composable ``zodiax`` cosmic-ray ``14C`` production models for ``ticktack 2.0``.
 
-Follows the named-component ``zodiax.Base`` pattern of ``virgil.models.System`` so
-parameter string-path addressing (e.g. ``model.get("production.spike.t_start")`` and
+Uses named-component ``zodiax.Base`` PyTrees so parameter string-path addressing
+(e.g. ``model.get("production.spike.t_start")`` and
 ``model.set("production.spike.t_start", 774.6)``) works natively alongside ``+``
 algebraic composition and linear-vs-nonlinear term partitioning.
 """
@@ -11,7 +11,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import textwrap
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 import equinox as eqx
 import jax
@@ -264,7 +264,7 @@ class ProductionSum(ProductionTerm):
         """Named components as an ordered ``{name: term}`` dictionary."""
         return dict(zip(self.names, self.parts))
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> ProductionTerm:
         try:
             names = object.__getattribute__(self, "names")
             parts = object.__getattribute__(self, "parts")
@@ -630,6 +630,8 @@ class MiyakeSpike(ProductionTerm):
         *,
         t_start_sd: float,
         duration_bounds: tuple[float, float] = (0.05, 2.0),
+        # Default 1.2 <= sqrt(2) keeps the logit-normal density unimodal on
+        # [lo, hi], avoiding U-shaped pile-up near the interval boundaries.
         duration_logit_sd: float = 1.2,
         fluence_sigma_log: float = 0.5,
         skewness_sd: float | None = None,
@@ -863,7 +865,7 @@ class GPProduction(ProductionTerm):
     are supplied, ``delta_q(t)`` evaluates the explicit realization.
     """
 
-    kernel: Any
+    kernel: tk.Kernel
     coefficients: jax.Array | None
     n_modes: int = eqx.field(static=True)
     pad_years: float = eqx.field(static=True)
@@ -871,7 +873,7 @@ class GPProduction(ProductionTerm):
 
     def __init__(
         self,
-        kernel: Any,
+        kernel: tk.Kernel,
         *,
         n_modes: int = 96,
         pad_years: float = 15.0,
@@ -934,7 +936,7 @@ class LogGPProduction(ProductionTerm):
     hyperparameters ``sigma_f``, preventing upward amplitude drift.
     """
 
-    kernel: Any
+    kernel: tk.Kernel
     coefficients: jax.Array
     domain: tuple[float, float] = eqx.field(static=True)
     n_modes: int = eqx.field(static=True)
@@ -942,7 +944,7 @@ class LogGPProduction(ProductionTerm):
 
     def __init__(
         self,
-        kernel: Any,
+        kernel: tk.Kernel,
         coefficients: ArrayLike,
         *,
         domain: tuple[float, float],

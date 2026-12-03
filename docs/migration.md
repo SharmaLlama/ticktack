@@ -16,7 +16,7 @@ Beyond dramatic speedups – eliminating the 2000-year numerical burn-in on ever
 | Non-parametric $Q(t)$ inversion | `sf.dc14_fine` control-point splines / `emcee` over annual knots | `tt.GPProduction` + `tt.linear_posterior` (closed-form Wiener filter) or `tt.GaussianField` / `tt.LogGaussianField` (`ticktack.fields`, `ito_corrected=True` by default) |
 | Load a single CSV series | `SingleFitter(cbm, cbm_model="Brehm21"); sf.load_data("file.csv")` | `tt.TreeRingSeries.from_csv("file.csv", hemisphere="north", calendar="astronomical_ce", growth_season="april-september")` or `tt.load_bundled_series(key)` |
 | Load a multi-series event | `MultiFitter` list of `SingleFitter` objects | `tt.Dataset.from_csvs(...)` or `tt.load_bundled_event("775CE")` |
-| Forward $\Delta^{14}\text{C}$ simulation | `cbm.run_burn_in(...)` + `cbm.run_production(...)` | `model = tt.RadiocarbonModel(cbm, production); model.predict_d14c(dataset)` or `model.predict_fine(t_grid)` |
+| Forward $\Delta^{14}\text{C}$ simulation | `cbm.run_burn_in(...)` + `cbm.run_production(...)` | `model = tt.RadiocarbonModel(cbm, production); model.predict_d14c(dataset)` or `model.predict_fine(t_grid, hemisphere="north")` (`hemisphere` is required: `"north"` or `"south"`) |
 | Baseline / lab offset handling | Clamped to first 4 rings `np.mean(d14c[:4])` | Analytical Gaussian marginalization via `tt.LinearMarginalConfig(offset_mode="hierarchical")` |
 | Point optimization (MAP) | `scipy.optimize.minimize` finite-difference Nelder–Mead / Powell | `res = tt.fit_map(model, dataset, param_space, cfg, method="BFGS", map_space="constrained")` (exact `jax.grad`; fitted PyTree on `res.model`) |
 | Posterior MCMC sampling | Gradient-free `sf.MarkovChainSampler` (`emcee`) | `tt.sample_nuts(model, dataset, param_space, cfg)` (`NumPyro` NUTS, returns `arviz.InferenceData`) |
@@ -84,6 +84,8 @@ In `ticktack 1.x`, the bundled `Miyake17.hd5` 4-box model ([Miyake et al. 2017](
 
 In `ticktack 2.0`, `tt.load_preset("Miyake17")` automatically divides out the erroneous `14.003242 / 12` factor and calibrates an open thermocline export sink $s_{\text{MS}} > 0$ on the Marine surface box (`miyake17_closure="open_ocean_sink"`) so steady-state tropospheric $R_{\text{ref}}$ matches `Guttler15`.
 
+> **Source of the sink: to be cited.** The marine-surface sink and the removal of the `14.003242 / 12` factor are the intended `2.0` behaviour (settled by the maintainers), but the literature source that fixes the sink is not yet recorded here (decision D13 is open). Until it is, treat the sink size as a calibration to `Guttler15`'s $R_{\text{ref}}$, not as a published value. `legacy_v1_units=True` removes both changes and reproduces `1.x` exactly.
+
 ### 2. Inter-Hemispheric $\Delta^{14}\text{C}$ Normalization (`4.38‰` Gradient)
 
 `ticktack 1.x` computed $\Delta^{14}\text{C}_c(t) = 1000\,(y_c(t) / y_{c,\text{ss}} - 1)$ per box, forcing both Northern and Southern Hemisphere tropospheres to $0\text{‰}$ in steady state and erasing `Brehm21`'s physical $4.38\text{‰}$ NH–SH Southern Ocean upwelling offset. `ticktack 2.0` normalizes all reservoirs against a single global mass-weighted tropospheric $R_{\text{ref}}$; see [Physical & Calendar Conventions](conventions.md).
@@ -123,3 +125,22 @@ model_v1_units = tt.RadiocarbonModel(
 ```
 
 If you also use `astropy.units` in legacy analysis scripts, install the optional extra `pip install "ticktack[legacy]"`.
+
+---
+
+## 4. How Far `2.0` Differs from `1.1.0`, Measured
+
+`tests/v1_reference/` compares `2.0` with `ticktack 1.1.0` (tag `v1.1.0`, commit `b03477d`) on all four bundled presets. `tests/v1_reference/generate.py` rebuilds the `1.1.0` reference arrays from the tag; the tests then check the following.
+
+**With `legacy_v1_units=True`, `2.0` reproduces `1.1.0`.** Flux matrices, ODE matrices, production vectors and steady states agree to $10^{-12}$. Responses to a one-year impulse and to a step in production agree with SciPy DOP853 integrating the `1.1.0` matrices to $10^{-9}$‰. Against `1.1.0`'s own integrator they agree to $5\times10^{-3}$‰, which is the accuracy of `1.1.0`: its adaptive Dopri5 is off the exact answer by up to $1.9\times10^{-3}$‰ on an impulse response (Guttler15).
+
+**With the `2.0` defaults, the differences are these.** Impulse here means $+1$ atom cm$^{-2}$ s$^{-1}$ for one year on a steady $1.76$; the number is the ratio of the largest annual-window response of the troposphere, `2.0` default over `2.0` legacy, with the same solver.
+
+| Preset | Default / legacy | Cause |
+| :--- | :--- | :--- |
+| `Guttler15`, `Brehm21`, `Buntgen18` | $0.996$ (0.4% smaller) | Half-life $5700\to5730$ yr lowers the decay constant by 0.52%; the CODATA production conversion changes it by 0.12%. |
+| `Miyake17` | about $12.8\times$ larger | Marine-surface sink added and fluxes divided by $14.003242/12$ (section 2.1). The sixth annual window of the same response is $13.3\times$ larger. |
+
+The `Miyake17` factor depends on the window and the signal, so quote it with its definition. With `legacy_v1_units=True` the ratio is exactly 1.
+
+**$\Delta^{14}\text{C}$ normalisation, hemispheric presets.** `2.0` divides by the global tropospheric $R_{\text{ref}}$, `1.x` by the reported box's own steady-state content. For one-troposphere presets these are the same. For `Brehm21` and `Buntgen18` the `2.0` response of the northern troposphere is larger by $0.22\%$ and $0.32\%$ respectively. This is not changed by `legacy_v1_units=True`, so the tests rescale `1.1.0`'s output by it before comparing.

@@ -30,7 +30,8 @@ from __future__ import annotations
 
 import functools
 import math
-from typing import Any, Literal, NamedTuple
+from collections.abc import Callable
+from typing import Any, Literal, NamedTuple, Self, TypeVar
 
 import equinox as eqx
 import jax
@@ -71,7 +72,7 @@ from .linear import (
     project_causal_gp,
     solin_sarkka_basis,
 )
-from .model import RadiocarbonModel
+from .model import RadiocarbonModel, _require_hemisphere_for_t_fine
 from .production import (
     GPProduction,
     HarmonicSolar,
@@ -123,7 +124,8 @@ _LMCFG_SET_FIELDS = frozenset(
         "whiten_method", "dct_operator",
     }
 )
-_ZDX_BINARY_OPS: dict[str, Any] = {
+_T = TypeVar("_T")
+_ZDX_BINARY_OPS: dict[str, Callable[[Any, Any], Any]] = {
     "add": lambda a, b: a + b,
     "multiply": lambda a, b: a * b,
     "divide": lambda a, b: a / b,
@@ -141,14 +143,14 @@ _ZDX_BINARY_OPS: dict[str, Any] = {
 }
 
 
-def _validate_choice(val: Any, allowed: tuple[str, ...], name: str, owner: str) -> str:
+def _validate_choice(val: object, allowed: tuple[str, ...], name: str, owner: str) -> str:
     if val not in allowed:
         raise ValueError(f"{owner}: {name} must be one of {allowed}; got {val!r}.")
     return str(val)
 
 
 def _check_lmcfg_sd(
-    val: Any, name: str, *, allow_zero: bool = False, allow_inf: bool = False
+    val: ArrayLike | None, name: str, *, allow_zero: bool = False, allow_inf: bool = False
 ) -> float:
     if val is None and allow_inf:
         return math.inf
@@ -186,7 +188,7 @@ class _ValidatedZodiaxBase(zdx.Base):
 
     def _apply_zdx_op(
         self, method: str, parameters: Any, values: Any, updates: dict[str, Any]
-    ) -> Any:
+    ) -> Self:
         p_norm, v_norm = _zdx_base._normalise_mutation_inputs(
             parameters, values, updates=updates, method_name=method, require_values=True
         )
@@ -199,22 +201,22 @@ class _ValidatedZodiaxBase(zdx.Base):
             acc[key] = op(cur, val)
         return self.set(acc)
 
-    def add(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
+    def add(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Self:
         return self._apply_zdx_op("add", parameters, values, updates)
 
-    def multiply(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
+    def multiply(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Self:
         return self._apply_zdx_op("multiply", parameters, values, updates)
 
-    def divide(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
+    def divide(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Self:
         return self._apply_zdx_op("divide", parameters, values, updates)
 
-    def power(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
+    def power(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Self:
         return self._apply_zdx_op("power", parameters, values, updates)
 
-    def min(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
+    def min(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Self:
         return self._apply_zdx_op("min", parameters, values, updates)
 
-    def max(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Any:
+    def max(self, parameters: Any = None, values: Any = None, /, **updates: Any) -> Self:
         return self._apply_zdx_op("max", parameters, values, updates)
 
 
@@ -278,6 +280,12 @@ def _sigmoid_logit_xp(theta: ArrayLike, low: float, high: float, xp: Any) -> Any
     )
 
 
+# Custom JVP on _sigmoid_unconstrain / _sigmoid_constrain avoids 0/0 NaNs from
+# differentiating through piecewise clip/where branches at interval tails. When
+# exp_scale > 0, rescaling endpoints by 2^-exp_scale can flush subnormal gaps to 0
+# on aarch64 XLA backends (FTZ), so gaps below _FTZ_SAFE_GAP (= 2^54 * DBL_MIN,
+# keeping any subnormal flush error below 0.5 ulp) cross over to unscaled endpoint
+# differences before taking logarithms or reciprocals.
 @functools.partial(jax.custom_jvp, nondiff_argnums=(1, 2))
 def _sigmoid_unconstrain(t_arr: jax.Array, low: float, high: float) -> jax.Array:
     return _sigmoid_logit_xp(t_arr, low, high, jnp)
@@ -807,9 +815,9 @@ class ParameterSpace(zdx.Base):
     def apply_unconstrained(
         self,
         u_vec: ArrayLike,
-        fn: Any,
+        fn: Callable[[RadiocarbonModel], _T],
         base_model: RadiocarbonModel | None = None,
-    ) -> Any:
+    ) -> _T:
         """Evaluate ``fn(constrained_model)`` from unconstrained vector ``u_vec``."""
         return fn(self.constrain(u_vec, base_model))
 
@@ -1056,43 +1064,6 @@ def _build_base_production(
     return ProductionSum({f"t{i}": term for i, term in enumerate(unmarginalized)})
 
 
-def _concat_padded_windows(
-    dataset: Dataset,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Concatenate ``(sub_t_starts, sub_t_ends, sub_weights)`` across all series with zero-weight padding."""
-    m_max = max(int(s.sub_t_starts.shape[1]) for s in dataset.series)
-    ts_parts: list[jax.Array] = []
-    te_parts: list[jax.Array] = []
-    w_parts: list[jax.Array] = []
-
-    for s in dataset.series:
-        n_s, m_s = s.sub_t_starts.shape
-        w_s = jnp.broadcast_to(
-            jnp.asarray(s.seasonal_weights.weights, dtype=jnp.float64),
-            (n_s, m_s),
-        )
-        if m_s < m_max:
-            pad_k = m_max - m_s
-            ts_pad = jnp.repeat(s.sub_t_starts[:, -1:], pad_k, axis=1)
-            te_pad = jnp.repeat(s.sub_t_ends[:, -1:], pad_k, axis=1)
-            w_pad = jnp.zeros((n_s, pad_k), dtype=jnp.float64)
-            ts_s = jnp.concatenate([s.sub_t_starts, ts_pad], axis=1)
-            te_s = jnp.concatenate([s.sub_t_ends, te_pad], axis=1)
-            w_s = jnp.concatenate([w_s, w_pad], axis=1)
-        else:
-            ts_s = s.sub_t_starts
-            te_s = s.sub_t_ends
-        ts_parts.append(ts_s)
-        te_parts.append(te_s)
-        w_parts.append(w_s)
-
-    return (
-        jnp.concatenate(ts_parts, axis=0),
-        jnp.concatenate(te_parts, axis=0),
-        jnp.concatenate(w_parts, axis=0),
-    )
-
-
 def _gp_anchor_state_map(
     A: jax.Array,
     b_eff: jax.Array,
@@ -1233,7 +1204,7 @@ def _build_marginal_design_with_projections(
     )
 
     if (solar_terms or trend_terms or gp_terms) and n_tot > 0:
-        all_ts, all_te, all_w = _concat_padded_windows(dataset)
+        all_ts, all_te, all_w = dataset.padded_subwindows()
         all_obs_scale = 1000.0 / (y_trop * m_rel[box_indices_flat])
     else:
         all_ts = all_te = all_w = all_obs_scale = jnp.zeros((0,), dtype=jnp.float64)
@@ -1288,7 +1259,7 @@ def _build_marginal_design_with_projections(
                     unit_trend,
                     series.sub_t_starts,
                     series.sub_t_ends,
-                    sub_weights=series.seasonal_weights.weights,
+                    sub_weights=series.sub_weights,
                     q_std=model.q_std,
                     alpha_unit=model.alpha_unit,
                 )
@@ -1429,6 +1400,23 @@ def _uses_joint_mode(
     return _has_loggp(model.production)
 
 
+def _eval_model_log_likelihood(
+    model_eval: RadiocarbonModel,
+    dataset: Dataset,
+    cfg: LinearMarginalConfig,
+    sigma_jitter: ArrayLike | None,
+    parameter_space: ParameterSpace | None = None,
+) -> jax.Array:
+    """Dispatch a model evaluation to joint or marginal log-likelihood."""
+    if _uses_joint_mode(model_eval, parameter_space, cfg):
+        return joint_log_likelihood(
+            model_eval, dataset, cfg=cfg, sigma_jitter=sigma_jitter
+        )
+    return marginal_log_likelihood(
+        model_eval, dataset, cfg, sigma_jitter=sigma_jitter
+    )
+
+
 def _marginal_design_is_static(
     base_model: RadiocarbonModel,
     parameter_space: ParameterSpace,
@@ -1562,6 +1550,12 @@ class _StaticLogLikeCache(NamedTuple):
 class FastLogLikeSpec(eqx.Module):
     """PyTree-callable unconstrained log-likelihood for module-level ``@eqx.filter_jit`` caching."""
 
+    # Separates static vs dynamic CBM/design modes:
+    # - Static (static_cache is not None): neither CBM rates nor marginalized GP/field
+    #   hyperparameters vary in parameter_space, so Woodbury/QR whitening factors and the
+    #   ExactLinearSolver modal eigendecomposition are pre-factored once and reused per call.
+    # - Dynamic (static_cache is None): sampled CBM or GP parameters alter the linear design
+    #   or A-matrix eigensystem at every u_vec, so __call__ dispatches to the full likelihood.
     base_model: RadiocarbonModel
     dataset: Dataset
     parameter_space: ParameterSpace
@@ -1582,7 +1576,7 @@ class FastLogLikeSpec(eqx.Module):
         cbm_obs: _StaticCBMObs,
     ) -> jax.Array:
         assert isinstance(m_eval.solver, ExactLinearSolver)
-        all_ts, all_te, all_w = _concat_padded_windows(self.dataset)
+        all_ts, all_te, all_w = self.dataset.padded_subwindows()
         dy = m_eval.solver.solve_delta_binned(
             m_eval.cbm,
             prod,
@@ -2134,7 +2128,7 @@ def _linear_posterior_impl(
     rng_key: jax.Array | None,
     n_draws: int,
     t_fine_arr: jax.Array | None,
-    hemisphere: Literal["north", "south"],
+    hemisphere: Literal["north", "south"] | None,
     box: int | None,
     sigma_jitter_arr: jax.Array | None,
 ) -> LinearPosteriorResult:
@@ -2473,11 +2467,16 @@ def linear_posterior(
     rng_key: jax.Array | None = None,
     n_draws: int = 0,
     t_fine: ArrayLike | None = None,
-    hemisphere: Literal["north", "south"] = "north",
+    hemisphere: Literal["north", "south"] | None = None,
     box: int | None = None,
     sigma_jitter: ArrayLike | None = None,
 ) -> LinearPosteriorResult:
-    """Closed-form Gaussian posterior over all marginalized linear parameters and trajectories."""
+    """Closed-form Gaussian posterior over all marginalized linear parameters and trajectories.
+
+    ``hemisphere`` (``"north"`` or ``"south"``) is required, with no default, whenever ``t_fine`` is
+    given and ``box`` is ``None``: it selects the tropospheric box of the fine-grid trajectories.
+    """
+    _require_hemisphere_for_t_fine("linear_posterior", t_fine, hemisphere, box=box)
     cfg_eff = LinearMarginalConfig() if cfg is None else cfg
     n_draws_int = int(n_draws)
     if n_draws_int > 0 and rng_key is None:

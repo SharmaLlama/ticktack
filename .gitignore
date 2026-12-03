@@ -7,3 +7,4 @@ notebooks/.ipynb_checkpoints/01_Injection_Recovery_ControlPoints-checkpoint.ipyn
 docs/notebooks/.ipynb_checkpoints/02_Fitting-checkpoint.ipynb
 build
 dist
+*.egg-info/
