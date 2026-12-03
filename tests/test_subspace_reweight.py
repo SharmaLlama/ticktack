@@ -57,6 +57,18 @@ def test_resample_helper_follows_weights() -> None:
     assert set(idx) <= {3, 12}
     assert idx.count(3) > idx.count(12)
 
+    # The resampled mean matches the weighted mean of the proposal (direction check).
+    rng2 = np.random.default_rng(1)
+    big = az.from_dict({"posterior": {"x": rng2.normal(size=(1, 4000))}})
+    wb = np.exp(2.0 * np.asarray(big.posterior["x"]).reshape(-1))
+    wb /= wb.sum()
+    out3 = samp._resample_idata_by_weights(big, wb, jax.random.PRNGKey(3))
+    target = float(np.sum(wb * np.asarray(big.posterior["x"]).reshape(-1)))
+    assert abs(float(np.mean(np.asarray(out3.posterior["x"]))) - target) < 0.15
+
+    with pytest.raises(ValueError, match="not finite and positive"):
+        samp._resample_idata_by_weights(idata, np.full(20, np.nan), jax.random.PRNGKey(4))
+
 
 def test_fit_returns_reweighted_posterior() -> None:
     """The returned idata is the weight-resampled proposal; the proposal is kept in diagnostics."""

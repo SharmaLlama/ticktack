@@ -1493,7 +1493,10 @@ def _resample_idata_by_weights(
     if w.shape[0] != n_c * n_d:
         raise ValueError(f"weights has {w.shape[0]} entries; idata has {n_c * n_d} draws.")
     if not np.all(np.isfinite(w)) or float(np.sum(w)) <= 0.0:
-        raise ValueError("importance weights are not finite and positive; cannot resample.")
+        raise ValueError(
+            "importance weights are not finite and positive (the exact and tangent "
+            "likelihoods may be non-finite at every draw); cannot resample."
+        )
     seed = int(np.asarray(jax.random.randint(key, (), 0, 2**31 - 1)))
     rng = np.random.default_rng(seed)
     idx = rng.choice(w.shape[0], size=w.shape[0], replace=True, p=w / np.sum(w))
@@ -1744,6 +1747,14 @@ def fit_subspace_cbm_gp(
     The unweighted proposal is kept in ``diagnostics["idata_proposal"]`` and the normalized
     weights in ``diagnostics["weights_is"]``.
 
+    Notes: the returned ``log_weight_is`` is ``ln`` of the *normalized* weight of the source
+    draw (the raw ``ln L_exact - ln L_tan`` is ``diagnostics["log_weight_is"]``).  Only the
+    posterior and these two ``sample_stats`` are returned; sampler diagnostics (divergences,
+    energy) stay in ``diagnostics["idata_proposal"]``.  Resampling is with replacement within
+    the (possibly thinned, see ``is_max_draws``) draws, so duplicates occur and ESS and
+    R-hat computed on the returned draws are optimistic; use ``kish_ess`` for the effective
+    sample size.  A NaN Pareto-``k`` (too few draws to estimate it) warns but does not raise.
+
     Raises
     ------
     ValueError
@@ -1885,7 +1896,8 @@ def fit_subspace_cbm_gp(
                 msg + " Proceeding because allow_high_pareto_k=True.", UserWarning, stacklevel=2
             )
         diagnostics["idata_proposal"] = idata
-        idata = _resample_idata_by_weights(idata, is_diag["weights_is"], samp_key)
+        resample_key = jax.random.fold_in(samp_key, 1)  # independent of the Stage-2 draws
+        idata = _resample_idata_by_weights(idata, is_diag["weights_is"], resample_key)
         diagnostics.update(is_diag)
         eff_ratio = float(is_diag.get("is_ess_ratio", is_diag["kish_ess_ratio"]))
         if math.isfinite(eff_ratio) and eff_ratio < 0.85:
