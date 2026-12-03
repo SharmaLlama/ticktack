@@ -1476,6 +1476,48 @@ def reweight_exact_marginal(
     return idata_out, diagnostics
 
 
+def _resample_idata_by_weights(
+    idata: az.InferenceData,
+    weights: np.ndarray,
+    key: jax.Array,
+) -> az.InferenceData:
+    """Resample the posterior draws with replacement in proportion to ``weights``.
+
+    Returns an equally weighted ``idata`` with the same ``(chain, draw)`` shape as the input.
+    ``sample_stats`` carries ``log_weight_is`` and ``resample_index`` of the source draws.
+    """
+    post = idata.posterior
+    post_ds = post.to_dataset() if hasattr(post, "to_dataset") else post
+    n_c, n_d = int(post_ds.sizes["chain"]), int(post_ds.sizes["draw"])
+    w = np.asarray(weights, dtype=np.float64).reshape(-1)
+    if w.shape[0] != n_c * n_d:
+        raise ValueError(f"weights has {w.shape[0]} entries; idata has {n_c * n_d} draws.")
+    if not np.all(np.isfinite(w)) or float(np.sum(w)) <= 0.0:
+        raise ValueError("importance weights are not finite and positive; cannot resample.")
+    seed = int(np.asarray(jax.random.randint(key, (), 0, 2**31 - 1)))
+    rng = np.random.default_rng(seed)
+    idx = rng.choice(w.shape[0], size=w.shape[0], replace=True, p=w / np.sum(w))
+    resampled = {
+        name: np.asarray(da.values).reshape((n_c * n_d,) + da.shape[2:])[idx].reshape(da.shape)
+        for name, da in post_ds.data_vars.items()
+    }
+    out = az.from_dict({"posterior": resampled})
+    log_w = np.log(np.maximum(w, 1e-300))[idx].reshape(n_c, n_d)
+    out = _attach_log_weight_is(out, log_w)
+    ss_obj = out.sample_stats
+    ds_ss = ss_obj.to_dataset() if hasattr(ss_obj, "to_dataset") else ss_obj
+    ds_ss = ds_ss.assign(
+        resample_index=xr.DataArray(
+            idx.reshape(n_c, n_d), dims=("chain", "draw"), coords=ds_ss["log_weight_is"].coords
+        )
+    )
+    if hasattr(xr, "DataTree") and isinstance(out, xr.DataTree):
+        out["sample_stats"] = xr.DataTree(ds_ss)
+    else:
+        out.sample_stats = ds_ss
+    return out
+
+
 def _run_subspace_stage2_sampler(
     sampler: str,
     dataset: Dataset,
@@ -1674,6 +1716,7 @@ def fit_subspace_cbm_gp(
     *,
     sampler: Literal["nuts", "smc", "laplace"] = "nuts",
     reweight_exact: bool = True,
+    allow_high_pareto_k: bool = False,
     is_max_draws: int | None = None,
     rng_key: jax.Array | None = None,
     sigma_jitter: ArrayLike | None = None,
@@ -1692,6 +1735,22 @@ def fit_subspace_cbm_gp(
     Stage 3 (when ``reweight_exact=True``) applies exact importance reweighting:
     ``ln L_exact(u_s) - ln L_tan(u_s)`` for ``sampler`` in ``{"nuts", "smc"}`` and
     ``ln L_exact(u_s) + ln p(u_s) - ln N(u_s | u_map, Sigma_spd)`` for ``sampler="laplace"``.
+
+    With ``reweight_exact=True`` the returned ``idata`` is the *reweighted* posterior: the
+    (possibly thinned) proposal draws are resampled with replacement in proportion to the
+    importance weights, so plain means, quantiles and ArviZ summaries target the exact
+    posterior.  ``sample_stats["log_weight_is"]`` and ``["resample_index"]`` record, for each
+    returned draw, the log weight and the flat index of the proposal draw it was copied from.
+    The unweighted proposal is kept in ``diagnostics["idata_proposal"]`` and the normalized
+    weights in ``diagnostics["weights_is"]``.
+
+    Raises
+    ------
+    ValueError
+        If the PSIS Pareto-``k`` diagnostic of the importance weights exceeds 0.7, because
+        the reweighted posterior is then unreliable.  Pass ``allow_high_pareto_k=True`` to
+        proceed anyway; a ``UserWarning`` is then emitted and the result should not be
+        trusted without further checks.
     """
     if not _is_subspace_cbm(model.cbm):
         raise TypeError(
@@ -1813,6 +1872,20 @@ def fit_subspace_cbm_gp(
                 is_max_draws=is_max_draws,
                 sigma_jitter=sigma_jitter,
             )
+        pareto_k = float(is_diag["pareto_k"])
+        if pareto_k > 0.7:
+            msg = (
+                f"fit_subspace_cbm_gp: Pareto-k of the exact importance weights is "
+                f"{pareto_k:.3f} > 0.7, so the reweighted posterior is unreliable "
+                "(the tangent-linear proposal is too narrow or too far from the exact target)."
+            )
+            if not allow_high_pareto_k:
+                raise ValueError(msg + " Pass allow_high_pareto_k=True to proceed anyway.")
+            warnings.warn(
+                msg + " Proceeding because allow_high_pareto_k=True.", UserWarning, stacklevel=2
+            )
+        diagnostics["idata_proposal"] = idata
+        idata = _resample_idata_by_weights(idata, is_diag["weights_is"], samp_key)
         diagnostics.update(is_diag)
         eff_ratio = float(is_diag.get("is_ess_ratio", is_diag["kish_ess_ratio"]))
         if math.isfinite(eff_ratio) and eff_ratio < 0.85:

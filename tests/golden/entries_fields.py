@@ -273,5 +273,9 @@ def _subspace_fit():
         laplace_cov=fit.map_result.laplace_cov,
         weights_is=fit.diagnostics["weights_is"],
         log_evidence_exact=fit.diagnostics["log_evidence_exact"],
-        alpha_draws=np.asarray(fit.idata.posterior["cbm__alpha"]).reshape(-1, 2),
+        # The unweighted proposal draws, as before F2: the returned ``fit.idata`` is now the
+        # weight-resampled posterior, which is covered by tests/test_subspace_reweight.py.
+        alpha_draws=np.asarray(fit.diagnostics["idata_proposal"].posterior["cbm__alpha"]).reshape(
+            -1, 2
+        ),
     )
