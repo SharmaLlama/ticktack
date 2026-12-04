@@ -347,6 +347,10 @@ class SpectralKernel(zdx.Base):
 
     _PARAM_SPECS: ClassVar[tuple[_KernelParamSpec, ...]] = ()
     _CACHE_PREFIX: ClassVar[str | None] = None
+    #: Whether the kernel keeps a free zero-frequency (constant) mode. Kernels with
+    #: a ``zero_mode`` constructor argument override this with an instance field;
+    #: composite and custom kernels inherit this single default (no free constant).
+    zero_mode: ClassVar[bool] = False
 
     def spectrum(self, n_grid: int, dt: ArrayLike) -> jax.Array:
         """Evaluate DCT-II mode variances ``S_j`` of shape ``(n_grid,)``."""
@@ -5894,7 +5898,7 @@ def _optimize_gaussian_kernel_precomputed(
         else setup.updated_extra
     )
     gf_init = GaussianField.from_operator(
-        op, kernel=kern_opt, zero_mode=getattr(kern_opt, "zero_mode", False)
+        op, kernel=kern_opt, zero_mode=kern_opt.zero_mode
     )
     prod_final = gf_init if final_extra is None else (final_extra + gf_init)
     fit_res = fit_ift_field(
@@ -6089,7 +6093,7 @@ def _optimize_log_gaussian_kernel_precomputed(
         op.t_end,
         kernel=kern_opt,
         q_mean=cfg.q_std,
-        zero_mode=getattr(kern_opt, "zero_mode", True),
+        zero_mode=kern_opt.zero_mode,
     )
     prod_fin = lgf_fin if final_extra is None else (final_extra + lgf_fin)
     fit_res = fit_ift_field(
@@ -6538,7 +6542,7 @@ def _fit_exact_wiener_at_cbm_opt(
     gf_init = GaussianField.from_operator(
         op_opt,
         kernel=kern_opt,
-        zero_mode=getattr(kern_opt, "zero_mode", False),
+        zero_mode=kern_opt.zero_mode,
     )
     prod_opt = gf_init if final_extra is None else (final_extra + gf_init)
     fit_res = fit_ift_field(
