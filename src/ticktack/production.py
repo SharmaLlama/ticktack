@@ -689,8 +689,10 @@ class MiyakeSpike(ProductionTerm):
             ``self.duration``) is what you get if you do not pass your own.
         duration_logit_sd : float, default 1.2
             Logit-space prior standard deviation (``> 0``) on ``duration``
-            (the default is the widest that keeps the prior unimodal on the
-            bounds; smaller values concentrate it around ``self.duration``).
+            (``<= sqrt(2)`` guarantees a unimodal prior on
+            ``duration_bounds``, see :meth:`~ticktack.likelihood.ParamSpec.bounded`;
+            the default 1.2 sits inside that regime, and smaller values
+            concentrate the prior around ``self.duration``).
         fluence_sigma_log : float, default 0.5
             Natural-log prior standard deviation (``> 0``) on ``fluence``.
         skewness_sd : float or None, default None
@@ -731,7 +733,7 @@ class MiyakeSpike(ProductionTerm):
         t0 = _concrete_scalar_f64(self.t_start, "t_start", owner=owner)
         dur0 = _concrete_scalar_f64(self.duration, "duration", owner=owner)
         fl0 = _concrete_scalar_f64(self.fluence, "fluence", owner=owner)
-        if len(duration_bounds) != 2:
+        if not isinstance(duration_bounds, (tuple, list)) or len(duration_bounds) != 2:
             raise ValueError(f"duration_bounds must be a (low, high) pair; got {duration_bounds!r}.")
         d_lo = _concrete_scalar_f64(duration_bounds[0], "duration_bounds[0]", owner=owner)
         d_hi = _concrete_scalar_f64(duration_bounds[1], "duration_bounds[1]", owner=owner)

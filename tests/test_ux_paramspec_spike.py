@@ -1153,6 +1153,10 @@ class TestValidationErrors:
         with pytest.raises(ValueError, match="duration_bounds"):
             sharp.param_specs(t_start_sd=0.5, duration_bounds=(0.05, 2.0))
 
+        for not_a_pair in (None, 2.0, (0.1,), (0.1, 1.0, 2.0)):
+            with pytest.raises(ValueError, match=r"\(low, high\) pair"):
+                sharp.param_specs(t_start_sd=0.5, duration_bounds=not_a_pair)  # type: ignore[arg-type]
+
         for bad_bounds in ((-0.1, 1.0), (0.0, 2.0), (1e-12, 2.0)):
             with pytest.raises(ValueError, match="1e-9 <= low < high"):
                 sharp.param_specs(t_start_sd=0.5, duration_bounds=bad_bounds)
