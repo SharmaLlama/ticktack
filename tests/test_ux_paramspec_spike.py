@@ -1137,11 +1137,15 @@ class TestValidationErrors:
         with pytest.raises(AttributeError, match="dct_operator is None"):
             cfg.set("dct_operator.w_dct", 1.0)
 
-    def test_miyake_spike_param_specs_requires_explicit_duration_bounds(self) -> None:
-        """The duration prior is never implied: the caller must state its bounds (F3)."""
+    def test_miyake_spike_param_specs_duration_bounds_default_and_override(self) -> None:
+        """Omitting ``duration_bounds`` uses the documented (0.05, 2.0) yr; passing it overrides."""
         sp = tt.MiyakeSpike(t_start=774.5, duration=0.3, fluence=6.5)
-        with pytest.raises(TypeError, match="duration_bounds"):
-            sp.param_specs(t_start_sd=0.5)  # type: ignore[call-arg]
+        default = sp.param_specs(t_start_sd=0.5)
+        explicit = sp.param_specs(t_start_sd=0.5, duration_bounds=(0.05, 2.0))
+        assert default == explicit
+        assert "(0.05, 2.0)" in (tt.MiyakeSpike.param_specs.__doc__ or "")
+        other = sp.param_specs(t_start_sd=0.5, duration_bounds=(0.01, 1.0))
+        assert other != default
 
     def test_miyake_spike_param_specs_validation(self) -> None:
         # Sharp spike outside the supplied duration_bounds=(0.05, 2.0)

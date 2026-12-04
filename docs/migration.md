@@ -59,7 +59,7 @@ production = tt.ProductionSum(
 )
 model = tt.RadiocarbonModel(cbm, production)
 
-# Or equivalently: model.production.spike.param_specs(t_start_sd=0.4, duration_bounds=(0.05, 2.0))
+# Or equivalently: model.production.spike.param_specs(t_start_sd=0.4)
 param_space = tt.ParameterSpace(model, [
     tt.ParamSpec.normal("production.spike.t_start", mean=774.4, sd=0.4),
     tt.ParamSpec.bounded("production.spike.duration", 0.05, 2.0, median=0.35, logit_sd=1.2),

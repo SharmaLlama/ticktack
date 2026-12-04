@@ -629,7 +629,7 @@ class MiyakeSpike(ProductionTerm):
         prefix: str = "production.spike",
         *,
         t_start_sd: float,
-        duration_bounds: tuple[float, float],
+        duration_bounds: tuple[float, float] = (0.05, 2.0),
         # Default 1.2 <= sqrt(2) keeps the logit-normal density unimodal on
         # [lo, hi], avoiding U-shaped pile-up near the interval boundaries.
         duration_logit_sd: float = 1.2,
@@ -646,9 +646,10 @@ class MiyakeSpike(ProductionTerm):
         * ``t_start``: :meth:`~ticktack.likelihood.ParamSpec.normal` with mean
           ``self.t_start`` and standard deviation ``t_start_sd`` (in ``yr``).
         * ``duration``: :meth:`~ticktack.likelihood.ParamSpec.bounded` on
-          the required ``duration_bounds`` (in ``yr``) with physical median
-          ``self.duration`` and logit spread ``duration_logit_sd``. The bounds
-          are stated by the caller, never assumed: tree-ring data rarely
+          ``duration_bounds`` (in ``yr``; default ``(0.05, 2.0)``) with physical median
+          ``self.duration`` and logit spread ``duration_logit_sd``. The default
+          bounds ``(0.05, 2.0)`` yr are a broad, uninformative-by-design window
+          around Miyake-event durations; override them to state your own prior. Tree-ring data rarely
           constrain the duration of a Miyake event, so the bounds and the
           centre ``self.duration`` largely *are* the answer. Report such a
           duration as prior-dominated, not as an estimate, unless its posterior
@@ -679,9 +680,13 @@ class MiyakeSpike(ProductionTerm):
         t_start_sd : float
             Required ``1 sigma`` Gaussian prior standard deviation on onset epoch
             ``t_start`` in calendar years (``yr``, ``> 0``).
-        duration_bounds : tuple[float, float]
-            Required. Lower and upper physical bounds ``(low, high)`` in ``yr``
-            for FWHM ``duration``. Must strictly bracket ``self.duration``.
+        duration_bounds : tuple[float, float], default (0.05, 2.0)
+            Lower and upper physical bounds ``(low, high)`` in ``yr`` for FWHM
+            ``duration``. Must strictly bracket ``self.duration``, so a sharp
+            spike (``duration < 0.05``) needs matching bounds such as
+            ``(0.01, 2.0)``. The default is a documented choice, not a data
+            estimate: the duration prior (these bounds, centred on
+            ``self.duration``) is what you get if you do not pass your own.
         duration_logit_sd : float, default 1.2
             Logit-space prior standard deviation (``> 0``) on ``duration``
             (the default is the widest that keeps the prior unimodal on the
