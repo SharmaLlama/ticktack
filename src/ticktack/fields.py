@@ -276,6 +276,10 @@ def field_spectrum(
     (``nu = order - 1/2`` in 1D, ``C^inf``-differentiable with respect to ``order``),
     as well as ``order = inf`` (Squared-Exponential limit).
 
+    ``length_yr`` is *not* the textbook Matérn length scale: with ``nu = order - 1/2``,
+    ``textbook_length_scale = sqrt(2 * nu) * length_yr`` (Rasmussen & Williams, 2006,
+    eq. 4.14); the two agree only for ``order=1``. See :class:`MaternSpectrum`.
+
     When ``zero_mode=False`` (default), ``S_0 = 0`` so a global constant production
     shift is separated cleanly from ``SteadyProduction`` / baseline offsets. The
     spectrum is normalized so the grid-averaged prior variance satisfies
@@ -452,8 +456,43 @@ class SpectralKernel(zdx.Base):
         return SumSpectrum(left + right)
 
 
+def _resolve_length_args(
+    length_yr: ArrayLike | None, length_scale: ArrayLike | None
+) -> tuple[ArrayLike, bool]:
+    """Pick ``length_yr`` or ``length_scale`` (never both); default ``length_yr=5.0``.
+
+    Returns ``(value, from_length_scale)``.
+    """
+    if length_yr is not None and length_scale is not None:
+        raise ValueError(
+            "Pass either length_yr or length_scale, not both: they are two spellings of "
+            "the same length (see the MaternSpectrum docstring for the conversion)."
+        )
+    if length_scale is not None:
+        return length_scale, True
+    return (5.0 if length_yr is None else length_yr), False
+
+
 class MaternSpectrum(SpectralKernel):
-    """Matérn-like reflecting-boundary DCT-II spectrum supporting continuous ``order > 0.5``."""
+    r"""Matérn-like reflecting-boundary DCT-II spectrum supporting continuous ``order > 0.5``.
+
+    **Two names for the length scale.** ``length_yr`` (ticktack's native spelling) sets
+    the spectrum :math:`S_j \propto (1 + \ell^2 \lambda_j)^{-\mathrm{order}}`, with
+    :math:`\ell` = ``length_yr``. The textbook Matérn length scale :math:`\rho`
+    (Rasmussen & Williams, 2006, eq. 4.14, where the correlation depends on
+    :math:`\sqrt{2\nu}\,r/\rho`) is larger by a fixed factor::
+
+        length_scale = sqrt(2 * nu) * length_yr,     nu = order - 1/2
+
+    So ``length_yr`` is the textbook length divided by :math:`\sqrt{2\nu}`. In plain
+    words: for ``order=1`` (:math:`\nu = 1/2`, the exponential / Ornstein-Uhlenbeck kernel)
+    the two are equal; for ``order=2`` (:math:`\nu = 3/2`) the textbook length is 1.73 times
+    ``length_yr``; for ``order=3`` (:math:`\nu = 5/2`) it is 2.24 times ``length_yr``. If you
+    take a length from a paper or another GP package, pass it as ``length_scale=`` and
+    ticktack converts it. Give one of the two names, never both. ``length_scale`` needs a
+    fixed ``order`` (it cannot be combined with ``learn_order=True``), because the
+    conversion depends on ``order``. The default (``length_yr=5.0``) is unchanged.
+    """
 
     sigma: jax.Array
     length_yr: jax.Array
@@ -464,19 +503,29 @@ class MaternSpectrum(SpectralKernel):
     def __init__(
         self,
         sigma: ArrayLike = 0.3,
-        length_yr: ArrayLike = 5.0,
+        length_yr: ArrayLike | None = None,
         order: ArrayLike = 2.0,
         *,
         learn_order: bool = False,
         zero_mode: bool = False,
+        length_scale: ArrayLike | None = None,
     ) -> None:
+        length_val, from_scale = _resolve_length_args(length_yr, length_scale)
+        _check_positive_concrete("length_scale" if from_scale else "length_yr", length_val)
         _check_positive_concrete("sigma", sigma, allow_zero=True)
-        _check_positive_concrete("length_yr", length_yr)
         ord_np = _concrete(order)
         if ord_np is not None and not (float(ord_np) > 0.5):
             raise ValueError(f"MaternSpectrum order must be > 0.5, got {order!r}.")
+        if from_scale:
+            if learn_order:
+                raise ValueError(
+                    "length_scale cannot be combined with learn_order=True (the conversion to "
+                    "length_yr depends on order); pass length_yr instead."
+                )
+            nu = jnp.asarray(order, dtype=jnp.float64) - 0.5
+            length_val = jnp.asarray(length_val, dtype=jnp.float64) / jnp.sqrt(2.0 * nu)
         self.sigma = jnp.asarray(sigma, dtype=jnp.float64).reshape(())
-        self.length_yr = jnp.asarray(length_yr, dtype=jnp.float64).reshape(())
+        self.length_yr = jnp.asarray(length_val, dtype=jnp.float64).reshape(())
         self.order = jnp.asarray(order, dtype=jnp.float64).reshape(())
         self.learn_order = bool(learn_order)
         self.zero_mode = bool(zero_mode)
@@ -512,7 +561,12 @@ class MaternSpectrum(SpectralKernel):
 
 
 class SquaredExpSpectrum(SpectralKernel):
-    r"""Smooth Squared-Exponential (RBF) DCT-II spectrum ``S_j \propto exp(-0.5 ell^2 lambda_j)``."""
+    r"""Smooth Squared-Exponential (RBF) DCT-II spectrum ``S_j \propto exp(-0.5 ell^2 lambda_j)``.
+
+    Here ``length_yr`` *is* the standard squared-exponential length scale
+    (:math:`k(r) = \exp(-r^2 / 2\ell^2)`), so ``length_scale`` is accepted as an identical
+    alias. Give one of the two names, never both.
+    """
 
     sigma: jax.Array
     length_yr: jax.Array
@@ -521,14 +575,16 @@ class SquaredExpSpectrum(SpectralKernel):
     def __init__(
         self,
         sigma: ArrayLike = 0.3,
-        length_yr: ArrayLike = 5.0,
+        length_yr: ArrayLike | None = None,
         *,
         zero_mode: bool = False,
+        length_scale: ArrayLike | None = None,
     ) -> None:
+        length_val, from_scale = _resolve_length_args(length_yr, length_scale)
+        _check_positive_concrete("length_scale" if from_scale else "length_yr", length_val)
         _check_positive_concrete("sigma", sigma, allow_zero=True)
-        _check_positive_concrete("length_yr", length_yr)
         self.sigma = jnp.asarray(sigma, dtype=jnp.float64).reshape(())
-        self.length_yr = jnp.asarray(length_yr, dtype=jnp.float64).reshape(())
+        self.length_yr = jnp.asarray(length_val, dtype=jnp.float64).reshape(())
         self.zero_mode = bool(zero_mode)
 
     def spectrum(self, n_grid: int, dt: ArrayLike) -> jax.Array:
