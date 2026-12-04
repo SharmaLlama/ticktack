@@ -144,6 +144,7 @@ def test_kalman_exports_and_compatibility_aliases():
         "arrow_at",
         "arrow_problem",
         "canonical_pod_modes",
+        "kalman_gp_associative_loglike",
         "kalman_gp_dataset",
         "kalman_gp_dataset_loglike",
         "kalman_gp_loglike",
