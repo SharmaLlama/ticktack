@@ -629,7 +629,7 @@ class MiyakeSpike(ProductionTerm):
         prefix: str = "production.spike",
         *,
         t_start_sd: float,
-        duration_bounds: tuple[float, float] = (0.05, 2.0),
+        duration_bounds: tuple[float, float],
         # Default 1.2 <= sqrt(2) keeps the logit-normal density unimodal on
         # [lo, hi], avoiding U-shaped pile-up near the interval boundaries.
         duration_logit_sd: float = 1.2,
@@ -646,10 +646,15 @@ class MiyakeSpike(ProductionTerm):
         * ``t_start``: :meth:`~ticktack.likelihood.ParamSpec.normal` with mean
           ``self.t_start`` and standard deviation ``t_start_sd`` (in ``yr``).
         * ``duration``: :meth:`~ticktack.likelihood.ParamSpec.bounded` on
-          ``duration_bounds`` (in ``yr``) with physical median
-          ``self.duration`` and logit spread ``duration_logit_sd``. For sharp
-          sub-seasonal Miyake events (e.g. ``self.duration = 0.05`` or ``0.02`` yr),
-          pass matching ``duration_bounds=(0.01, 2.0)``.
+          the required ``duration_bounds`` (in ``yr``) with physical median
+          ``self.duration`` and logit spread ``duration_logit_sd``. The bounds
+          are stated by the caller, never assumed: tree-ring data rarely
+          constrain the duration of a Miyake event, so the bounds and the
+          centre ``self.duration`` largely *are* the answer. Report such a
+          duration as prior-dominated, not as an estimate, unless its posterior
+          is clearly narrower than this prior. For sharp sub-seasonal events
+          (``self.duration = 0.05`` or ``0.02`` yr) use e.g.
+          ``duration_bounds=(0.01, 2.0)``.
         * ``fluence``: :meth:`~ticktack.likelihood.ParamSpec.lognormal` with
           physical median ``self.fluence`` (in ``atoms cm^-2 s^-1 yr``, or
           ``q_0 yr`` when :attr:`~ticktack.model.RadiocarbonModel.alpha_unit`
@@ -674,11 +679,13 @@ class MiyakeSpike(ProductionTerm):
         t_start_sd : float
             Required ``1 sigma`` Gaussian prior standard deviation on onset epoch
             ``t_start`` in calendar years (``yr``, ``> 0``).
-        duration_bounds : tuple[float, float], default (0.05, 2.0)
-            Lower and upper physical bounds ``(low, high)`` in ``yr`` for FWHM
-            ``duration``. Must strictly bracket ``self.duration``.
+        duration_bounds : tuple[float, float]
+            Required. Lower and upper physical bounds ``(low, high)`` in ``yr``
+            for FWHM ``duration``. Must strictly bracket ``self.duration``.
         duration_logit_sd : float, default 1.2
-            Logit-space prior standard deviation (``> 0``) on ``duration``.
+            Logit-space prior standard deviation (``> 0``) on ``duration``
+            (the default is the widest that keeps the prior unimodal on the
+            bounds; smaller values concentrate it around ``self.duration``).
         fluence_sigma_log : float, default 0.5
             Natural-log prior standard deviation (``> 0``) on ``fluence``.
         skewness_sd : float or None, default None

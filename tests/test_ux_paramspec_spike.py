@@ -926,8 +926,8 @@ class TestMiyakeSpikeParamSpecsAndSharpRecovery:
             profile="skewgaussian",
             skewness=2.4,
         )
-        assert len(sp_skew.param_specs(t_start_sd=0.5)) == 3
-        specs_sk4 = sp_skew.param_specs(t_start_sd=0.5, skewness_sd=0.9)
+        assert len(sp_skew.param_specs(t_start_sd=0.5, duration_bounds=(0.05, 2.0))) == 3
+        specs_sk4 = sp_skew.param_specs(t_start_sd=0.5, duration_bounds=(0.05, 2.0), skewness_sd=0.9)
         assert len(specs_sk4) == 4
         assert specs_sk4[3].path == "production.spike.skewness"
         np.testing.assert_allclose(
@@ -1127,7 +1127,7 @@ class TestValidationErrors:
             with pytest.raises(ValueError, match="numeric"):
                 tt.ParamSpec.normal("x", mean=0.0, sd=bad_num)  # type: ignore[arg-type]
             with pytest.raises(ValueError, match="numeric"):
-                tt.MiyakeSpike(duration=0.2).param_specs(t_start_sd=bad_num)  # type: ignore[arg-type]
+                tt.MiyakeSpike(duration=0.2).param_specs(t_start_sd=bad_num, duration_bounds=(0.05, 2.0))  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="dct_operator"):
             cfg.set("dct_operator", "not_an_operator")
         with pytest.raises(AttributeError, match="no settable attribute"):
@@ -1137,22 +1137,28 @@ class TestValidationErrors:
         with pytest.raises(AttributeError, match="dct_operator is None"):
             cfg.set("dct_operator.w_dct", 1.0)
 
+    def test_miyake_spike_param_specs_requires_explicit_duration_bounds(self) -> None:
+        """The duration prior is never implied: the caller must state its bounds (F3)."""
+        sp = tt.MiyakeSpike(t_start=774.5, duration=0.3, fluence=6.5)
+        with pytest.raises(TypeError, match="duration_bounds"):
+            sp.param_specs(t_start_sd=0.5)  # type: ignore[call-arg]
+
     def test_miyake_spike_param_specs_validation(self) -> None:
-        # Sharp spike outside default duration_bounds=(0.05, 2.0)
+        # Sharp spike outside the supplied duration_bounds=(0.05, 2.0)
         sharp = tt.MiyakeSpike(t_start=774.5, duration=0.02, fluence=6.5)
         with pytest.raises(ValueError, match="duration_bounds"):
-            sharp.param_specs(t_start_sd=0.5)
+            sharp.param_specs(t_start_sd=0.5, duration_bounds=(0.05, 2.0))
 
         for bad_bounds in ((-0.1, 1.0), (0.0, 2.0), (1e-12, 2.0)):
             with pytest.raises(ValueError, match="1e-9 <= low < high"):
                 sharp.param_specs(t_start_sd=0.5, duration_bounds=bad_bounds)
 
         with pytest.raises(ValueError, match="sd"):
-            tt.MiyakeSpike(duration=0.2).param_specs(t_start_sd=0.0)
+            tt.MiyakeSpike(duration=0.2).param_specs(t_start_sd=0.0, duration_bounds=(0.05, 2.0))
 
         with pytest.raises(ValueError, match="skewgaussian"):
             tt.MiyakeSpike(duration=0.2, profile="supergaussian").param_specs(
-                t_start_sd=0.5, skewness_sd=0.8
+                t_start_sd=0.5, duration_bounds=(0.05, 2.0), skewness_sd=0.8
             )
 
         # Non-scalar spike leaf rejected with actionable MiyakeSpike.param_specs ValueError
@@ -1162,12 +1168,12 @@ class TestValidationErrors:
             jnp.array([774.4, 774.6], dtype=jnp.float64),
         )
         with pytest.raises(ValueError, match=r"MiyakeSpike\.param_specs.*scalar"):
-            bad_spike.param_specs(t_start_sd=0.5)
+            bad_spike.param_specs(t_start_sd=0.5, duration_bounds=(0.05, 2.0))
 
         # Traced MiyakeSpike rejected cleanly
         with pytest.raises(ValueError, match="concrete"):
             jax.jit(
                 lambda t0: tt.MiyakeSpike(t_start=t0, duration=0.2, fluence=6.5).param_specs(
-                    t_start_sd=0.5
+                    t_start_sd=0.5, duration_bounds=(0.05, 2.0)
                 )
             )(jnp.asarray(774.5))
