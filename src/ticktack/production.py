@@ -646,10 +646,16 @@ class MiyakeSpike(ProductionTerm):
         * ``t_start``: :meth:`~ticktack.likelihood.ParamSpec.normal` with mean
           ``self.t_start`` and standard deviation ``t_start_sd`` (in ``yr``).
         * ``duration``: :meth:`~ticktack.likelihood.ParamSpec.bounded` on
-          ``duration_bounds`` (in ``yr``) with physical median
-          ``self.duration`` and logit spread ``duration_logit_sd``. For sharp
-          sub-seasonal Miyake events (e.g. ``self.duration = 0.05`` or ``0.02`` yr),
-          pass matching ``duration_bounds=(0.01, 2.0)``.
+          ``duration_bounds`` (in ``yr``; default ``(0.05, 2.0)``) with physical median
+          ``self.duration`` and logit spread ``duration_logit_sd``. The default
+          bounds ``(0.05, 2.0)`` yr are a broad, uninformative-by-design window
+          around Miyake-event durations; override them to state your own prior. Tree-ring data rarely
+          constrain the duration of a Miyake event, so the bounds and the
+          centre ``self.duration`` largely *are* the answer. Report such a
+          duration as prior-dominated, not as an estimate, unless its posterior
+          is clearly narrower than this prior. For sharp sub-seasonal events
+          (``self.duration = 0.05`` or ``0.02`` yr) use e.g.
+          ``duration_bounds=(0.01, 2.0)``.
         * ``fluence``: :meth:`~ticktack.likelihood.ParamSpec.lognormal` with
           physical median ``self.fluence`` (in ``atoms cm^-2 s^-1 yr``, or
           ``q_0 yr`` when :attr:`~ticktack.model.RadiocarbonModel.alpha_unit`
@@ -676,9 +682,17 @@ class MiyakeSpike(ProductionTerm):
             ``t_start`` in calendar years (``yr``, ``> 0``).
         duration_bounds : tuple[float, float], default (0.05, 2.0)
             Lower and upper physical bounds ``(low, high)`` in ``yr`` for FWHM
-            ``duration``. Must strictly bracket ``self.duration``.
+            ``duration``. Must strictly bracket ``self.duration``, so a sharp
+            spike (``duration < 0.05``) needs matching bounds such as
+            ``(0.01, 2.0)``. The default is a documented choice, not a data
+            estimate: the duration prior (these bounds, centred on
+            ``self.duration``) is what you get if you do not pass your own.
         duration_logit_sd : float, default 1.2
-            Logit-space prior standard deviation (``> 0``) on ``duration``.
+            Logit-space prior standard deviation (``> 0``) on ``duration``
+            (``<= sqrt(2)`` guarantees a unimodal prior on
+            ``duration_bounds``, see :meth:`~ticktack.likelihood.ParamSpec.bounded`;
+            the default 1.2 sits inside that regime, and smaller values
+            concentrate the prior around ``self.duration``).
         fluence_sigma_log : float, default 0.5
             Natural-log prior standard deviation (``> 0``) on ``fluence``.
         skewness_sd : float or None, default None
@@ -719,7 +733,7 @@ class MiyakeSpike(ProductionTerm):
         t0 = _concrete_scalar_f64(self.t_start, "t_start", owner=owner)
         dur0 = _concrete_scalar_f64(self.duration, "duration", owner=owner)
         fl0 = _concrete_scalar_f64(self.fluence, "fluence", owner=owner)
-        if len(duration_bounds) != 2:
+        if not isinstance(duration_bounds, (tuple, list)) or len(duration_bounds) != 2:
             raise ValueError(f"duration_bounds must be a (low, high) pair; got {duration_bounds!r}.")
         d_lo = _concrete_scalar_f64(duration_bounds[0], "duration_bounds[0]", owner=owner)
         d_hi = _concrete_scalar_f64(duration_bounds[1], "duration_bounds[1]", owner=owner)
