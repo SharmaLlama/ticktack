@@ -122,6 +122,9 @@ In plain words: at fixed smoothness the textbook length is `length_yr` stretched
 
 ---
 
+!!! warning "Bands are conditional on the hyperparameters"
+    Every posterior band or credible interval produced by `linear_posterior`, `GPProduction` and the field priors is conditional on the GP hyperparameters (kernel family, amplitude, length scale) and on the stated error model. Hyperparameters chosen by `select_gp_kernel` or MacKay evidence maximization are held fixed, so these bands do not include hyperparameter uncertainty and are narrower than a fully marginalized result.
+
 ## 4. MacKay Empirical Bayes, `error_scale`, & Kernel Discovery
 
 ### Marginal Log-Evidence (`log_evidence`)

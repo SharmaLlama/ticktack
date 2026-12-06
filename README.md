@@ -45,7 +45,7 @@ pip install -e ".[dev]"
 import ticktack as tt
 
 dataset = tt.load_bundled_event("775CE")
-cbm = tt.load_preset("Brehm21", kind="fixed")
+cbm = tt.load_preset("Brehm21", chart="fixed")
 production = (
     tt.SteadyProduction()
     + tt.MiyakeSpike(t_start=774.5, duration=0.25, fluence=6.5, profile="supergaussian")

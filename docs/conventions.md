@@ -42,10 +42,13 @@ All time derivatives and transfer rates in `ticktack 2.0` are expressed per **Ju
 The CODATA / IUGG conversion factor `ALPHA_ATOMS_CM2_S_TO_KG_YR` maps $1\text{ atom cm}^{-2}\text{ s}^{-1}$ averaged over Earth's mean sphere ($R_\oplus = 6.3710088 \times 10^8\text{ cm}$, $4\pi R_\oplus^2 = 5.1006562 \times 10^{18}\text{ cm}^2$) with $^{14}\text{C}$ atomic mass $m_{14} = 14.0032419884\text{ g mol}^{-1}$ (AME2020) and Avogadro constant $N_{\text{A}} = 6.02214076 \times 10^{23}\text{ mol}^{-1}$:
 
 $$
-\alpha_{\text{unit}} = \frac{m_{14} \times 10^{-3}}{N_{\text{A}}}\,\left(4\pi R_\oplus^2\right)\,\left(365.25 \times 86\,400\right) \approx 3.743832 \text{ kg yr}^{-1}\;\big/\;(\text{atom cm}^{-2}\text{ s}^{-1}).
+\alpha_{\text{unit}} = \frac{m_{14} \times 10^{-3}}{N_{\text{A}}}\,\left(4\pi R_\oplus^2\right)\,\left(365.25 \times 86\,400\right) \approx 3.7429 \text{ kg yr}^{-1}\;\big/\;(\text{atom cm}^{-2}\text{ s}^{-1}).
 $$
 
-The standard pre-industrial reference production rate is `DEFAULT_Q_STD = 1.76` $\text{atoms cm}^{-2}\text{ s}^{-1}$ ([Güttler et al. 2015](https://doi.org/10.1016/j.epsl.2014.11.048)), corresponding to $\alpha_{\text{unit}} Q_{\text{std}} \approx 6.589\text{ kg yr}^{-1}$ of $^{14}\text{C}$ globally. For exact bit-for-bit comparison with `ticktack 1.x` scripts (which used a $365$-day year and rounded $4\pi R_\oplus^2 = 5.11 \times 10^{18}\text{ cm}^2$), `ALPHA_LEGACY_V1` is retained in `ticktack.constants`.
+The standard pre-industrial reference production rate is `DEFAULT_Q_STD = 1.76` $\text{atoms cm}^{-2}\text{ s}^{-1}$ ([Güttler et al. 2015](https://doi.org/10.1016/j.epsl.2014.11.048)), corresponding to $\alpha_{\text{unit}} Q_{\text{std}} \approx 6.588\text{ kg yr}^{-1}$ of $^{14}\text{C}$ globally. For exact bit-for-bit comparison with `ticktack 1.x` scripts (which used a $365$-day year and rounded $4\pi R_\oplus^2 = 5.11 \times 10^{18}\text{ cm}^2$), `ALPHA_LEGACY_V1` is retained in `ticktack.constants`.
+
+!!! note "Two different α"
+    $\alpha_{\text{unit}}$ (code: `alpha_unit`, `ALPHA_ATOMS_CM2_S_TO_KG_YR`) is the fixed unit-conversion constant above. It is unrelated to the `alpha` of `SubspaceCBM`, which is the vector of free mode amplitudes in $\ln\mathbf{k}_{\text{free}}(\boldsymbol{\alpha}) = \ln\mathbf{k}_{\text{free},0} + B\boldsymbol{\alpha}$ (see [Fisher Information & EffectiveCBMs](fisher_and_effective_cbm.md)).
 
 ### Single Global Tropospheric Reference Activity $R_{\text{ref}}$
 

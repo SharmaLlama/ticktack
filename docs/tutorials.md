@@ -77,22 +77,9 @@ The six executed five-cell notebooks in [`notebooks/v2/docs_examples/`](https://
 
 ---
 
-## Timing & XLA Optimization (`v1` vs `v2`)
+## Timing
 
-Three architectural changes drive the one-to-three order-of-magnitude speedup over `ticktack 1.x`:
-
-- **Exact modal LTI spectral propagation**: Replaces step-by-step `diffrax` ODE integration and per-interval Padé `expm` loops with exact complex modal eigendecomposition (using symmetric detailed-balance `jax.scipy.linalg.eigh` whenever available) and analytical frequency-domain solar steady state, eliminating 2000-year numerical burn-ins and `oversample=1008` step-clipping workarounds.
-- **Equinox `@eqx.filter_jit` XLA cache stability**: Partitioning callable `CarbonBoxModel`, `ProductionTerm`, and `ExactLinearSolver` PyTrees cleanly into dynamic JAX array leaves and static topology metadata ensures zero spurious XLA re-tracing across `fit_map`, `sample_nuts`, and `sample_smc` iterations.
-- **Closed-form linear nuisance marginalization**: Marginalizing global and hierarchical laboratory offsets, 11-year solar quadrature amplitudes, and Solin–Särkkä GP modes analytically inside `marginal_log_likelihood` collapses 15–45-dimensional random-walk `emcee` chains to 2–6 well-conditioned nonlinear parameters with exact `jax.grad` geometry and vectorized 2-matmul posterior trajectory reconstruction.
-
-| Tutorial | `ticktack 1.x` Workflow & Recorded Wall Time | `ticktack 2.0` Cold (JIT + Run) | `ticktack 2.0` Warm Execution |
-| :--- | :--- | :--- | :--- |
-| **`01` Single-Series 774 CE** | `SingleFitter` + `emcee` (`119.0 s`) | `9.9 s` (`fit_map`) / `33.0 s` (`sample_nuts`) | `47 ms` (`fit_map`) / `11.3 s` (`sample_nuts`, `10.6×`) |
-| **`02` Multi-Series NH + SH** | `MultiFitter` 14× ODE burn-in + `emcee` (`234.0 s`) | `28.3 s` (`fit_map`) / `64.1 s` (`sample_nuts`) | `0.91 s` (`fit_map`) / `24.0 s` (`sample_nuts`, `9.7×`) |
-| **`03` Non-Parametric Inverse** | `InverseSolver.MC_reconstruct` (`11.6 s`, $Q_{\min} = -1.73$) | `1.17 s` (`GPProduction`) / `13.9 s` (`LogGaussianField`) | `3.8 ms` (`GPProduction`, `3,000×`) / `13.6 s` ($Q_{\min} = +0.20$) |
-| **`04` Solar Injection–Recovery** | `fit_ControlPoints` `L-BFGS-B` (`117.0 s`) + `emcee` (`1236 s`) | `48.1 s` (4-kernel `select_gp_kernel` + draws) | `6.5 ms` (`GPProduction`) / `1.95 s` (`select_gp_kernel`, `60×`–`635×`) |
-| **`05` Flat-Baseline + Evidence** | `oversample=1008` `emcee` (`26.9 s`, no $\ln Z$) | `7.6 s` (`sample_smc`, 400 particles) | `0.20 s` (`sample_smc`, `137×`, $\Delta\ln\widehat{Z} = +3.81 \pm 0.11$) |
-| **`06` Direct CBM Inference** | Static frozen ODE matrix (not supported in `v1`) | `17.3 s` (Fisher) / `13.5 s` (joint NUTS) / `5.6 s` (`K=3` SMC) | `41 ms` (Fisher) / `3.4 s` (joint NUTS) / `0.05 s` (`K=3` SMC) |
+No benchmark table is published here. Earlier drafts quoted speed-ups over `ticktack 1.x` from single, unreproduced runs; they have been removed until the benchmark package (B1) provides reproducible timings. The `v2` design choices that reduce cost are exact modal propagation of the linear system (no 2000-year burn-in), a stable `equinox` JIT cache across `fit_map`, `sample_nuts` and `sample_smc`, and closed-form marginalization of linear nuisance parameters.
 
 ---
 
@@ -110,7 +97,7 @@ Three architectural changes drive the one-to-three order-of-magnitude speedup ov
 Decadal tree-ring $\Delta^{14}\text{C}$ observations act as a seasonal-window-averaged Laplace transform of carbon-reservoir residence times. As demonstrated in `v2/02_effective_cbm_fisher_smc.ipynb` and `docs_examples/06_direct_cbm_inference.ipynb`:
 
 - **Exponential singular-value decay (`cbm_fisher_spectrum`)**: Even in 22-box `Brehm21` (`56` directed flow-balanced log rates, or `39` when the `17` equal-rate N/S pairs are tied; a full N/S quotient is approximate), Schur-complement marginalization over cosmic-ray production and laboratory offsets under the assumed fiducial log-rate prior width `prior_cbm_sd = 0.35` (no cited source) leaves $d_{\text{eff}} = 3.16$ (`I = 6.40 bits`, three modes with $\mu_k > 1$) on the `28`-series, `313`-ring bundled `775CE` compilation, and $d_{\text{eff}} = 0.75$ (`0.86 bits`) on the single `28`-ring `Miyake12_Cedar` series.
-- **Kirchhoff mass balance & symmetric `eigh` autodiff**: `EffectiveCBM(K)` parametrizes the stratosphere–troposphere exchange and $K - 2$ ordered effective sinks in a mammillary star topology (an exact reduction only for reversible box webs, and an approximation — `0.044‰` RMS in tests — for general non-reversible models), while `ReversibleCBM` (`load_preset("Miyake17", kind="reversible", miyake17_closure="closed_shallow")`) parametrizes undirected symmetric exchange fluxes so steady-state Kirchhoff mass conservation holds to machine precision at every `fit_map`, `sample_nuts`, and `sample_smc` evaluation.
+- **Kirchhoff mass balance & symmetric `eigh` autodiff**: `EffectiveCBM(K)` parametrizes the stratosphere–troposphere exchange and $K - 2$ ordered effective sinks in a mammillary star topology (an exact reduction only for reversible box webs, and an approximation, whose accuracy depends on the model and is not quantified here, for general non-reversible models), while `ReversibleCBM` (`load_preset("Miyake17", kind="reversible", miyake17_closure="closed_shallow")`) parametrizes undirected symmetric exchange fluxes so steady-state Kirchhoff mass conservation holds to machine precision at every `fit_map`, `sample_nuts`, and `sample_smc` evaluation.
 
 ---
 
