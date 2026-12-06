@@ -107,7 +107,7 @@ fwd = lambda cbm_v, psi: tt.RadiocarbonModel(
     cbm_v, tt.SteadyProduction() + psi["spike"]
 ).predict_d14c(dataset, offsets=psi["offsets"])
 
-cbm_brehm = tt.load_preset("Brehm21", kind="balanced")
+cbm_brehm = tt.load_preset("Brehm21", chart="balanced")
 # Assumed fiducial log-rate prior width: prior_cbm_sd = 0.35 (no cited source)
 sd_brehm = jnp.append(jnp.full(cbm_brehm.log_rates_free.size, 0.35), jnp.inf)
 spec = tt.cbm_fisher_spectrum(fwd, cbm_brehm, dataset.sigma_flat, psi_nuisance=psi0, prior_cbm_sd=sd_brehm)
@@ -124,7 +124,7 @@ print(
 
 In single-port settings where at most $2K - 2$ carbon-cycle parameters are identifiable from tropospheric $\Delta^{14}\text{C}(t)$, `EffectiveCBM(K)` (`K >= 2`) provides a **gauge-free canonical mammillary (star) topology**: `Stratosphere <-> Troposphere <-> {Sink_1, ..., Sink_{K-2}}` (`box 0` Stratosphere, `box 1` Troposphere, and $K - 2$ reversible biospheric/marine exchange sinks).
 
-An arbitrary multi-box carbon web reduces to a star (mammillary) model in exact arithmetic **only when the web is reversible** (detailed balance). For general non-reversible directed webs such as `Brehm21` or `Guttler15`, a mammillary `EffectiveCBM(K)` is an **approximation** (achieving `0.044‰` RMS in tests against full non-reversible models).
+An arbitrary multi-box carbon web reduces to a star (mammillary) model in exact arithmetic **only when the web is reversible** (detailed balance). For general non-reversible directed webs such as `Brehm21` or `Guttler15`, a mammillary `EffectiveCBM(K)` is an **approximation**. Its accuracy has not been benchmarked in this documentation; check it against the full model (for example by comparing predicted $\Delta^{14}$C curves) before relying on it.
 
 ### Parameter Counting & Smooth Deep-Sink Calibration
 

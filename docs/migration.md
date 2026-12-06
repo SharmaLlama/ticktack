@@ -2,7 +2,7 @@
 
 `ticktack 2.0` replaces the stateful `ticktack 1.x` object hierarchy (`Box`, `Flow`, `CarbonBoxModel.compile()`, `SingleFitter`, `MultiFitter`, `emcee`, and `dynesty`) with composable, immutable [`zodiax`](https://github.com/LouisDesdoigts/zodiax) PyTrees, exact matrix-exponential LTI propagation, analytical Gaussian marginalization, and gradient-based inference (`optimistix`, `NumPyro` NUTS/SVI, and `BlackJAX` tempered SMC).
 
-Beyond dramatic speedups – eliminating the 2000-year numerical burn-in on every likelihood evaluation and marginalizing dozens of linear nuisance parameters in closed form – `ticktack 2.0` corrects several subtle physical and dendrochronological bugs discovered during a comprehensive audit of `ticktack 1.x`.
+Beyond dropping the 2000-year numerical burn-in on every likelihood evaluation and marginalizing dozens of linear nuisance parameters in closed form (no benchmark is published yet) – `ticktack 2.0` corrects several subtle physical and dendrochronological bugs discovered during a comprehensive audit of `ticktack 1.x`.
 
 ---
 

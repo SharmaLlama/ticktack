@@ -14,7 +14,7 @@ time-domain Laplace/Mellin counterpart of Langker, Greer, Pope & Tuthill
 2. [`cbm_fisher_spectrum`][ticktack.fisher.cbm_fisher_spectrum]: Joint
    CBM + nuisance Fisher calculation, QR-stabilized Schur-complement
    marginalization over production and baseline-offset nuisance parameters,
-   and coordinate-invariant prior-whitened spectral decomposition
+   and prior-whitened spectral decomposition (eigenvalues, ``d_eff`` and information gain are unchanged by linear reparametrization of the CBM coordinates when the prior is transformed with them; eigenvectors and loadings are not)
    ``F̃_CBM = L_Πᵀ F_CBM^marg L_Π = V diag(μ) Vᵀ``, returning effective
    constrained dimensionality ``d_eff``, Shannon/KL information gain in nats
    and bits, and physical log-mass / log-flux loading projections with zero
@@ -292,7 +292,13 @@ def fisher_projection(fmat: ArrayLike, eps: float = 1e-12) -> jax.Array:
 
 
 class FisherSpectrumResult(NamedTuple):
-    """Coordinate-invariant carbon-cycle Fisher eigenspectrum and loadings.
+    """Prior-whitened carbon-cycle Fisher eigenspectrum and loadings.
+
+    The eigenvalues, ``d_eff`` and information gain are invariant under linear
+    reparametrization of the CBM coordinates, provided the Gaussian prior is
+    transformed consistently. They depend on the chosen prior and are only
+    locally (first-order) valid under nonlinear reparametrization. Eigenvectors
+    and loadings are expressed in the chosen coordinates and are not invariant.
 
     Attributes
     ----------
@@ -613,7 +619,7 @@ def cbm_fisher_spectrum(
     Returns
     -------
     FisherSpectrumResult
-        Coordinate-invariant eigenvalues, ``d_eff``, KL information gain in nats
+        Prior-whitened eigenvalues (invariant under linear reparametrization with a consistently transformed prior), ``d_eff``, KL information gain in nats
         and bits, whitened eigenvectors, parameter loadings, marginalized Fisher,
         posterior covariance, and physical mass/flux loadings.
     """
