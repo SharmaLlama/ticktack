@@ -42,6 +42,7 @@ from numpy.polynomial.legendre import leggauss
 import zodiax as zdx
 
 from .cbm import CarbonBoxModel, EffectiveCBM, ReversibleCBM
+from ._utils import _concrete
 from .constants import ALPHA_ATOMS_CM2_S_TO_KG_YR, DEFAULT_Q_STD
 from .production import (
     GPProduction,
@@ -1761,55 +1762,44 @@ class _AdaptiveODESolver(AbstractSolver):
         return self.has_time_varying_masses or _cbm_has_nonautonomous_masses(cbm)
 
     def _check_masses_matrix_consistent(self, cbm: CarbonBoxModel, ts: jax.Array) -> None:
-        """Raise ``ValueError`` unless ``masses_fn`` and ``matrix_A_fn`` describe the same carbon cycle.
+        """Raise `ValueError` unless the time-varying masses and matrix describe one carbon cycle.
 
-        The carbon fluxes between reservoirs are held fixed while the masses change, so at
-        every time ``(A(t) + lambda I) @ M(t)`` must equal ``(A0 + lambda I) @ M0``, where
-        ``A0`` and ``M0`` are the model's own matrix and masses and ``lambda`` is the
-        radiocarbon decay constant. A ``masses_fn`` given without a matching
-        ``matrix_A_fn`` (or the reverse) breaks this, and the solver would silently
-        conserve the wrong amount of carbon. Checked at the first, middle and last time
-        requested; skipped when the times are traced (inside ``jit``).
+        The gross carbon fluxes ``F = (A(t) + lambda I) * M(t)[None, :]`` are held fixed
+        while the masses change, so they must equal the model's own
+        ``(A0 + lambda I) * M0[None, :]`` (``lambda`` is the decay constant). Checked at the
+        first, middle and last time requested, to 1e-6 of the norm of the model's own
+        fluxes. Skipped when times or callbacks are traced (inside ``jit``).
         """
-        if self.masses_fn is None and self.matrix_A_fn is None:
+        if not self._uses_time_varying_masses(cbm) or (t_np := _concrete(ts)) is None:
             return
-        if isinstance(ts, jax.core.Tracer):
-            return
-        t_arr = np.asarray(ts, dtype=np.float64).ravel()
-        probes = [t_arr.min(), 0.5 * (t_arr.min() + t_arr.max()), t_arr.max()]
-        A0, M0 = cbm.matrix_A(), cbm.reservoir_masses()
-        n = M0.shape[0]
-        lam = float(cbm.decay_rate)
+        n, lam = cbm.n_boxes, float(cbm.decay_rate)
         eye = jnp.eye(n, dtype=jnp.float64)
-        ref = (A0 + lam * eye) @ M0
-        scale = float(jnp.linalg.norm(A0 + lam * eye) * jnp.linalg.norm(M0)) + 1e-300
+        flux0 = np.asarray((cbm.matrix_A() + lam * eye) * cbm.reservoir_masses()[None, :])
         hint = (
-            f"Pass both together: masses_fn(t) -> reservoir masses (GtC), shape ({n},), and "
-            f"matrix_A_fn(t) -> state matrix A(t) (yr^-1), shape ({n}, {n}), built with the "
-            "carbon fluxes held fixed, A(t) = K0 * (M0 / M(t)) - lambda * I."
+            f"Pass both together: masses_fn(t) -> masses M(t) in GtC, shape ({n},), and "
+            f"matrix_A_fn(t) -> A(t) in yr^-1, shape ({n}, {n}), with the fluxes held fixed: "
+            "A(t) = (A0 + lambda * I) * (M0 / M(t))[None, :] - lambda * I."
         )
-        for t in probes:
+        for t in (t_np.min(), 0.5 * (t_np.min() + t_np.max()), t_np.max()):
             tj = jnp.asarray(t, dtype=jnp.float64)
             M_t, A_t = self._masses_at(cbm, tj), self._A_at(cbm, tj)
             if M_t.shape != (n,) or A_t.shape != (n, n):
                 raise ValueError(
                     f"masses_fn / matrix_A_fn give shapes {tuple(M_t.shape)} and "
-                    f"{tuple(A_t.shape)}, but this model has {n} reservoirs, so the shapes "
-                    f"must be ({n},) and ({n}, {n}). {hint}"
+                    f"{tuple(A_t.shape)}, but this model has {n} reservoirs. {hint}"
                 )
-            resid = float(jnp.linalg.norm((A_t + lam * eye) @ M_t - ref)) / scale
-            if resid > 1e-6:
-                missing = (
-                    " matrix_A_fn was not given, so the model's fixed matrix A was used."
-                    if self.matrix_A_fn is None
-                    else " masses_fn was not given, so the model's fixed masses were used."
-                    if self.masses_fn is None
-                    else ""
-                )
+            if (M_c := _concrete(M_t)) is None or (A_c := _concrete(A_t)) is None:
+                return
+            resid = float(np.linalg.norm((A_c + lam * np.eye(n)) * M_c[None, :] - flux0))
+            resid /= float(np.linalg.norm(flux0))
+            if not np.all(M_c > 0) or resid > 1e-6:
+                absent = "matrix_A_fn" if self.matrix_A_fn is None else (
+                    "masses_fn" if self.masses_fn is None else None)
+                why = f" {absent} was not given, so the model's fixed one was used." if absent else ""
                 raise ValueError(
                     f"masses_fn and matrix_A_fn are not consistent: at t={float(t):g} the "
-                    f"carbon balance (A(t) + lambda I) M(t) differs from the model's by "
-                    f"{resid:.2e} (relative; must be below 1e-6).{missing} {hint}"
+                    f"carbon fluxes differ from the model's by {resid:.2e} (relative; must be "
+                    f"below 1e-6, with all masses positive).{why} {hint}"
                 )
 
 
@@ -1821,14 +1811,14 @@ class DiffraxSolver(_AdaptiveODESolver):
     reservoir masses ``M_c(t)`` / transition matrices ``A(t)`` (e.g. industrial
     fossil-fuel Suess dilution).
 
-    ``masses_fn`` and ``matrix_A_fn`` must be given together and be consistent: the
-    carbon fluxes are held fixed while the masses change, so
-    ``(A(t) + lambda I) @ M(t)`` must equal the model's own
-    ``(A0 + lambda I) @ M0`` (``lambda`` the decay constant), i.e.
-    ``A(t) = K0 * (M0 / M(t)) - lambda * I``. A ``ValueError`` saying what to pass is
-    raised at solve time if only one is given, the shapes are wrong, or the balance
-    fails by more than ``1e-6`` (relative), checked at the first, middle and last time
-    requested.
+    `masses_fn` and `matrix_A_fn` must be a consistent pair. The gross carbon fluxes are
+    held fixed while the masses change, so `(A(t) + lambda I) * M(t)[None, :]` must equal
+    the model's own `(A0 + lambda I) * M0[None, :]` (`lambda` the decay constant), i.e.
+    `A(t) = (A0 + lambda I) * (M0 / M(t))[None, :] - lambda I`. Giving only one callback is
+    fine only if it agrees with the model's fixed partner (for example a constant
+    `masses_fn`). At solve time a `ValueError` saying what to pass is raised if the
+    shapes are wrong, a mass is not positive, or the fluxes differ by more than `1e-6`
+    of their norm, checked at the first, middle and last time requested.
     """
 
     method: str = eqx.field(static=True)
@@ -2049,8 +2039,8 @@ class ModaxSolver(_AdaptiveODESolver):
     per-particle scalar log-likelihoods with a ``@jax.custom_vjp`` rule backed by
     forward-mode ``jvp`` / ``jacfwd``.
 
-    ``masses_fn`` and ``matrix_A_fn`` must be given together and be consistent, with the
-    same rule and error as :class:`DiffraxSolver`: ``A(t) = K0 * (M0 / M(t)) - lambda * I``.
+    `masses_fn` and `matrix_A_fn` must be a consistent pair, with the same rule and error
+    as [DiffraxSolver][ticktack.solvers.DiffraxSolver].
     """
 
     method: str = eqx.field(static=True)
@@ -2101,6 +2091,7 @@ class ModaxSolver(_AdaptiveODESolver):
         y0: ArrayLike | None = None,
     ) -> jax.Array:
         t_arr = jnp.atleast_1d(jnp.asarray(t_eval, dtype=jnp.float64)).reshape(-1)
+        self._check_masses_matrix_consistent(cbm, t_arr)
         if self._custom_backend_fn is not None:
             return self._custom_backend_fn(
                 cbm,
@@ -2112,7 +2103,6 @@ class ModaxSolver(_AdaptiveODESolver):
                 y0=y0,
             )
 
-        self._check_masses_matrix_consistent(cbm, t_arr)
         modax = _load_modax_module()
         ivp = _prepare_ode_ivp(
             cbm,

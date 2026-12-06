@@ -28,7 +28,7 @@ def test_correlation_shorter_than_a_year_warns(cls):
     with pytest.warns(UserWarning, match="shorter than one year") as rec:
         cls.zeros(1000.0, 1100.0, n_grid=101, length_yr=0.4)
     msg = str(rec[0].message)
-    assert "0.4" in msg and "annual" in msg
+    assert "0.69" in msg and "annual" in msg  # default order 2: textbook length = sqrt(3) * 0.4
 
 
 def test_correlation_shorter_than_knot_spacing_warns():
@@ -115,3 +115,66 @@ def test_wrong_shape_raises():
             DiffraxSolver("Tsit5", masses_fn=lambda t: masses_at(t)[:-1], matrix_A_fn=matrix_A_at),
             g15,
         )
+
+
+# ------------------------------------------------- review follow-ups (Carbon)
+
+def test_matern_uses_textbook_length_scale():
+    # order=2: length_scale = sqrt(3) * length_yr = 1.37 yr > 1, so no warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        F.GaussianField.zeros(1000.0, 1100.0, n_grid=101, kernel=F.MaternSpectrum(length_yr=0.79))
+    # order=3, length_scale=1.8: length_yr = 0.805, textbook length 1.8 > 1, so no warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        F.GaussianField.zeros(
+            1000.0, 1100.0, n_grid=101, kernel=F.MaternSpectrum(length_scale=1.8, order=3.0)
+        )
+
+
+def test_sum_kernel_checks_its_smooth_part_and_ignores_unused_default():
+    kernel = F.MaternSpectrum(length_yr=0.2) + F.QuasiPeriodicSpectrum(period_yr=11.0)
+    with pytest.warns(UserWarning, match="shorter than one year"):
+        F.GaussianField.zeros(1000.0, 1100.0, n_grid=101, kernel=kernel)
+    with warnings.catch_warnings():  # no smooth part: the unused length_yr=5 default is ignored
+        warnings.simplefilter("error")
+        F.GaussianField.zeros(
+            1000.0, 1400.0, n_grid=50, kernel=F.QuasiPeriodicSpectrum(period_yr=22.0)
+        )
+
+
+def test_warning_points_at_the_caller():
+    with pytest.warns(UserWarning) as rec:
+        F.GaussianField.zeros(1000.0, 1100.0, n_grid=101, length_yr=0.4)
+    assert rec[0].filename == __file__
+
+
+def test_strong_inconsistency_is_caught_even_with_big_sink_mass():
+    # +2% tropospheric dilution with the default matrix: the old norm scaling let this pass.
+    g15 = make_guttler15_fixed()
+    m0 = g15.reservoir_masses()
+    with pytest.raises(ValueError, match="not consistent"):
+        _solve(DiffraxSolver("Tsit5", masses_fn=lambda t: m0.at[1].mul(1.02)), g15)
+
+
+def test_zero_transport_matrix_is_caught():
+    g15, masses_at, _ = _suess_pair()
+    zero_A = -g15.decay_rate * jnp.eye(g15.n_boxes)
+    with pytest.raises(ValueError, match="not consistent"):
+        _solve(DiffraxSolver("Tsit5", masses_fn=masses_at, matrix_A_fn=lambda t: zero_A), g15)
+
+
+def test_sink_aware_pair_formula_passes():
+    g15, masses_at, _ = _suess_pair()
+    A0, m0, lam = g15.matrix_A(), g15.reservoir_masses(), g15.decay_rate
+    eye = jnp.eye(g15.n_boxes)
+    A_fn = lambda t: (A0 + lam * eye) * (m0 / masses_at(t))[None, :] - lam * eye
+    out = _solve(DiffraxSolver("Tsit5", masses_fn=masses_at, matrix_A_fn=A_fn), g15)
+    assert jnp.all(jnp.isfinite(out))
+
+
+def test_modax_checks_even_with_backend_fn():
+    g15, masses_at, _ = _suess_pair()
+    solver = ModaxSolver("Tsit5", masses_fn=masses_at, backend_fn=lambda *a, **k: 0.0)
+    with pytest.raises(ValueError, match="not consistent"):
+        _solve(solver, g15)
