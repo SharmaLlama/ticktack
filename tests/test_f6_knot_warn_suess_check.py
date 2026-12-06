@@ -168,7 +168,10 @@ def test_sink_aware_pair_formula_passes():
     g15, masses_at, _ = _suess_pair()
     A0, m0, lam = g15.matrix_A(), g15.reservoir_masses(), g15.decay_rate
     eye = jnp.eye(g15.n_boxes)
-    A_fn = lambda t: (A0 + lam * eye) * (m0 / masses_at(t))[None, :] - lam * eye
+
+    def A_fn(t):
+        return (A0 + lam * eye) * (m0 / masses_at(t))[None, :] - lam * eye
+
     out = _solve(DiffraxSolver("Tsit5", masses_fn=masses_at, matrix_A_fn=A_fn), g15)
     assert jnp.all(jnp.isfinite(out))
 
