@@ -1760,6 +1760,58 @@ class _AdaptiveODESolver(AbstractSolver):
     def _uses_time_varying_masses(self, cbm: CarbonBoxModel) -> bool:
         return self.has_time_varying_masses or _cbm_has_nonautonomous_masses(cbm)
 
+    def _check_masses_matrix_consistent(self, cbm: CarbonBoxModel, ts: jax.Array) -> None:
+        """Raise ``ValueError`` unless ``masses_fn`` and ``matrix_A_fn`` describe the same carbon cycle.
+
+        The carbon fluxes between reservoirs are held fixed while the masses change, so at
+        every time ``(A(t) + lambda I) @ M(t)`` must equal ``(A0 + lambda I) @ M0``, where
+        ``A0`` and ``M0`` are the model's own matrix and masses and ``lambda`` is the
+        radiocarbon decay constant. A ``masses_fn`` given without a matching
+        ``matrix_A_fn`` (or the reverse) breaks this, and the solver would silently
+        conserve the wrong amount of carbon. Checked at the first, middle and last time
+        requested; skipped when the times are traced (inside ``jit``).
+        """
+        if self.masses_fn is None and self.matrix_A_fn is None:
+            return
+        if isinstance(ts, jax.core.Tracer):
+            return
+        t_arr = np.asarray(ts, dtype=np.float64).ravel()
+        probes = [t_arr.min(), 0.5 * (t_arr.min() + t_arr.max()), t_arr.max()]
+        A0, M0 = cbm.matrix_A(), cbm.reservoir_masses()
+        n = M0.shape[0]
+        lam = float(cbm.decay_rate)
+        eye = jnp.eye(n, dtype=jnp.float64)
+        ref = (A0 + lam * eye) @ M0
+        scale = float(jnp.linalg.norm(A0 + lam * eye) * jnp.linalg.norm(M0)) + 1e-300
+        hint = (
+            f"Pass both together: masses_fn(t) -> reservoir masses (GtC), shape ({n},), and "
+            f"matrix_A_fn(t) -> state matrix A(t) (yr^-1), shape ({n}, {n}), built with the "
+            "carbon fluxes held fixed, A(t) = K0 * (M0 / M(t)) - lambda * I."
+        )
+        for t in probes:
+            tj = jnp.asarray(t, dtype=jnp.float64)
+            M_t, A_t = self._masses_at(cbm, tj), self._A_at(cbm, tj)
+            if M_t.shape != (n,) or A_t.shape != (n, n):
+                raise ValueError(
+                    f"masses_fn / matrix_A_fn give shapes {tuple(M_t.shape)} and "
+                    f"{tuple(A_t.shape)}, but this model has {n} reservoirs, so the shapes "
+                    f"must be ({n},) and ({n}, {n}). {hint}"
+                )
+            resid = float(jnp.linalg.norm((A_t + lam * eye) @ M_t - ref)) / scale
+            if resid > 1e-6:
+                missing = (
+                    " matrix_A_fn was not given, so the model's fixed matrix A was used."
+                    if self.matrix_A_fn is None
+                    else " masses_fn was not given, so the model's fixed masses were used."
+                    if self.masses_fn is None
+                    else ""
+                )
+                raise ValueError(
+                    f"masses_fn and matrix_A_fn are not consistent: at t={float(t):g} the "
+                    f"carbon balance (A(t) + lambda I) M(t) differs from the model's by "
+                    f"{resid:.2e} (relative; must be below 1e-6).{missing} {hint}"
+                )
+
 
 class DiffraxSolver(_AdaptiveODESolver):
     """General adaptive ODE solver backed by ``diffrax`` (``Tsit5`` or ``Kvaerno5``).
@@ -1768,6 +1820,15 @@ class DiffraxSolver(_AdaptiveODESolver):
     reference against :class:`ExactLinearSolver`) and non-autonomous time-varying
     reservoir masses ``M_c(t)`` / transition matrices ``A(t)`` (e.g. industrial
     fossil-fuel Suess dilution).
+
+    ``masses_fn`` and ``matrix_A_fn`` must be given together and be consistent: the
+    carbon fluxes are held fixed while the masses change, so
+    ``(A(t) + lambda I) @ M(t)`` must equal the model's own
+    ``(A0 + lambda I) @ M0`` (``lambda`` the decay constant), i.e.
+    ``A(t) = K0 * (M0 / M(t)) - lambda * I``. A ``ValueError`` saying what to pass is
+    raised at solve time if only one is given, the shapes are wrong, or the balance
+    fails by more than ``1e-6`` (relative), checked at the first, middle and last time
+    requested.
     """
 
     method: str = eqx.field(static=True)
@@ -1844,6 +1905,7 @@ class DiffraxSolver(_AdaptiveODESolver):
         y0: ArrayLike | None = None,
     ) -> jax.Array:
         t_arr = jnp.atleast_1d(jnp.asarray(t_eval, dtype=jnp.float64))
+        self._check_masses_matrix_consistent(cbm, t_arr)
         ivp = _prepare_ode_ivp(
             cbm, production, t_arr, q_std=q_std, alpha_unit=alpha_unit, t0=t0, y0=y0
         )
@@ -1870,6 +1932,7 @@ class DiffraxSolver(_AdaptiveODESolver):
             t_starts, t_ends, sub_weights
         )
         all_bounds = jnp.concatenate([a_flat, b_flat])
+        self._check_masses_matrix_consistent(cbm, all_bounds)
         ivp = _prepare_ode_ivp(
             cbm, production, all_bounds, q_std=q_std, alpha_unit=alpha_unit, t0=t0, y0=y0
         )
@@ -1890,6 +1953,7 @@ class DiffraxSolver(_AdaptiveODESolver):
         w_2d: jax.Array | None, suess_params: _SuessParams,
     ) -> jax.Array:
         all_bounds = jnp.concatenate([a_flat, b_flat])
+        self._check_masses_matrix_consistent(prob.cbm, all_bounds)
         ivp = _prepare_ode_ivp(
             prob.cbm, prob.production, all_bounds,
             q_std=prob.q_std, alpha_unit=prob.alpha_unit, t0=prob.t0, y0=prob.y0,
@@ -1984,6 +2048,9 @@ class ModaxSolver(_AdaptiveODESolver):
     Apple Silicon without CUDA, and provides :meth:`wrap_log_likelihood` to equip
     per-particle scalar log-likelihoods with a ``@jax.custom_vjp`` rule backed by
     forward-mode ``jvp`` / ``jacfwd``.
+
+    ``masses_fn`` and ``matrix_A_fn`` must be given together and be consistent, with the
+    same rule and error as :class:`DiffraxSolver`: ``A(t) = K0 * (M0 / M(t)) - lambda * I``.
     """
 
     method: str = eqx.field(static=True)
@@ -2045,6 +2112,7 @@ class ModaxSolver(_AdaptiveODESolver):
                 y0=y0,
             )
 
+        self._check_masses_matrix_consistent(cbm, t_arr)
         modax = _load_modax_module()
         ivp = _prepare_ode_ivp(
             cbm,

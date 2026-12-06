@@ -842,8 +842,46 @@ class CorrelatedFieldSpectrum(SpectralKernel):
 # =============================================================================
 
 
+def _warn_if_subyear_structure(name: str, length_yr: Any, dt: float, n_grid: int) -> None:
+    """Warn when the prior asks for structure a uniform knot field cannot represent.
+
+    A knot field is piecewise linear between knots and compared with annual tree-ring
+    data, so it cannot resolve variation shorter than one year or shorter than the knot
+    spacing ``dt``. Skipped silently when ``length_yr`` is traced (inside ``jit``/``grad``).
+    """
+    try:
+        length = float(length_yr)
+    except (TypeError, jax.errors.ConcretizationTypeError):
+        return
+    if not math.isfinite(length):
+        return
+    if length < 1.0:
+        warnings.warn(
+            f"{name}: correlation length {length:g} yr is shorter than one year. Tree-ring "
+            "data are annual, so a knot field cannot resolve or be constrained on that scale. "
+            "Use length_yr >= 1, or for a sub-annual event such as a Miyake spike use a "
+            "parametric spike production term (MiyakeSpike) instead of a knot field.",
+            UserWarning,
+            stacklevel=4,
+        )
+    elif length < dt:
+        warnings.warn(
+            f"{name}: correlation length {length:g} yr is shorter than the knot spacing "
+            f"({dt:.3g} yr), so the knots cannot represent the structure you asked for. "
+            f"Raise n_grid (about {math.ceil((n_grid - 1) * dt / length) + 1} knots for this "
+            "span) or use a longer length_yr.",
+            UserWarning,
+            stacklevel=4,
+        )
+
+
 class _FieldBase(ProductionTerm):
-    """Shared base class for standardized DCT-II IFT signal fields."""
+    """Shared base class for standardized DCT-II IFT signal fields.
+
+    A knot field cannot represent structure finer than its knot spacing, or finer than
+    one year (tree-ring data are annual). Constructing one with a correlation length
+    ``length_yr`` below either limit emits a ``UserWarning`` saying what to change.
+    """
 
     latent: jax.Array
     sigma: jax.Array
@@ -893,6 +931,12 @@ class _FieldBase(ProductionTerm):
         self.kernel = kernel
         self.zero_mode = bool(zero_mode)
         self.template = tmpl
+        _warn_if_subyear_structure(
+            type(self).__name__,
+            kernel.length_yr if kernel is not None and hasattr(kernel, "length_yr") else length_yr,
+            (t1 - t0) / float(z.shape[0] - 1),
+            z.shape[0],
+        )
 
     @classmethod
     def zeros(
