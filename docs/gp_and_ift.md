@@ -99,11 +99,26 @@ All spectral kernels inherit from `SpectralKernel` (`zodiax.Base`) and compose a
 
 | Kernel Class | Spectral Density $S(\omega)$ | Physical Role |
 | :--- | :--- | :--- |
-| `MaternSpectrum(sigma, length_yr, order, *, learn_order=False)` | $\propto \big(1 + \ell^2 \lambda_j\big)^{-\text{order}}$ (`order` $= 1, 2, 3$ for Matérn-$1/2$, $3/2$, $5/2$, or continuous `order > 0.5`) | Rough (`order=1` OU) to differentiable (`order=2, 3`) aperiodic cosmic-ray continuum |
+| `MaternSpectrum(sigma, length_yr, order, *, learn_order=False, length_scale=None)` | $\propto \big(1 + \ell^2 \lambda_j\big)^{-\text{order}}$ (`order` $= 1, 2, 3$ for Matérn-$1/2$, $3/2$, $5/2$, or continuous `order > 0.5`) | Rough (`order=1` OU) to differentiable (`order=2, 3`) aperiodic cosmic-ray continuum |
 | `SquaredExpSpectrum(sigma, length_yr)` | $\propto \exp(-\tfrac{1}{2}\ell^2 \lambda_j)$ | Smooth multi-century geomagnetic / Hallstatt baseline modulation |
 | `QuasiPeriodicSpectrum(sigma, period_yr, quality)` | $\propto \big[(\lambda_j - \omega_0^2)^2 + \omega_0^2 \lambda_j / Q^2\big]^{-1}$ ($\omega_0 = 2\pi / P_{\text{yr}}$, quality factor $Q$) | 11-year Schwabe (`period_yr=11.0`) or 22-year Hale damped-oscillator solar modulation |
 | `CorrelatedFieldSpectrum(sigma, slope, log_deviations, *, n_modes=4, flexibility=0.5)` | Power-law slope plus integrated cosine log-amplitude basis on $\ln\omega$ | Non-parametric power-spectrum slope and deviation learning ([Arras et al. 2022](https://doi.org/10.1038/s41550-021-01548-0)) |
 | `SumSpectrum((k1, k2, ...))` | $\sum_m S_m(\omega)$ (`k1 + k2`) | Multi-scale continuum + solar cycle (`MaternSpectrum + QuasiPeriodicSpectrum`) |
+
+
+#### Which length scale is `length_yr`? (Matérn kernels)
+
+Textbooks (for example Rasmussen & Williams 2006, eq. 4.14) write the Matérn kernel in terms of a length scale $\rho$ through $\sqrt{2\nu}\,r/\rho$, where $r$ is the separation in years and $\nu = \text{order} - \tfrac12$ sets the smoothness. ticktack's `length_yr` is $\ell$ in $(1 + \ell^2 \lambda_j)^{-\text{order}}$, which is the same family with a different bookkeeping of the length:
+
+$$\rho = \sqrt{2\nu}\;\ell, \qquad\text{i.e. }\; \texttt{length\_scale} = \sqrt{2\nu}\times\texttt{length\_yr}.$$
+
+| `order` | Matérn $\nu$ | textbook length / `length_yr` |
+| :--- | :--- | :--- |
+| 1 | 1/2 (exponential, OU) | 1 (identical) |
+| 2 | 3/2 | $\sqrt{3} \approx 1.73$ |
+| 3 | 5/2 | $\sqrt{5} \approx 2.24$ |
+
+In plain words: at fixed smoothness the textbook length is `length_yr` stretched by a factor that grows with `order`. If you have a length from a paper or another Gaussian-process package, pass it as `MaternSpectrum(length_scale=...)` and ticktack converts it to `length_yr` for you; pass one name or the other, never both, and use a fixed `order` (not `learn_order=True`). Defaults and results for existing code that uses `length_yr` are unchanged. `order=inf` (the squared-exponential limit) drops the factor, and `SquaredExpSpectrum(length_yr)` already is the textbook squared-exponential length scale, so it has no `length_scale` argument. Fitted kernels (`optimize_gp_kernel`, `select_gp_kernel`) place the length hyperprior (`DEFAULT_LOG_LENGTH_PRIOR`, median 5 yr) on `log(length_yr)`, so for `order = 1, 2, 3` its median corresponds to a textbook length of about 5.0, 8.7 and 11.2 yr; reports show `length_yr`, and `kernel.length_scale` gives the textbook value for a fitted `MaternSpectrum`. The conversion is checked against the closed-form Matérn correlation in `tests/test_f4_matern_length_scale.py`.
 
 ---
 
