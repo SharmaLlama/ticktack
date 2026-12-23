@@ -278,9 +278,9 @@ class RadiocarbonModel(zdx.Base):
                 delta_lab_flat = 0.0
 
             use_cache = not self.solver._uses_time_varying_masses(self.cbm)
-            uniq_cache = getattr(dataset, "_uniq_subwindows", None) if use_cache else None
-            if uniq_cache is not None:
-                uniq_a, uniq_b, inv_idx, m_c = uniq_cache
+            shared = dataset._shared_subwindows() if use_cache else None
+            if shared is not None:
+                uniq_a, uniq_b, inv_idx = shared
                 dy_uniq = self.solver.solve_delta_binned(
                     self.cbm,
                     self.production,
@@ -289,10 +289,10 @@ class RadiocarbonModel(zdx.Base):
                     q_std=self.q_std,
                     alpha_unit=self.alpha_unit,
                 )
-                n_tot = all_w.shape[0]
+                n_tot, m_max = all_w.shape
                 w_norm = all_w / jnp.sum(all_w, axis=-1, keepdims=True)
                 dy_sub = dy_uniq[jnp.asarray(inv_idx, dtype=jnp.int32)].reshape(
-                    n_tot, m_c, -1
+                    n_tot, m_max, -1
                 )
                 dy_binned = jnp.sum(w_norm[:, :, None] * dy_sub, axis=1)
                 pred_flat = _delta_y_to_d14c(

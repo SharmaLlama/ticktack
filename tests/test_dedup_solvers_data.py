@@ -112,7 +112,7 @@ def test_dataset_padded_subwindows_shapes_edge_bounds_and_zero_weights() -> None
     # Row weights sum to unity across all observations
     np.testing.assert_allclose(jnp.sum(all_w, axis=1), 1.0, atol=1e-15)
     # Repeated padded bounds trigger the deduplication cache
-    assert ds._uniq_subwindows is not None
+    assert ds._shared_subwindows() is not None
 
 
 def test_predict_d14c_heterogeneous_dataset_matches_per_series_all_solvers() -> None:
@@ -296,7 +296,7 @@ def test_suess_dilution_diffrax_modax_and_scipy_oracle(relative_to: str) -> None
     # Guard against uniq_cache bypassing Suess dilution in RadiocarbonModel.predict_d14c
     if relative_to == "standard":
         ds_suess = _heterogeneous_dataset(np.array([1904.0, 1905.0, 1906.0]))
-        assert ds_suess._uniq_subwindows is not None
+        assert ds_suess._shared_subwindows() is not None
         # Ramp starts after the dataset's earliest observation so dataset and per-series share t0
         def late_masses(t: jax.Array) -> jax.Array:
             ramp = jnp.maximum(t - 1905.0, 0.0)
