@@ -1709,7 +1709,7 @@ class _AdaptiveODESolver(AbstractSolver):
 
     masses_fn: Callable[[jax.Array], jax.Array] | None = eqx.field(static=True)
     matrix_A_fn: Callable[[jax.Array], jax.Array] | None = eqx.field(static=True)
-    t_equilibrium: float | None = eqx.field(static=True)
+    t_equilibrium: float = eqx.field(static=True)  # +inf when not given
 
     def _A_at(self, cbm: CarbonBoxModel, t: jax.Array) -> jax.Array:
         return self.matrix_A_fn(t) if self.matrix_A_fn is not None else cbm.matrix_A_at(t)
@@ -1786,9 +1786,7 @@ class _AdaptiveODESolver(AbstractSolver):
         terms = _unpack_terms(production)
 
         eff_t0 = ts_sorted[0] if (t0 is None and y0 is not None) else t0
-        earliest = ts_sorted[0]
-        if self.t_equilibrium is not None:
-            earliest = jnp.minimum(earliest, self.t_equilibrium)
+        earliest = jnp.minimum(ts_sorted[0], self.t_equilibrium)
         t_start, step_ts, jump_ts = _collect_initial_time_and_events(
             terms, earliest, ts_sorted[-1], eff_t0
         )
@@ -1875,7 +1873,7 @@ class DiffraxSolver(_AdaptiveODESolver):
         self.dt0 = None if dt0 is None else float(dt0)
         self.masses_fn = masses_fn
         self.matrix_A_fn = matrix_A_fn
-        self.t_equilibrium = None if t_equilibrium is None else float(t_equilibrium)
+        self.t_equilibrium = math.inf if t_equilibrium is None else float(t_equilibrium)
 
     def _make_diffrax_solver(self) -> diffrax.AbstractSolver:
         if self.method == "Tsit5":
@@ -2094,7 +2092,7 @@ class ModaxSolver(_AdaptiveODESolver):
         self.masses_fn = masses_fn
         self.matrix_A_fn = matrix_A_fn
         self._custom_backend_fn = backend_fn
-        self.t_equilibrium = None if t_equilibrium is None else float(t_equilibrium)
+        self.t_equilibrium = math.inf if t_equilibrium is None else float(t_equilibrium)
 
     @staticmethod
     def wrap_log_likelihood(
