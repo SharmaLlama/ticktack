@@ -51,7 +51,7 @@ def _ratios(base, data):
 
 
 def _scale(data, tau):
-    years = np.concatenate([np.asarray(s.years_ce) for s in data.series])
+    years = np.concatenate([np.asarray(s.t_starts + s.t_ends) / 2.0 for s in data.series])
     f14c = np.exp((1950.0 - years) / 8267.0) * (1.0 + np.asarray(data.d14c_flat) / 1000.0)
     return np.sqrt(np.asarray(data.sigma_flat) ** 2 + (1000.0 * tau) ** 2 * f14c)
 
@@ -174,3 +174,13 @@ def test_requests_without_a_closed_form_are_refused(base, data):
         )
     with pytest.raises(ValueError, match="tau"):
         tt.ErrorModel(LABS, tau=-1.0)
+
+
+@pytest.mark.parametrize("width", ["tau", "lab_sd", "series_sd"])
+def test_gradient_is_zero_at_zero_width(base, data, width):
+    def log_likelihood(value):
+        widths = {"tau": 0.002, "lab_sd": 1.0, "series_sd": 1.0, width: value}
+        em = tt.ErrorModel(LABS, **widths)
+        return tt.marginal_log_likelihood(_with(base, em), data)
+
+    assert float(jax.grad(log_likelihood)(0.0)) == pytest.approx(0.0, abs=1e-8)

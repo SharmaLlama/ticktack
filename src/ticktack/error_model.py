@@ -163,7 +163,7 @@ def observation_sigma(
     quadrature. For Student-t errors it is the scale of the distribution, not its
     standard deviation. The extra scatter of a measurement is
     ``1000 * tau * sqrt(F14C)``, where ``F14C = exp((1950 - year) / 8267) *
-    (1 + d14c / 1000)`` is found from the measured value and its year label.
+    (1 + d14c / 1000)`` is found from the measured value and the middle of its stored growth window.
     """
     sigma = _sigma_with_jitter(dataset.sigma_flat, sigma_jitter)
     if error_model is None:
@@ -178,6 +178,6 @@ def observation_sigma(
             LAB_SCATTER_SPREAD * error_model.lab_scatter_z[error_model.lab_of_series]
         )
         tau = per_series[dataset.series_indices]
-    years = jnp.concatenate([s.years_ce for s in dataset.series])
+    years = jnp.concatenate([0.5 * (s.t_starts + s.t_ends) for s in dataset.series])
     f14c = jnp.exp((1950.0 - years) / 8267.0) * (1.0 + dataset.d14c_flat / 1000.0)
     return jnp.sqrt(jnp.square(sigma) + jnp.square(tau * 1000.0) * f14c)

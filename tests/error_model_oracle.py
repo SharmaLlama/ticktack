@@ -39,7 +39,7 @@ def age_factor(year):
 def overdispersion_scale(delta, year=None, age=None):
     """g = 1000 sqrt(a (1 + delta/1000)), permil.
 
-    A variance tau^2 F in F14C (Heaton et al. 2020, Radiocarbon 62, 757),
+    A variance tau^2 F in F14C (Heaton et al. 2020, Radiocarbon 62, 821),
     with F = (1 + delta/1000) / a, maps to the variance tau^2 g^2 in Delta14C.
 
     delta is the observed Delta14C (permil).  Give either `year` (astronomical
