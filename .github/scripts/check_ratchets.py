@@ -6,6 +6,9 @@ Checks:
 3. Carbon shape-exemption comment validation (``# shape-exempt(carbon): <reason>``).
 4. Optional PR changed-source-line scope warning, Gate 5 Claude-review notice,
    and new/edited function shape limits (<=80 AST code lines, <=8 parameters).
+5. On a PR, a changed ratchet baseline or golden tolerance travels alone: nothing else
+   under ``src/`` or ``tests/`` changes unless the PR body gives a
+   ``Tolerance-change-reason:``.
 """
 
 from __future__ import annotations
@@ -37,6 +40,12 @@ REASON_PATTERN = re.compile(
     r"^\s*(?:[-*]\s*)?Line-budget-reason:\s*(.*?)\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
+TOLERANCE_REASON_PATTERN = re.compile(
+    r"^\s*(?:[-*]\s*)?Tolerance-change-reason:[ \t]*(.*?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+RATCHETS_PATH = ".github/ci_ratchets.json"
+GOLDEN_PATH = "tests/golden/reference.json"
 HUNK_PATTERN = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 HTML_COMMENT_PATTERN = re.compile(r"<!--.*?-->", re.DOTALL)
 
@@ -112,10 +121,12 @@ def count_src_code_lines(src_dir: Path) -> tuple[int, dict[str, int]]:
     return sum(per_file.values()), per_file
 
 
-def extract_line_budget_reason(pr_body: str) -> str | None:
-    """Return a non-placeholder ``Line-budget-reason:`` explanation from ``pr_body``, or None."""
+def extract_line_budget_reason(
+    pr_body: str, pattern: re.Pattern[str] = REASON_PATTERN
+) -> str | None:
+    """Return a non-placeholder ``Line-budget-reason:`` (or ``pattern``) explanation, or None."""
     cleaned = HTML_COMMENT_PATTERN.sub("", pr_body)
-    for match in REASON_PATTERN.finditer(cleaned):
+    for match in pattern.finditer(cleaned):
         candidate = match.group(1).strip()
         if candidate.lower() in PLACEHOLDER_REASONS:
             continue
@@ -521,6 +532,61 @@ def check_changed_function_shapes(
     return failures
 
 
+def _json_at(repo_root: Path, ref: str, rel_path: str) -> dict:
+    text = _git_show_text(repo_root, ref, rel_path)
+    return json.loads(text) if text else {}
+
+
+def _moved_tolerances(base: dict, head: dict) -> list[str]:
+    """Golden keys present on both sides whose ``rtol`` changed."""
+    new = head.get("tolerances", {})
+    return [
+        f"golden tolerance {entry}.{key}"
+        for entry, keys in base.get("tolerances", {}).items()
+        for key, tol in keys.items()
+        if key in new.get(entry, {}) and new[entry][key]["rtol"] != tol["rtol"]
+    ]
+
+
+def check_tolerance_isolation(repo_root: Path, base_ref: str, pr_body: str) -> list[str]:
+    """Fail when a baseline or golden tolerance changes together with code or tests."""
+    merge_base = _git_merge_base(repo_root, base_ref)
+    proc = subprocess.run(
+        ["git", "diff", "--name-only", "--no-renames", f"{merge_base}..HEAD"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    changed = proc.stdout.splitlines()
+    base_cfg = _json_at(repo_root, merge_base, RATCHETS_PATH)
+    head_cfg = _json_at(repo_root, "HEAD", RATCHETS_PATH)
+    moved = [
+        f"{RATCHETS_PATH}:{key}"
+        for key, value in base_cfg.items()
+        if key != "baseline_commit" and head_cfg.get(key) != value
+    ]
+    others = [p for p in changed if p.startswith(("src/", "tests/")) and p != GOLDEN_PATH]
+    if GOLDEN_PATH in changed:
+        base_golden = _json_at(repo_root, merge_base, GOLDEN_PATH)
+        head_golden = _json_at(repo_root, "HEAD", GOLDEN_PATH)
+        moved += _moved_tolerances(base_golden, head_golden)
+        entries = head_golden.get("entries", {})
+        if any(entries.get(n) != v for n, v in base_golden.get("entries", {}).items()):
+            others.append(f"{GOLDEN_PATH} (reference values)")
+    if not moved or not others:
+        return []
+    reason = extract_line_budget_reason(pr_body, TOLERANCE_REASON_PATTERN)
+    if reason:
+        print(f"Baseline/tolerance change alongside other changes justified: {reason}")
+        return []
+    return [
+        f"Baselines or tolerances changed ({', '.join(moved[:5])}) together with other changes "
+        f"({', '.join(others[:5])}). Move them to their own PR, or add a "
+        "'Tolerance-change-reason: ...' line to the PR body."
+    ]
+
+
 def _check_pr_scope(
     repo_root: Path,
     base_ref: str,
@@ -598,6 +664,7 @@ def check_ratchets(
     failures.extend(check_shape_exemptions(pkg_dir))
 
     if opts.base_ref:
+        failures.extend(check_tolerance_isolation(repo_root, opts.base_ref, opts.pr_body))
         failures.extend(_check_pr_scope(repo_root, opts.base_ref, cfg, opts.fail_on_pr_size))
         max_fn_lines = int(cfg.get("max_function_code_lines", DEFAULT_MAX_FUNCTION_CODE_LINES))
         max_fn_params = int(cfg.get("max_function_params", DEFAULT_MAX_FUNCTION_PARAMS))
