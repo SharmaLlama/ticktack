@@ -705,7 +705,8 @@ def test_log_gaussian_w_grid_whitening_matches_dense_oracle() -> None:
             + np.eye(n_grid, dtype=np.float64)
         )
         np.testing.assert_allclose(g_wh, g_oracle, rtol=1e-11, atol=1e-11)
-        np.testing.assert_allclose(hess_wh, hess_oracle, rtol=1e-11, atol=1e-11)
+        # Solve error scales with the matrix (entries of order 40), not with each element.
+        np.testing.assert_allclose(hess_wh, hess_oracle, rtol=1e-11, atol=5e-11)
         _, ld_wh = np.linalg.slogdet(hess_wh)
         _, ld_or = np.linalg.slogdet(hess_oracle)
         assert math.isclose(float(ld_wh), float(ld_or), rel_tol=1e-11, abs_tol=1e-11)

@@ -259,7 +259,10 @@ def test_diffrax_autonomous_miyake_and_gridded_eager_jit_grad() -> None:
             assert float(v_eager) == pytest.approx(float(v_ref), rel=1e-9, abs=1e-9)
             assert float(v_jit) == pytest.approx(float(v_eager), rel=1e-12, abs=1e-12)
             np.testing.assert_allclose(g_eager, g_ref, rtol=1e-5, atol=1e-7)
-            np.testing.assert_allclose(g_jit, g_eager, rtol=1e-8, atol=1e-8)
+            # The boxcar's jumps make adaptive step choices depend on rounding: jit and eager
+            # gradients differ by ~1e-7, below their 2e-6 error against the exact solver.
+            jit_rtol = 5e-7 if profile == "boxcar" else 1e-8
+            np.testing.assert_allclose(g_jit, g_eager, rtol=jit_rtol, atol=1e-8)
 
     # GriddedProduction pointwise & binned forward + gradient parity vs ExactLinearSolver
     t_grid = jnp.linspace(773.2, 777.2, 21, dtype=jnp.float64)

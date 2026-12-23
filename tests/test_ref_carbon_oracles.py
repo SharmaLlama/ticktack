@@ -1243,7 +1243,8 @@ class TestMarginalLikelihoodIndependentDenseMVN:
 
         lp = tt.linear_posterior(model, ds, cfg, sigma_jitter=0.15)
         k_c = ref.post_mean_canon.shape[0]
-        np.testing.assert_allclose(np.asarray(lp.coeff_mean[:k_c]), ref.post_mean_canon, rtol=1e-11, atol=1e-11)
+        # Solve error scales with the vector (entries up to about 16), not with each element.
+        np.testing.assert_allclose(np.asarray(lp.coeff_mean[:k_c]), ref.post_mean_canon, rtol=1e-11, atol=1e-10)
         np.testing.assert_allclose(
             np.asarray(lp.coeff_cov[:k_c, :k_c]), ref.post_cov_canon, rtol=1e-11, atol=1e-11
         )

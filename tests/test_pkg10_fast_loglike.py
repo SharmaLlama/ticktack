@@ -265,7 +265,8 @@ def test_static_joint_modes_equiv_and_grad(
         multi_series_dataset.d14c_flat
         - m_eval.predict_d14c(multi_series_dataset, offsets=None, concat=True)
     )
-    np.testing.assert_allclose(resid_fast, resid_ref, rtol=1e-14, atol=1e-13)
+    # Residuals are in per mil: one ulp of the activity ratio times 1000 is 2.2e-13.
+    np.testing.assert_allclose(resid_fast, resid_ref, rtol=1e-14, atol=5e-13)
 
     off_cfg = _offset_only_cfg(cfg)
     X_np, pm_np, ps_np = (
