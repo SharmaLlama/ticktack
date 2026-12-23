@@ -37,12 +37,16 @@ pip install -e ".[dev]"
 
 ## Testing, Linting, & Documentation
 
-Run the test suite and linter before opening a pull request:
+Run the linter and the tests your change can reach before opening a pull request. The last
+command lists them:
 
 ```bash
-pytest
-ruff check src tests
+ruff check src tests .github/scripts
+pytest tests/golden tests/v1_reference
+python .github/scripts/ci_tiers.py plan --mode select --base-ref origin/main --out /tmp/plan.json
 ```
+
+A bare `pytest` runs everything, which takes over an hour and a half.
 
 Build the documentation site in strict mode to verify that all `mkdocstrings` cross-references, internal links, and MathJax blocks resolve without warnings:
 
@@ -62,18 +66,59 @@ mkdocs serve
 Every pull request passes through six ordered gates so that an error must get past deterministic checks, a same-family independent reviewer, and (for core science or large changes) a cross-family reviewer before merge.
 
 1. **Scope.** One purpose per PR, at most ~400 changed `src/ticktack/` code lines (tests, notebooks, and docs excluded), linked to a written task or issue. Split larger changes into independent PRs. Bug fixes start with a test that fails before the fix and passes after it.
-2. **Continuous integration.** All CI checks must pass:
-   - `ruff check src tests` plus the complexity ratchet (`C901`, `PLR0912`, `PLR0913`, `PLR0915` violations must not exceed `.github/ci_ratchets.json`).
-   - Source code line budget (`src/ticktack/**/*.py` non-docstring, non-comment code lines must not exceed `.github/ci_ratchets.json` unless the PR description includes a non-empty `Line-budget-reason:` justification).
-   - Function shape ratchet for new or edited functions in `src/ticktack/` ($\le 80$ AST code lines and $\le 8$ parameters excluding `self`/`cls`, with a monotonic ceiling on pre-existing oversized legacy functions so bugfixes and shrink refactors pass while any growth fails, unless carrying a Carbon-approved `# shape-exempt(carbon): <reason>` comment with a specific $\ge 15$-character technical reason).
-   - `pytest` with coverage reporting and the coverage floor in `.github/ci_ratchets.json`.
-   - Public-surface snapshot (`tests/test_public_surface.py` fails if `ticktack.__all__` changes without updating `tests/public_surface_snapshot.json`).
-   - Execution of a fast subset of `notebooks/v2/docs_examples/`.
-   - Trial merge against every other open PR targeting the same base branch that modifies any overlapping file, running `ruff` and `pytest` on clean merges to catch silent semantic clashes.
+2. **Continuous integration.** The pull-request tier must pass. See [CI tiers](#ci-tiers).
 3. **Evidence table.** The PR description includes an Evidence Table (`| Claim | Verification (test name or command + output) |`). Every factual, numerical, or behavioural claim maps to a test name or a command and its output; claims without a row are deleted.
 4. **Independent Carbon review.** An instance that did not write the code reviews the PR given only the diff and a five-line statement of intent (not the author's summary or conclusions). Its job is to write failing tests, not opinions. Reviewer output lists findings most severe first (`file:line`, what is wrong, and a concrete failing case or why it is only a suspicion), followed by an explicit list of what was not checked.
 5. **Claude review.** Required for any PR touching `cbm.py`, `fields.py`, `fisher.py`, `kalman.py`, `likelihood.py`, `linear.py`, or `solvers.py`, and for any PR changing more than 200 `src/ticktack/` code lines. Apply the `needs-claude-review` label and stop; Ben starts the Claude session (Sonnet by default). Mechanical PRs outside those modules and within 200 changed source lines need only Gates 1–4. Conversely, code written by Claude receives an independent Carbon review before Ben sees it.
 6. **Ben merges.** Agents never merge pull requests; Ben merges once all applicable gates are satisfied.
+
+## CI tiers
+
+Tests run in two tiers. The pull-request tier is quick and required. The full tier runs
+everything and is the backstop for whatever the quick tier leaves out.
+
+### Pull-request tier (every pull request)
+
+- `ruff check src tests .github/scripts`.
+- The ratchets (`.github/scripts/check_ratchets.py`):
+  - complexity violations and source lines do not exceed `.github/ci_ratchets.json` (more lines
+    need a `Line-budget-reason:` line in the PR description);
+  - new or edited functions in `src/ticktack/` have at most 80 code lines and 8 parameters, and
+    every `# shape-exempt(carbon):` comment gives a specific reason;
+  - a change to a number in `.github/ci_ratchets.json`, or to an existing golden tolerance, comes
+    in a pull request that changes nothing else in `src/` or `tests/`. If it cannot, add a
+    `Tolerance-change-reason:` line to the description.
+- The golden suite, the comparison with v1.1.0 and the public-surface snapshot.
+- The tests that refer directly to the modules you changed. A change to `_utils.py`,
+  `constants.py`, `__init__.py`, a `conftest.py`, `pyproject.toml`, anything under `.github/`, or
+  a file the script cannot map runs the whole suite (then with the coverage floor).
+- The fast notebooks, when `src/`, `docs/` or `notebooks/` change.
+- A trial merge with every open pull request that touches the same files, running the same choice
+  of tests for both sets of changes.
+
+The tests run in parallel jobs, and a final step checks that every planned test ran once.
+The quick tier does not follow imports inside `src/`: a change to `solvers.py` does not run a
+test that only reaches the solver through another module. Add the `full-ci` label when that
+matters.
+
+### Full tier (nightly, on demand, or labelled `full-ci`)
+
+The whole of `tests/` with the coverage floor, all eleven notebooks under `notebooks/v2/`, and
+the golden suite on macOS. It runs every night on `main`, from the Actions tab (workflow *full*),
+and on any pull request labelled `full-ci`. A failed run on `main` opens or updates the issue
+*Nightly full suite failing*, and the next green run closes it. The notebooks under
+`notebooks/tests/` are v1.1 scratch work and are not run.
+
+`.github/test_durations.json` only balances the parallel jobs; a missing or stale entry never
+skips a test. To refresh it, download the `results-*` artifacts of a full run into one folder
+and run `python .github/scripts/ci_tiers.py durations --results <folder>`.
+
+### Branch protection
+
+Require one check: **`pr-gate`**. It passes only when the lint and ratchet job, every test job,
+the notebooks (when needed) and the trial merge have passed. Do not require the individual
+jobs, whose names change with the number of parallel jobs, nor those of the *full* workflow,
+which most pull requests skip.
 
 ## Code Shape Rules (New & Changed Code)
 
