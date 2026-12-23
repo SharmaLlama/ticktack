@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import time
 from pathlib import Path
@@ -12,6 +13,12 @@ DEFAULT_NOTEBOOKS = (
     "notebooks/v2/docs_examples/03_nonparametric_inverse_reconstruction.ipynb",
     "notebooks/v2/docs_examples/05_flat_baseline_smc_evidence.ipynb",
 )
+
+
+def all_notebooks(repo_root: Path) -> list[str]:
+    """Every maintained notebook (``notebooks/v2``); ``notebooks/tests`` holds v1.1 scratch work."""
+    found = (repo_root / "notebooks" / "v2").rglob("*.ipynb")
+    return sorted(p.relative_to(repo_root).as_posix() for p in found)
 
 
 def execute_notebook(nb_path: Path, workdir: Path, timeout: int = 300) -> float:
@@ -37,10 +44,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Execute fast ticktack example notebooks.")
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--list-json", action="store_true", help="print all notebooks as JSON")
     parser.add_argument("notebooks", nargs="*", default=list(DEFAULT_NOTEBOOKS))
     args = parser.parse_args(argv)
 
     repo_root = args.repo_root.resolve()
+    if args.list_json:
+        print(json.dumps(all_notebooks(repo_root)))
+        return 0
     total_s = 0.0
     for rel in args.notebooks:
         nb_path = (repo_root / rel).resolve()
