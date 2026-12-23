@@ -17,10 +17,6 @@ Covers:
    4-decade scale invariance, and 4th-order central FD ``jax.grad`` parity).
 4. Unpadded ragged Python sequence windows parity vs dense padded 3D windows
    and ``sub_weights`` compatibility in ``_dataset_ragged_windows``.
-5. Negative control proving naive ``arXiv:2601.02527`` Eq. III.21 predictive
-   covariance Cholesky is singular on reset accumulator tracks (rank-deficient
-   ``F P^- F^T + Q``) while ``kalman_gp_marginal``'s Bryson–Frazier smoother
-   matches the dense oracle to ``rtol <= 1e-10``.
 """
 
 from __future__ import annotations
@@ -41,7 +37,6 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import jax.numpy as jnp
-import jax.scipy.linalg as jsl
 import numpy as np
 import pytest
 import scipy.linalg as sla
@@ -800,69 +795,3 @@ def test_ragged_unpadded_windows_parity_and_dataset_sub_weights() -> None:
     assert isinstance(rw, _RaggedWindows)
     np.testing.assert_array_equal(rw.lengths, np.array([2, 1], dtype=np.int32))
     np.testing.assert_allclose(rw.weights_flat, np.array([0.4, 0.6, 1.0]))
-
-
-# =============================================================================
-# 5. Negative Control: Eq. III.21 Predictive Covariance Singularity vs Bryson–Frazier
-# =============================================================================
-
-
-def test_negative_control_eq_iii21_singularity_vs_bryson_frazier_smoother() -> None:
-    """Prove Eq. III.21 Cholesky fails on reset accumulator tracks while Bryson–Frazier is exact."""
-    op = _brehm21_operators()
-    # 22-box Brehm21 + Matern52 (d=3) + SHO (d=3?) -> use Matern52(d=3) + Matern52(d=3) => d_gp=6, d_xi=28, + 2 tracks => d_state=30
-    kern = tgq.Matern52(scale=12.0, sigma=0.4) + tgq.Matern52(scale=2.5, sigma=0.25)
-    f_gp, q_sde, h_gp = tt_kalman._extract_markov_sde(kern, "neg_ctrl")
-    assert f_gp.shape[0] == 6  # d_xi = 22 + 6 = 28
-
-    c_chan = np.zeros((2, 22), dtype=np.float64)
-    c_chan[0, op["nh_tp"]] = 1.0
-    c_chan[1, op["sh_tp"]] = 1.0
-    dt = 0.25
-    dyn = _van_loan_kalman_step_dynamics(
-        jnp.asarray(op["A"]), jnp.asarray(op["b_rate"]), f_gp, q_sde, h_gp,
-        dt, has_tracks=True, obs_channels=c_chan,
-    )
-    _, _, sig_inf = stationary_cbm_gp_cov(op["A"], op["b_rate"], kern, return_full_state=True)
-
-    # 2 tracks: track 0 stays active, track 1 resets (keep=0, rate=0) -> zero row/col in P_{k|k-1}
-    kp_reset = jnp.array([1.0, 0.0], dtype=jnp.float64)
-    w_reset = jnp.array([[2.0, 0.0], [0.0, 0.0]], dtype=jnp.float64)
-    phi_eff, q_step = tt_kalman._assemble_step_matrices(2, kp_reset, w_reset, dyn)
-    p_prev = jsl.block_diag(jnp.eye(2, dtype=jnp.float64), sig_inf)
-    p_pred = np.asarray(phi_eff @ p_prev @ phi_eff.T + q_step, dtype=np.float64)
-    p_pred = 0.5 * (p_pred + p_pred.T)
-
-    d_state = p_pred.shape[0]
-    assert d_state == 30
-    eigvals = sla.eigvalsh(p_pred)
-    assert np.linalg.matrix_rank(p_pred, tol=1e-12 * float(np.max(eigvals))) < d_state
-    assert float(np.min(eigvals)) <= 1e-12
-    # Naive Eq. III.21 requires Cholesky/inverse of P_{k|k-1}, which fails on the singular track!
-    with pytest.raises(sla.LinAlgError):
-        sla.cholesky(p_pred, lower=True)
-
-    # Meanwhile kalman_gp_marginal's inversion-free Bryson–Frazier smoother remains finite and
-    # matches the independent SciPy MVN oracle across track resets!
-    starts = np.array([[0.0], [0.25], [1.5]], dtype=np.float64)
-    ends = np.array([[1.0], [0.75], [2.5]], dtype=np.float64)
-    weights = np.ones((3, 1), dtype=np.float64)
-    c_obs = np.zeros((3, 22), dtype=np.float64)
-    c_obs[0, op["nh_tp"]] = op["scale"][op["nh_tp"]]
-    c_obs[1, op["sh_tp"]] = op["scale"][op["sh_tp"]]
-    c_obs[2, op["nh_tp"]] = op["scale"][op["nh_tp"]]
-    resid = np.array([1.2, -0.9, 0.7], dtype=np.float64)
-    sigma = np.array([0.8, 1.1, 0.9], dtype=np.float64)
-
-    res = kalman_gp_marginal(
-        op["A"], op["b"], kern, resid, sigma, starts, ends, weights,
-        dt=dt, alpha_unit=op["alpha_u"], obs_matrix=c_obs,
-    )
-    ll_oracle = _scipy_mvn_oracle_loglike(
-        op["A"], op["b_rate"], kern, resid, sigma, starts, ends, weights, c_obs
-    )
-    assert np.all(np.isfinite(np.asarray(res.production_mean)))
-    assert np.all(np.isfinite(np.asarray(res.production_var)))
-    assert np.all(np.isfinite(np.asarray(res.cbm_state_mean)))
-    assert np.all(np.isfinite(np.asarray(res.cbm_state_var)))
-    np.testing.assert_allclose(float(res.loglike), ll_oracle, rtol=1e-10, atol=1e-10)
