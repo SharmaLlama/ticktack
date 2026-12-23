@@ -1011,9 +1011,10 @@ def _compress_obs_channels(
         n_obs, n_boxes, box_indices=box_indices, obs_scale=obs_scale, obs_matrix=obs_matrix
     )
     if obs_matrix is None:
-        c_idx = _concrete(jnp.broadcast_to(jnp.asarray(box_indices, dtype=jnp.int32), (n_obs,)))
+        # NumPy, not jnp: under jax.jit a jnp operation on concrete indices returns a tracer.
+        c_idx = _concrete(box_indices)
         if c_idx is not None:
-            uniq_b, inv_b = np.unique(c_idx, return_inverse=True)
+            uniq_b, inv_b = np.unique(np.broadcast_to(c_idx, (n_obs,)), return_inverse=True)
             c_chan = jax.nn.one_hot(jnp.asarray(uniq_b, dtype=jnp.int32), n_boxes, dtype=jnp.float64)
             c_scales = jnp.broadcast_to(jnp.asarray(obs_scale, dtype=jnp.float64), (n_obs,))
             return _ObsChannels(c_chan, c_scales, inv_b.astype(np.int32), c_obs)
@@ -2528,8 +2529,8 @@ def _prepare_dataset_kalman_inputs(
     m_rel = model.cbm.relative_reservoir_masses()
     y_ss = model.cbm.steady_state_c14(q_std=model.q_std, alpha_unit=model.alpha_unit)
     y_trop = jnp.sum(y_ss[jnp.asarray(model.cbm.topology.trop_box_indices, dtype=jnp.int32)])
-    box_idx = jnp.array(
-        [model._box_index_for_series(s) for s in dataset.series for _ in range(s.n_obs)], jnp.int32
+    box_idx = np.array(
+        [model._box_index_for_series(s) for s in dataset.series for _ in range(s.n_obs)], np.int32
     )
     obs_scale = 1000.0 / (y_trop * m_rel[box_idx])
     channels = _compress_obs_channels(
