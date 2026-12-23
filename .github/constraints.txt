@@ -1,0 +1,6 @@
+# The JAX the golden reference was made with (tests/golden/reference.json, "environment").
+# The pull-request tier installs it, so that a new JAX release cannot turn every pull request red.
+# The full tier installs the latest JAX and reports the drift.  Move these pins only together
+# with a regenerated golden reference.
+jax==0.12.1
+jaxlib==0.12.1
