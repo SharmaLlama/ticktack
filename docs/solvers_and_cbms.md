@@ -130,7 +130,7 @@ $$
 = e^{i\omega_m(t_{\text{mid}} - t_{\text{ref}})}\,\operatorname{sinc}\!\left(\frac{\omega_m \Delta w}{2\pi}\right),
 $$
 
-where $\operatorname{sinc}(x) = \sin(\pi x)/(\pi x)$ (`jnp.sinc`). Evaluating `HarmonicSolar` over $S$ series and $N_{\text{obs}}$ rings requires one $n \times n$ complex linear solve per frequency – reducing cost from thousands of ODE years to microseconds with zero transient error.
+where $\operatorname{sinc}(x) = \sin(\pi x)/(\pi x)$ (`jnp.sinc`). Evaluating `HarmonicSolar` over $S$ series and $N_{\text{obs}}$ rings requires one $n \times n$ complex linear solve per frequency – with no ODE burn-in and no transient error.
 
 ---
 

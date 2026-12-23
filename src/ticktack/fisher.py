@@ -14,11 +14,15 @@ time-domain Laplace/Mellin counterpart of Langker, Greer, Pope & Tuthill
 2. [`cbm_fisher_spectrum`][ticktack.fisher.cbm_fisher_spectrum]: Joint
    CBM + nuisance Fisher calculation, QR-stabilized Schur-complement
    marginalization over production and baseline-offset nuisance parameters,
-   and prior-whitened spectral decomposition (eigenvalues, ``d_eff`` and information gain are unchanged by linear reparametrization of the CBM coordinates when the prior is transformed with them; eigenvectors and loadings are not)
+   and prior-whitened spectral decomposition
    ``F̃_CBM = L_Πᵀ F_CBM^marg L_Π = V diag(μ) Vᵀ``, returning effective
    constrained dimensionality ``d_eff``, Shannon/KL information gain in nats
    and bits, and physical log-mass / log-flux loading projections with zero
-   ``inf * 0 = NaN`` hazard on flat-prior gauge modes.
+   ``inf * 0 = NaN`` hazard on flat-prior gauge modes. The eigenvalues,
+   ``d_eff``, information gain and (up to the sign of each mode) mass and flux
+   loadings are unchanged by a linear reparametrization of the CBM coordinates
+   when the prior is transformed with them; ``prior_whitened_modes`` and
+   ``parameter_loadings`` are not.
 3. [`relaxation_fisher_modes`][ticktack.fisher.relaxation_fisher_modes]:
    Model-agnostic SVD of the seasonal-binned Laplace relaxation operator on
    log-spaced decay rates ``s_j``, reproducing the analytical McWhirter--Pike
@@ -297,8 +301,13 @@ class FisherSpectrumResult(NamedTuple):
     The eigenvalues, ``d_eff`` and information gain are invariant under linear
     reparametrization of the CBM coordinates, provided the Gaussian prior is
     transformed consistently. They depend on the chosen prior and are only
-    locally (first-order) valid under nonlinear reparametrization. Eigenvectors
-    and loadings are expressed in the chosen coordinates and are not invariant.
+    locally (first-order) valid under nonlinear reparametrization.
+
+    ``mass_loadings`` and ``flux_loadings`` describe reservoir masses and edge
+    fluxes, so under the same linear reparametrization they are unchanged too,
+    up to the sign of each mode (modes with equal eigenvalues may also mix).
+    ``prior_whitened_modes`` and ``parameter_loadings`` depend on the chosen
+    coordinates and are not invariant.
 
     Attributes
     ----------
@@ -619,9 +628,11 @@ def cbm_fisher_spectrum(
     Returns
     -------
     FisherSpectrumResult
-        Prior-whitened eigenvalues (invariant under linear reparametrization with a consistently transformed prior), ``d_eff``, KL information gain in nats
-        and bits, whitened eigenvectors, parameter loadings, marginalized Fisher,
-        posterior covariance, and physical mass/flux loadings.
+        Prior-whitened eigenvalues (invariant under linear reparametrization
+        with a consistently transformed prior), ``d_eff``, KL information gain
+        in nats and bits, whitened eigenvectors, parameter loadings,
+        marginalized Fisher, posterior covariance, and physical mass/flux
+        loadings.
     """
     flat_theta, unravel_theta = _partition_inexact(theta_cbm)
     p_full = flat_theta.shape[0]
