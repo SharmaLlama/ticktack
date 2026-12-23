@@ -345,17 +345,6 @@ class FisherSpectrumResult(NamedTuple):
         when ``flux_fn`` is supplied, else ``None``.
     active_mask : jax.Array
         Boolean mask ``(p_full,)`` indicating active finite-prior CBM coordinates.
-    mean_fisher : jax.Array | None
-        Part of ``marginal_fisher`` ``(p_full, p_full)`` that comes from how the
-        parameters change the predicted :math:`\\Delta^{14}\\mathrm{C}` curve
-        itself. Zero when there is no event to respond to and the steady state
-        does not move. Filled by ``cbm_gp_fisher_spectrum``, else ``None``.
-    covariance_fisher : jax.Array | None
-        The rest of ``marginal_fisher``: what comes from how the parameters change
-        the expected *scatter* of the data, that is, how strongly the box model
-        damps and delays the random production background (and solar or trend
-        terms) from ring to ring. ``mean_fisher + covariance_fisher`` equals
-        ``marginal_fisher``. Filled by ``cbm_gp_fisher_spectrum``, else ``None``.
     """
 
     eigenvalues: jax.Array
@@ -371,8 +360,6 @@ class FisherSpectrumResult(NamedTuple):
     mass_loadings: jax.Array | None
     flux_loadings: jax.Array | None
     active_mask: jax.Array
-    mean_fisher: jax.Array | None = None
-    covariance_fisher: jax.Array | None = None
 
 
 def _resolve_cbm_prior_root(
@@ -1515,28 +1502,6 @@ def _split_marginalized_terms(
     return linear, fitted, precision
 
 
-def _split_information(
-    result: FisherSpectrumResult,
-    eval_whitened: Callable[[CarbonBoxModel, ProductionTerm | None], jax.Array],
-    cbm: CarbonBoxModel,
-    spike: ProductionTerm | None,
-    n_obs: int,
-) -> FisherSpectrumResult:
-    """Fill ``mean_fisher`` and ``covariance_fisher``.
-
-    The first ``n_obs`` rows of ``eval_whitened`` carry the mean and the rest the
-    covariance. The covariance rows do not depend on the fitted spike parameters,
-    so profiling those out leaves this part unchanged.
-    """
-    flat_theta, unravel = _partition_inexact(cbm)
-    rows = _jacfwd_chunked(lambda th: eval_whitened(unravel(th), spike)[n_obs:], flat_theta)
-    covariance = rows.T @ rows
-    covariance = 0.5 * (covariance + covariance.T)
-    return result._replace(
-        mean_fisher=result.marginal_fisher - covariance, covariance_fisher=covariance
-    )
-
-
 def _compute_reml_factors(
     ds: Dataset,
     x_0: jax.Array,
@@ -1712,12 +1677,13 @@ def cbm_gp_fisher_spectrum(
     :class:`FisherSpectrumResult` can be passed directly to
     :meth:`~ticktack.cbm.SubspaceCBM.from_fisher`.
 
-    The result also splits ``marginal_fisher`` into ``mean_fisher`` (information
-    from the shape of the predicted curve, mainly the response to the event) and
-    ``covariance_fisher`` (information from how the box model damps and delays the
-    background scatter). The split is of the matrix before prior whitening; with
-    ``L = diag(prior_sd)``, the eigenvalues of ``L @ part @ L`` give the spectrum
-    of either part alone (they do not add up to the total's eigenvalues).
+    **Mean and covariance information.** A second call with
+    ``include_covariance_fisher=False`` gives the information from the shape of the
+    predicted curve alone (mainly the response to the event). The default call's
+    ``marginal_fisher`` minus that one is the information from how the box model
+    damps and delays the background scatter. The two matrices add because the
+    fitted event parameters change only the predicted curve. Summaries of them
+    (``eigenvalues``, ``d_eff``, ``info_bits``) do **not** add.
 
     Parameters
     ----------
@@ -1831,7 +1797,7 @@ def cbm_gp_fisher_spectrum(
         )
     )
 
-    result = cbm_fisher_spectrum(
+    return cbm_fisher_spectrum(
         _fwd,
         cbm,
         1.0,
@@ -1842,4 +1808,3 @@ def cbm_gp_fisher_spectrum(
         flux_fn=flux_fn,
         noise_kind="sigma",
     )
-    return _split_information(result, eval_whitened, cbm, fitted, ds.n_obs)

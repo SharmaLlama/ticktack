@@ -125,13 +125,15 @@ def _close(got: object, want: np.ndarray, scale: np.ndarray, rtol: float = 1e-6)
 @pytest.mark.parametrize("linear", [False, True])
 def test_total_and_parts_match_dense_calculation(background: bool, linear: bool) -> None:
     mean, cov = _dense_parts(background, linear)
-    spec = _spectrum(background, linear)
     total = mean + cov
-    _close(spec.marginal_fisher, total, total)
-    _close(spec.mean_fisher, mean, total)
-    _close(spec.covariance_fisher, cov, total)
-    eigenvalues = np.linalg.eigvalsh(PRIOR_SD**2 * total)[::-1]
-    np.testing.assert_allclose(np.asarray(spec.eigenvalues), eigenvalues, rtol=1e-6, atol=1e-9)
+    full = _spectrum(background, linear)
+    mean_only = _spectrum(background, linear, include_covariance_fisher=False)
+    _close(full.marginal_fisher, total, total)
+    _close(mean_only.marginal_fisher, mean, total)
+    _close(full.marginal_fisher - mean_only.marginal_fisher, cov, total)
+    for spec, fisher in ((full, total), (mean_only, mean)):
+        eigenvalues = np.linalg.eigvalsh(PRIOR_SD**2 * fisher)[::-1]
+        np.testing.assert_allclose(np.asarray(spec.eigenvalues), eigenvalues, rtol=1e-6, atol=1e-9)
 
 
 def test_switched_off_terms_are_profiled_like_the_event() -> None:
@@ -139,22 +141,18 @@ def test_switched_off_terms_are_profiled_like_the_event() -> None:
     cfg = CFG.set("marginalize_solar", False).set("marginalize_trend", False)
     with pytest.warns(UserWarning, match="ProductionSum"):
         off = _spectrum(False, True, marginal_config=cfg)
-    on = _spectrum(False, True)
-    assert float(off.d_eff) != pytest.approx(float(on.d_eff), rel=1e-3)
-    assert np.abs(np.asarray(off.covariance_fisher)).max() == 0.0
-
-
-def test_mean_only_option_has_no_covariance_information() -> None:
-    spec = _spectrum(True, False, include_covariance_fisher=False)
-    assert np.abs(np.asarray(spec.covariance_fisher)).max() == 0.0
-    _close(spec.mean_fisher, _dense_parts(True, False)[0], spec.marginal_fisher)
+    with pytest.warns(UserWarning, match="ProductionSum"):
+        off_mean = _spectrum(False, True, marginal_config=cfg, include_covariance_fisher=False)
+    assert float(off.d_eff) != pytest.approx(float(_spectrum(False, True).d_eff), rel=1e-3)
+    _close(off.marginal_fisher, np.asarray(off_mean.marginal_fisher), off.marginal_fisher, 1e-12)
 
 
 def test_mean_information_vanishes_without_an_event() -> None:
     quiet = SPIKE.set("fluence", 0.0)
-    spec = _spectrum(True, False, spike=quiet)
-    assert np.abs(np.asarray(spec.covariance_fisher)).max() > 0.0
-    _close(spec.mean_fisher, np.zeros((2, 2)), spec.covariance_fisher, rtol=1e-12)
+    full = _spectrum(True, False, spike=quiet).marginal_fisher
+    mean = _spectrum(True, False, spike=quiet, include_covariance_fisher=False).marginal_fisher
+    assert np.abs(np.asarray(full)).max() > 0.0
+    _close(mean, np.zeros((2, 2)), full, rtol=1e-12)
 
 
 @pytest.mark.parametrize("offset_mode", ["none", "per_series"])
@@ -165,8 +163,9 @@ def test_agrees_under_jit(offset_mode: str) -> None:
         kwargs["per_series_prior_sd"] = None
 
     def parts(cbm: tt.EffectiveCBM) -> tuple[jax.Array, jax.Array]:
-        spec = _spectrum(True, True, cbm=cbm, **kwargs)
-        return spec.marginal_fisher, spec.covariance_fisher
+        full = _spectrum(True, True, cbm=cbm, **kwargs)
+        mean = _spectrum(True, True, cbm=cbm, include_covariance_fisher=False, **kwargs)
+        return full.marginal_fisher, mean.marginal_fisher
 
     eager = parts(tt.EffectiveCBM(K=2))
     jitted = jax.jit(parts)(tt.EffectiveCBM(K=2))
