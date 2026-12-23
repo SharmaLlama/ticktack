@@ -27,6 +27,7 @@ if str(SRC) not in sys.path:
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
+from scipy.integrate import solve_ivp  # noqa: E402
 
 from ticktack.cbm import BalancedCBM, CarbonBoxModel, Topology  # noqa: E402
 from ticktack.constants import DEFAULT_Q_STD  # noqa: E402
@@ -276,40 +277,40 @@ def test_onset_before_earliest_obs_and_suess_time_varying_grad() -> None:
     _check_suess_time_varying_grad({"profile": "boxcar"})
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "With a consistent time-varying A(t), skewgaussian onset/duration gradients differ "
-        "between AD and finite differences by up to 4% (boxcar agrees to 1e-6); the earlier "
-        "inconsistent constant-A pairing hid this. To be investigated under plan S8 "
-        "(gradient tests)."
-    ),
-)
 def test_suess_time_varying_grad_skewgaussian() -> None:
     _check_suess_time_varying_grad({"profile": "skewgaussian", "skewness": 2.0})
+
+
+def _smooth_dilution(
+    cbm: CarbonBoxModel, begin: float, years: float, amp: float
+) -> tuple[Callable[[jax.Array], jax.Array], Callable[[jax.Array], jax.Array]]:
+    """Consistent ``(masses_fn, matrix_A_fn)``: troposphere grows by ``amp`` over ``years``.
+
+    The masses equal the model's own *exactly* up to ``begin`` (quintic smoothstep),
+    and the gross fluxes are held fixed: ``A = (A0 + lam I) M0 / M(t) - lam I``.
+    """
+    m0, lam = cbm.reservoir_masses(), cbm.decay_rate
+    eye = jnp.eye(cbm.n_boxes, dtype=jnp.float64)
+    flux = cbm.matrix_A() + lam * eye
+
+    def masses(t: jax.Array) -> jax.Array:
+        x = jnp.clip((t - begin) / years, 0.0, 1.0)
+        return m0.at[1].multiply(1.0 + amp * x**3 * (10.0 - 15.0 * x + 6.0 * x**2))
+
+    return masses, lambda t: flux * (m0 / masses(t))[None, :] - lam * eye
 
 
 def _check_suess_time_varying_grad(kw: dict[str, object]) -> None:
     """AD (eager and JIT) matches finite differences on the Suess ``predict_d14c`` path."""
     cbm = load_preset("Guttler15")
     p0 = jnp.array([774.40, 0.25, 5.5], dtype=jnp.float64)
-    base_m = cbm.reservoir_masses()
-    base_a = cbm.matrix_A()
-    lam, eye = cbm.decay_rate, jnp.eye(cbm.n_boxes, dtype=jnp.float64)
     t_starts = jnp.array([773.3, 774.3, 775.3, 776.3], dtype=jnp.float64)
     t_ends = jnp.array([773.8, 774.8, 775.8, 776.8], dtype=jnp.float64)
 
-    def _masses_fn(t: jax.Array) -> jax.Array:
-        scale = 1.0 + 0.02 * jax.nn.sigmoid((t - 774.5) / 0.5)
-        return base_m.at[1].multiply(scale)
-
+    # Dilution starts at 773.3, after the integration start of every profile tried
+    masses_fn, matrix_A_fn = _smooth_dilution(cbm, 773.3, 2.0, 0.02)
     suess_dfx = DiffraxSolver(
-        "Tsit5",
-        rtol=1e-12,
-        atol=1e-12,
-        masses_fn=_masses_fn,
-        # fluxes held fixed (F6 consistency rule): A(t) = (A0 + lam I) * (M0 / M(t)) - lam I
-        matrix_A_fn=lambda t: (base_a + lam * eye) * (base_m / _masses_fn(t))[None, :] - lam * eye,
+        "Tsit5", rtol=1e-12, atol=1e-12, masses_fn=masses_fn, matrix_A_fn=matrix_A_fn
     )
     jax.clear_caches()
 
@@ -324,6 +325,59 @@ def _check_suess_time_varying_grad(kw: dict[str, object]) -> None:
     np.testing.assert_allclose(g_eager, g_fd, rtol=1e-4, atol=1e-8)
     np.testing.assert_allclose(g_jit, g_fd, rtol=1e-4, atol=1e-8)
     np.testing.assert_allclose(g_eager, g_jit, rtol=1e-7, atol=1e-8)
+
+
+@pytest.mark.parametrize("jit", [False, True], ids=["eager", "jit"])
+def test_time_varying_masses_off_equilibrium_at_start_raises(jit: bool) -> None:
+    """Data beginning after the masses have moved must not silently start from equilibrium."""
+    cbm = load_preset("Guttler15")
+    masses_fn, matrix_A_fn = _smooth_dilution(cbm, 1850.0, 100.0, 0.06)
+    solver = DiffraxSolver(rtol=1e-9, atol=1e-9, masses_fn=masses_fn, matrix_A_fn=matrix_A_fn)
+
+    def _predict(rate: jax.Array) -> jax.Array:
+        return solver.predict_d14c(
+            cbm, SteadyProduction(rate), jnp.array([1900.0]), jnp.array([1901.0])
+        )
+
+    with pytest.raises(Exception, match="t_equilibrium"):
+        (jax.jit(_predict) if jit else _predict)(jnp.asarray(1.76)).block_until_ready()
+
+
+def test_t_equilibrium_matches_scipy_and_ignores_first_observation() -> None:
+    """``t_equilibrium`` gives the full dilution history, checked against SciPy DOP853."""
+    cbm = load_preset("Guttler15")
+    masses_fn, matrix_A_fn = _smooth_dilution(cbm, 1850.0, 100.0, 0.06)
+    prod = SteadyProduction(DEFAULT_Q_STD)
+    y_ss = cbm.steady_state_c14()
+    r_ref = cbm.reference_specific_activity()
+
+    # Reference: total 14C content y obeys dy/dt = A(t) y + source, from equilibrium in 1800
+    source = -np.asarray(cbm.matrix_A() @ y_ss)
+    a_of = jax.jit(matrix_A_fn)
+    sol = solve_ivp(
+        lambda t, y: np.asarray(a_of(t)) @ y + source,
+        (1800.0, 1950.0),
+        np.asarray(y_ss),
+        method="DOP853",
+        t_eval=[1900.0, 1949.0],
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    want = [
+        1000.0 * (float(y / masses_fn(t)[1] / r_ref) - 1.0) for t, y in zip(sol.t, sol.y[1])
+    ]
+
+    solver = DiffraxSolver(
+        rtol=1e-11, atol=1e-11, masses_fn=masses_fn, matrix_A_fn=matrix_A_fn,
+        t_equilibrium=1850.0,
+    )
+    for times in (sol.t, sol.t[1:]):
+        dy = solver.solve_delta_trajectory(cbm, prod, times)
+        got = [
+            1000.0 * (float((y_ss[1] + d) / masses_fn(t)[1] / r_ref) - 1.0)
+            for t, d in zip(times, dy[:, 1])
+        ]
+        np.testing.assert_allclose(got, want[-len(got):], rtol=0, atol=1e-6)
 
 
 def test_triangular_gridded_spike_and_explicit_t0_override_grad() -> None:
