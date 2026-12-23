@@ -18,7 +18,7 @@ import optax
 import optimistix as optx
 from jax.typing import ArrayLike
 
-from ._utils import _sigma_with_jitter
+from .error_model import observation_sigma
 from .data import Dataset
 from .likelihood import (
     FastLogLikeSpec,
@@ -28,6 +28,9 @@ from .likelihood import (
     _eval_model_log_likelihood,
     _extract_single_lgf,
     _make_fast_unconstrained_loglike,
+    _has_explicit_errors,
+    _is_lgf_marginal,
+    _noise_varies,
     _offset_only_cfg,
     _uses_joint_mode,
     _whiten_model_data,
@@ -242,10 +245,11 @@ def _run_levenberg_marquardt(
     fast_lk_spec: FastLogLikeSpec | None = None,
 ) -> tuple[jax.Array, bool, int]:
     """Run module-cached ``@eqx.filter_jit`` ``optimistix.LevenbergMarquardt``."""
-    sigma_arr = _sigma_with_jitter(dataset.sigma_flat, sigma_jitter)
+    sigma_arr = observation_sigma(model.error_model, dataset, sigma_jitter)
 
     joint_mode = bool(_uses_joint_mode(model, parameter_space, cfg))
-    if not joint_mode and _extract_single_lgf(model.production)[0] is not None:
+    # Least squares assumes a fixed Gaussian noise level.
+    if _noise_varies(model, parameter_space) or _is_lgf_marginal(model, joint_mode):
         return _run_bfgs(
             u0,
             model,
@@ -577,7 +581,7 @@ def fit_map(  # shape-exempt(carbon): required hemisphere arg (code-shape rule 6
                 hemisphere=hemisphere,
                 sigma_jitter=sigma_jitter,
             )
-            if compute_linear_posterior
+            if compute_linear_posterior and not _has_explicit_errors(model)
             else None
         )
         return MAPResult(
@@ -689,7 +693,7 @@ def fit_map(  # shape-exempt(carbon): required hemisphere arg (code-shape rule 6
         laplace_cov = jnp.eye(d, dtype=jnp.float64)
 
     lin_post = None
-    if compute_linear_posterior:
+    if compute_linear_posterior and not _has_explicit_errors(model):
         is_lgf_marg = (
             not _uses_joint_mode(model_map, parameter_space, cfg)
             and _extract_single_lgf(model_map.production)[0] is not None

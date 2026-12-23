@@ -1,0 +1,183 @@
+"""Measurement-error model: extra scatter, laboratory and series offsets, heavy tails.
+
+Attach an :class:`ErrorModel` to a :class:`~ticktack.model.RadiocarbonModel` and the
+likelihoods in :mod:`ticktack.likelihood` use it:
+
+* **Extra scatter** ``tau``: an independent error on every measurement, on top of the
+  quoted one, with a variance ``tau**2 * F14C`` as in IntCal20 (Heaton et al. 2020,
+  Radiocarbon 62, 779).
+* **Offsets**: one shared by every series from a laboratory, plus one per series.
+* **Heavy tails**: Student-t errors in place of Gaussian ones, with the offsets
+  sampled rather than integrated out.
+
+Parameters are reached by path, for example ``"error_model.tau"``, so they can be
+fitted with :class:`~ticktack.likelihood.ParameterSpace`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import zodiax as zdx
+from jax.typing import ArrayLike
+
+from ._utils import _concrete, _sigma_with_jitter
+from .data import Dataset
+
+__all__ = ["ErrorModel"]
+
+# Spread of the laboratory-to-laboratory differences in extra scatter:
+# tau_lab = tau * exp(LAB_SCATTER_SPREAD * lab_scatter_z).
+LAB_SCATTER_SPREAD = 0.5
+
+
+def _optional_scalar(value: ArrayLike | None, name: str, *, positive: bool = False):
+    """Return ``value`` as a ``float64`` scalar, checking its sign when it is known."""
+    if value is None:
+        return None
+    arr = jnp.asarray(value, dtype=jnp.float64).reshape(())
+    known = _concrete(arr)
+    if known is not None:
+        low_ok = known > 0.0 if positive else known >= 0.0
+        if not (np.isfinite(known) and low_ok):
+            need = "greater than zero" if positive else "zero or more"
+            raise ValueError(f"ErrorModel: {name} must be {need}; got {float(known)}.")
+    return arr
+
+
+def _optional_vector(value: ArrayLike | None):
+    return None if value is None else jnp.asarray(value, dtype=jnp.float64).reshape(-1)
+
+
+class ErrorModel(zdx.Base):
+    """How far the measurements may stray from the model beyond their quoted errors.
+
+    Parameters
+    ----------
+    laboratories : sequence of str
+        The laboratory of each series, in the order of ``dataset.series``. Series with
+        the same name share one laboratory offset, so give series whose laboratories
+        are unknown different names unless you mean them to share one.
+    tau : float
+        Extra scatter (dimensionless). It adds ``1000 * tau * sqrt(F14C)`` in permil
+        to each quoted error, in quadrature; at 774 CE ``tau = 0.001`` is about 1.1 permil.
+    lab_sd : float
+        Width of the laboratory offsets (permil). Zero means no laboratory offsets.
+    series_sd : float, optional
+        Width of the series offsets (permil). If omitted, the
+        ``lab_prior_sd`` of :class:`~ticktack.likelihood.LinearMarginalConfig` is used.
+    student_t_dof : float, optional
+        Degrees of freedom of Student-t measurement errors. If omitted the errors are
+        Gaussian. Student-t errors need sampled offsets (``offset_z``).
+    lab_scatter_z : array, optional
+        One number per laboratory (in order of first appearance) that lets each have
+        its own extra scatter, ``tau * exp(0.5 * z)``; give each a standard normal prior.
+    offset_z : array, optional
+        Sampled offsets, each in units of its prior width, in the order: common
+        baseline, one per series, one per laboratory. Give each a standard normal
+        prior. Use :meth:`with_sampled_offsets` to make a starting point.
+    """
+
+    tau: jax.Array
+    lab_sd: jax.Array
+    series_sd: jax.Array | None
+    student_t_dof: jax.Array | None
+    lab_scatter_z: jax.Array | None
+    offset_z: jax.Array | None
+    laboratories: tuple[str, ...] = eqx.field(static=True)
+
+    def __init__(
+        self,
+        laboratories: Sequence[str],
+        *,
+        tau: ArrayLike = 0.0,
+        lab_sd: ArrayLike = 0.0,
+        series_sd: ArrayLike | None = None,
+        student_t_dof: ArrayLike | None = None,
+        lab_scatter_z: ArrayLike | None = None,
+        offset_z: ArrayLike | None = None,
+    ) -> None:
+        if isinstance(laboratories, str):
+            raise TypeError("ErrorModel: laboratories must be a list with one name per series.")
+        self.laboratories = tuple(str(name) for name in laboratories)
+        self.tau = _optional_scalar(tau, "tau")
+        self.lab_sd = _optional_scalar(lab_sd, "lab_sd")
+        self.series_sd = _optional_scalar(series_sd, "series_sd")
+        self.student_t_dof = _optional_scalar(student_t_dof, "student_t_dof", positive=True)
+        self.lab_scatter_z = _optional_vector(lab_scatter_z)
+        self.offset_z = _optional_vector(offset_z)
+        for name, vec, size in (
+            ("lab_scatter_z", self.lab_scatter_z, self.n_labs),
+            ("offset_z", self.offset_z, 1 + len(self.laboratories) + self.n_labs),
+        ):
+            if vec is not None and vec.shape[0] != size:
+                raise ValueError(f"ErrorModel: {name} must have length {size}; got {vec.shape[0]}.")
+
+    @property
+    def lab_names(self) -> tuple[str, ...]:
+        """Distinct laboratories, in order of first appearance."""
+        return tuple(dict.fromkeys(self.laboratories))
+
+    @property
+    def n_labs(self) -> int:
+        """Number of distinct laboratories."""
+        return len(self.lab_names)
+
+    @property
+    def lab_of_series(self) -> jax.Array:
+        """Laboratory number of each series, indexing :attr:`lab_names`."""
+        names = self.lab_names
+        return jnp.asarray([names.index(n) for n in self.laboratories], dtype=jnp.int32)
+
+    def with_sampled_offsets(self) -> ErrorModel:
+        """Return a copy whose offsets are parameters (starting at zero) to be sampled."""
+        size = 1 + len(self.laboratories) + self.n_labs
+        return eqx.tree_at(
+            lambda e: e.offset_z,
+            self,
+            jnp.zeros((size,), dtype=jnp.float64),
+            is_leaf=lambda x: x is None,
+        )
+
+    def check_dataset(self, dataset: Dataset) -> None:
+        """Raise if ``laboratories`` does not name one laboratory per series."""
+        if len(self.laboratories) != dataset.n_series:
+            raise ValueError(
+                f"ErrorModel names {len(self.laboratories)} laboratories but the dataset has "
+                f"{dataset.n_series} series; give one laboratory name per series."
+            )
+
+
+def observation_sigma(
+    error_model: ErrorModel | None,
+    dataset: Dataset,
+    sigma_jitter: ArrayLike | None = None,
+) -> jax.Array:
+    """Return the error scale of each measurement (permil), shape ``(n_obs,)``.
+
+    This is the quoted error, ``sigma_jitter`` and the extra scatter added in
+    quadrature. For Student-t errors it is the scale of the distribution, not its
+    standard deviation. The extra scatter of a measurement is
+    ``1000 * tau * sqrt(F14C)``, where ``F14C = exp((1950 - year) / 8267) *
+    (1 + d14c / 1000)`` is found from the measured value and its year label.
+    """
+    sigma = _sigma_with_jitter(dataset.sigma_flat, sigma_jitter)
+    if error_model is None:
+        return sigma
+    error_model.check_dataset(dataset)
+    known_tau = _concrete(error_model.tau)
+    if known_tau is not None and known_tau == 0.0:
+        return sigma
+    tau = error_model.tau
+    if error_model.lab_scatter_z is not None:
+        per_series = tau * jnp.exp(
+            LAB_SCATTER_SPREAD * error_model.lab_scatter_z[error_model.lab_of_series]
+        )
+        tau = per_series[dataset.series_indices]
+    years = jnp.concatenate([s.years_ce for s in dataset.series])
+    f14c = jnp.exp((1950.0 - years) / 8267.0) * (1.0 + dataset.d14c_flat / 1000.0)
+    return jnp.sqrt(jnp.square(sigma) + jnp.square(tau * 1000.0) * f14c)

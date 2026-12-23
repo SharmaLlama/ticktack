@@ -96,6 +96,7 @@ from .solvers import (  # noqa: E402
 )
 
 # Data
+from .error_model import ErrorModel  # noqa: E402
 from .data import (  # noqa: E402
     BUNDLED_DATASET_CATALOGUE,
     Dataset,
@@ -266,6 +267,7 @@ __all__ = [
     # data
     "BUNDLED_DATASET_CATALOGUE",
     "Dataset",
+    "ErrorModel",
     "TreeRingSeries",
     "load_bundled_event",
     "load_bundled_series",
