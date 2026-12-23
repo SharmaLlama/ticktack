@@ -1,5 +1,8 @@
 name: integration
 
+# The pull-request tier (see CONTRIBUTING.md).  `pr-gate` is the one check to require.
+# The whole suite runs in full.yml: nightly, on demand, and on PRs labelled `full-ci`.
+
 on:
   push:
     branches: [main]
@@ -14,9 +17,12 @@ permissions:
   pull-requests: read
 
 jobs:
-  build:
-    name: test-ticktack
+  checks:
+    name: ruff-and-ratchets
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      notebooks: ${{ steps.scope.outputs.notebooks }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -37,31 +43,44 @@ jobs:
       - name: Run ruff
         run: ruff check src tests .github/scripts
 
-      - name: Run CI ratchets (complexity & line budget)
+      - name: Run CI ratchets (complexity, line budget, tolerance isolation)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_REF: ${{ github.base_ref }}
         run: |
           if [ -n "$BASE_REF" ]; then
             git fetch origin "$BASE_REF"
+            # Read the body now, so that re-running the job sees an edited description.
+            PR_BODY=$(gh pr view "$PR_NUMBER" -R "${{ github.repository }}" --json body --jq '.body // ""')
+            export PR_BODY
             python .github/scripts/check_ratchets.py --base-ref "origin/$BASE_REF"
           else
-            if [ -z "$PR_BODY" ]; then
-              PR_BODY=$(gh pr list -R "${{ github.repository }}" --state merged --search "${{ github.sha }}" --limit 1 --json body --jq '.[0].body // ""' 2>/dev/null || true)
-              export PR_BODY
-            fi
+            PR_BODY=$(gh pr list -R "${{ github.repository }}" --state merged --search "${{ github.sha }}" --limit 1 --json body --jq '.[0].body // ""' 2>/dev/null || true)
+            export PR_BODY
             python .github/scripts/check_ratchets.py
           fi
 
-      - name: Run pytest with coverage floor
-        run: |
-          COV_FLOOR=$(python .github/scripts/check_ratchets.py --print-coverage-floor)
-          pytest tests/ --cov=ticktack --cov-report=term-missing --cov-fail-under="$COV_FLOOR"
+      - name: Decide whether the notebooks are affected
+        id: scope
+        env:
+          BASE: ${{ github.base_ref && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: python .github/scripts/ci_tiers.py notebooks --base-ref "$BASE"
+
+  tests:
+    name: tests
+    uses: ./.github/workflows/run-tests.yml
+    with:
+      mode: select
+      constraints: .github/constraints.txt
+      base-ref: ${{ github.base_ref && format('origin/{0}', github.base_ref) || github.event.before }}
 
   notebooks:
     name: execute-docs-notebooks
+    needs: checks
+    if: needs.checks.outputs.notebooks == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -84,6 +103,8 @@ jobs:
     name: trial-merge-overlapping-prs
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    env:
+      PIP_CONSTRAINT: .github/constraints.txt
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -112,3 +133,24 @@ jobs:
             --repo "${{ github.repository }}" \
             --pr-number "$PR_NUMBER" \
             --base-ref "$BASE_REF"
+
+  pr-gate:
+    name: pr-gate
+    needs: [checks, tests, notebooks, trial-merge]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every required job passed
+        env:
+          CHECKS: ${{ needs.checks.result }}
+          TESTS: ${{ needs.tests.result }}
+          NOTEBOOKS: ${{ needs.notebooks.result }}
+          NOTEBOOKS_NEEDED: ${{ needs.checks.outputs.notebooks }}
+          TRIAL: ${{ needs.trial-merge.result }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          echo "checks=$CHECKS tests=$TESTS notebooks=$NOTEBOOKS (needed: $NOTEBOOKS_NEEDED) trial-merge=$TRIAL"
+          [ "$CHECKS" = success ] && [ "$TESTS" = success ]
+          if [ "$NOTEBOOKS_NEEDED" = true ]; then [ "$NOTEBOOKS" = success ]; else [ "$NOTEBOOKS" = skipped ]; fi
+          if [ "$EVENT" = pull_request ]; then [ "$TRIAL" = success ]; fi
