@@ -39,7 +39,7 @@ from ticktack.production import (  # noqa: E402
     ProductionTerm,
     SteadyProduction,
 )
-from ticktack.solvers import DiffraxSolver, ExactLinearSolver  # noqa: E402
+from ticktack.solvers import DiffraxSolver, ModaxSolver, ExactLinearSolver  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -339,7 +339,7 @@ def test_time_varying_masses_off_equilibrium_at_start_raises(jit: bool) -> None:
             cbm, SteadyProduction(rate), jnp.array([1900.0]), jnp.array([1901.0])
         )
 
-    with pytest.raises(Exception, match="t_equilibrium"):
+    with pytest.raises(Exception, match=r"DiffraxSolver\(t_equilibrium=<year before"):
         (jax.jit(_predict) if jit else _predict)(jnp.asarray(1.76)).block_until_ready()
 
     # An explicit t0 states the initial condition, so it is honoured as given
@@ -552,3 +552,10 @@ def test_gamma_k2_onset_jump_grad() -> None:
         rtol_fd=1e-5,
         rtol_eager_jit=1e-8,
     )
+
+
+@pytest.mark.parametrize("solver_cls", [DiffraxSolver, ModaxSolver])
+@pytest.mark.parametrize("year", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_t_equilibrium_is_rejected(solver_cls, year):
+    with pytest.raises(ValueError, match="t_equilibrium must be a finite year"):
+        solver_cls("Tsit5", t_equilibrium=year)

@@ -1801,10 +1801,12 @@ class _AdaptiveODESolver(AbstractSolver):
         elif t0 is None and self._uses_time_varying_masses(cbm):
             ratio = self._masses_at(cbm, t_start) / cbm.reservoir_masses()
             off = jnp.max(jnp.abs(ratio - 1.0))
+            year = _concrete(t_start)
+            where = "where integration starts" if year is None else f"in {float(year):.2f} CE"
             msg = (
-                "Time-varying masses differ from the model's by more than 1e-6 where "
-                "integration starts, so the equilibrium initial state would be wrong. Set the "
-                "solver's t_equilibrium to a year before the masses change (or pass t0 or y0)."
+                f"The carbon masses have already changed (by more than 1e-6) {where}, but the "
+                "starting state assumes the model's own masses. Start earlier: "
+                f"{type(self).__name__}(t_equilibrium=<year before the masses change>)."
             )
             if (off_np := _concrete(off)) is None:
                 dy_init = eqx.error_if(dy_init, off > 1e-6, msg)
@@ -1815,6 +1817,13 @@ class _AdaptiveODESolver(AbstractSolver):
         return _ODEIVPSetup(
             ts_sorted, inv_order, t_start, t_end, step_ts, jump_ts, dy_init, rhs_args
         )
+
+
+def _start_bound(year: float | None) -> float:
+    """`t_equilibrium` as stored: ``+inf`` when omitted."""
+    if year is not None and not math.isfinite(year):
+        raise ValueError(f"t_equilibrium must be a finite year (CE) or omitted, got {year}.")
+    return math.inf if year is None else float(year)
 
 
 class DiffraxSolver(_AdaptiveODESolver):
@@ -1840,8 +1849,15 @@ class DiffraxSolver(_AdaptiveODESolver):
     the masses have moved need `t_equilibrium`, a year (CE) before they move: integration
     then starts no later than it. Otherwise a `ValueError` is raised (an `equinox` runtime
     error under `jax.jit`). Only the masses at the start are checked, so a change that
-    began and ended before it goes unnoticed. An explicit ``t0`` is taken as given: you
-    are stating that the cycle is in the model's equilibrium then.
+    began and ended before it goes unnoticed. `t_equilibrium` is ignored when ``t0`` or
+    ``y0`` is given. An explicit ``t0`` is not checked: it is only valid if the cycle
+    really is in the model's equilibrium then.
+
+    The production is also evaluated back to the start, so start its grid or domain at or
+    before `t_equilibrium`, or the year chosen can change the answer. `GriddedProduction`
+    holds its first value before its grid, while the initial state assumes ``q_std``.
+    `LogGPProduction`, and `GPProduction` with coefficients, keep oscillating outside
+    their ``domain``.
     """
 
     method: str = eqx.field(static=True)
@@ -1873,7 +1889,7 @@ class DiffraxSolver(_AdaptiveODESolver):
         self.dt0 = None if dt0 is None else float(dt0)
         self.masses_fn = masses_fn
         self.matrix_A_fn = matrix_A_fn
-        self.t_equilibrium = math.inf if t_equilibrium is None else float(t_equilibrium)
+        self.t_equilibrium = _start_bound(t_equilibrium)
 
     def _make_diffrax_solver(self) -> diffrax.AbstractSolver:
         if self.method == "Tsit5":
@@ -2092,7 +2108,7 @@ class ModaxSolver(_AdaptiveODESolver):
         self.masses_fn = masses_fn
         self.matrix_A_fn = matrix_A_fn
         self._custom_backend_fn = backend_fn
-        self.t_equilibrium = math.inf if t_equilibrium is None else float(t_equilibrium)
+        self.t_equilibrium = _start_bound(t_equilibrium)
 
     @staticmethod
     def wrap_log_likelihood(
