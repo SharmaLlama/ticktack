@@ -210,3 +210,13 @@ def test_tolerance_isolation(tmp_path: Path, change: dict[str, str], body: str, 
     _write(tmp_path, change)
     failures = check_ratchets.check_tolerance_isolation(tmp_path, "main", body)
     assert bool(failures) is fails, failures
+
+
+def test_pinned_jax_matches_the_golden_reference() -> None:
+    pins = dict(
+        line.split("==")
+        for line in (REPO_ROOT / ".github/constraints.txt").read_text().splitlines()
+        if "==" in line
+    )
+    environment = json.loads((REPO_ROOT / GOLDEN).read_text())["environment"]
+    assert pins == {"jax": environment["jax"], "jaxlib": environment["jaxlib"]}

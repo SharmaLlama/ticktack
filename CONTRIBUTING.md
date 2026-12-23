@@ -96,6 +96,10 @@ everything and is the backstop for whatever the quick tier leaves out.
 - A trial merge with every open pull request that touches the same files, running the same choice
   of tests for both sets of changes.
 
+This tier installs the JAX version the golden reference was made with
+(`.github/constraints.txt`); the full tier installs the latest, so drift from a new release shows
+up in the nightly run.
+
 The tests run in parallel jobs, and a final step checks that every planned test ran once.
 The quick tier does not follow imports inside `src/`: a change to `solvers.py` does not run a
 test that only reaches the solver through another module. Add the `full-ci` label when that

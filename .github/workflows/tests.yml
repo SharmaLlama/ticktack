@@ -72,6 +72,7 @@ jobs:
     uses: ./.github/workflows/run-tests.yml
     with:
       mode: select
+      constraints: .github/constraints.txt
       base-ref: ${{ github.base_ref && format('origin/{0}', github.base_ref) || github.event.before }}
 
   notebooks:
@@ -102,6 +103,8 @@ jobs:
     name: trial-merge-overlapping-prs
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    env:
+      PIP_CONSTRAINT: .github/constraints.txt
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

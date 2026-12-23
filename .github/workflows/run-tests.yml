@@ -14,9 +14,16 @@ on:
         description: "ref the change is compared with (select mode)"
         default: ""
         type: string
+      constraints:
+        description: "pip constraints file; empty installs the latest versions"
+        default: ""
+        type: string
 
 permissions:
   contents: read
+
+env:
+  PIP_CONSTRAINT: ${{ inputs.constraints }}
 
 jobs:
   plan:
