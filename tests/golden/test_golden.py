@@ -31,6 +31,30 @@ DECAY_SENSITIVE = [
     name for name in ENTRIES if name.startswith("forward.") and name != "forward.one_box"
 ] + ["solvers.exact_linear", "kalman.gp_marginal_guttler15"]
 
+# Relative tolerances used only when the running JAX is not the reference's, so the pinned
+# pull-request tier keeps the calibrated ones.  Each is about 3x the largest difference seen with
+# JAX 0.12.2.  The fit's MAP point is only defined to ``map_tol=1e-5``; 3e-6 on the spike start
+# year is 0.06 of its posterior standard deviation.
+JAX_DRIFT_RTOL = {
+    "fields.subspace_gp_fit_laplace": {
+        "u_map": 3e-6,
+        "weights_is": 2e-6,
+        "log_evidence_exact": 6e-9,
+        "alpha_draws": 1e-4,
+    },
+    # Small elements of the weakest POD modes (singular values down to 6e-5 of the largest).
+    "linear.causal_gp_projection": {"production_modes_abs": 2e-10},
+}
+
+
+def tolerances_for(name: str, jax_version: str) -> dict:
+    """The reference's per-key tolerances, widened for JAX drift where ``JAX_DRIFT_RTOL`` says so."""
+    tolerances = dict(REFERENCE["tolerances"][name])
+    if jax_version != REFERENCE["environment"]["jax"]:
+        for key, rtol in JAX_DRIFT_RTOL.get(name, {}).items():
+            tolerances[key] = {**tolerances[key], "rtol": max(rtol, tolerances[key]["rtol"])}
+    return tolerances
+
 
 def test_reference_covers_exactly_the_registered_entries():
     assert sorted(REFERENCE["entries"]) == sorted(ENTRIES)
@@ -55,8 +79,10 @@ def test_library_versions_match_the_reference():
 
 @pytest.mark.parametrize("name", sorted(ENTRIES))
 def test_entry_matches_reference(name):
+    import jax
+
     bad = generate.failures(
-        generate.run_entry(name), REFERENCE["entries"][name], REFERENCE["tolerances"][name]
+        generate.run_entry(name), REFERENCE["entries"][name], tolerances_for(name, jax.__version__)
     )
     assert not bad, "\n".join([f"golden entry {name} changed:", *bad])
 
@@ -66,6 +92,14 @@ def test_tolerances_are_at_least_ten_times_the_measured_difference():
         for key, tol in keys.items():
             assert tol["rtol"] >= 10.0 * tol["measured_difference"], (name, key)
             assert tol["rtol"] >= generate.RTOL_FLOOR, (name, key)
+
+
+def test_drift_tolerances_apply_only_to_another_jax():
+    pinned = REFERENCE["environment"]["jax"]
+    for name, keys in JAX_DRIFT_RTOL.items():
+        assert tolerances_for(name, pinned) == REFERENCE["tolerances"][name]
+        for key, rtol in keys.items():
+            assert tolerances_for(name, "0.0.0")[key]["rtol"] == rtol
 
 
 @pytest.fixture

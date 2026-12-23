@@ -169,7 +169,10 @@ def _assert_full_spectral_agreement(
         gap_hi = abs(evals_ref[k - 1] - evals_ref[k]) if k > 0 else evals_ref[k]
         if min(gap_lo, gap_hi) > 1e-2 * evals_ref[k]:
             overlap = abs(float(np.dot(evecs_pkg[:, k], evecs_ref[:, k])))
-            assert overlap > 1.0 - 1e-8, (
+            # A tiny eigenvalue (< 1e-8 of the largest) sits close to the finite-difference
+            # oracle's own error (~1e-10 of the largest), so its eigenvector is less certain.
+            overlap_tol = 1e-7 if evals_ref[k] < 1e-8 * max_ev else 1e-8
+            assert overlap > 1.0 - overlap_tol, (
                 f"Eigenvector {k} misalignment: |v_pkg . v_ref| = {overlap}"
             )
 

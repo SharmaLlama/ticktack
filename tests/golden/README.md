@@ -60,6 +60,9 @@ reference and for the comparison run.  The test warns when the running JAX or Nu
 dependencies are not pinned in this repository, so a JAX or XLA upgrade can move the 1e-12 entries;
 that needs a pinned test job, which is outside this suite.
 
+When the running JAX is not the reference's (the nightly full tier), a few keys use the wider
+values in `JAX_DRIFT_RTOL` in `test_golden.py`.  Remove them when the reference is regenerated.
+
 ## Regenerating
 
 **Regenerate the reference on CI** (Actions, run *golden-generate* with `workflow_dispatch`), then on a
