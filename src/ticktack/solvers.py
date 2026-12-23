@@ -1631,44 +1631,6 @@ class _ODEIVPSetup(NamedTuple):
     rhs_args: _ODERHSArgs
 
 
-def _prepare_ode_ivp(
-    cbm: CarbonBoxModel,
-    production: ProductionTerm,
-    ts: jax.Array,
-    *,
-    q_std: ArrayLike,
-    alpha_unit: ArrayLike,
-    t0: ArrayLike | None = None,
-    y0: ArrayLike | None = None,
-    deduplicate: bool = False,
-) -> _ODEIVPSetup:
-    """Sort timestamps, bracket integration horizon/events, and resolve initial state."""
-    if deduplicate and not isinstance(ts, jax.core.Tracer):
-        ts_sorted, inv_order = jnp.unique(ts, return_inverse=True)
-    else:
-        order = jnp.argsort(ts)
-        inv_order, ts_sorted = jnp.argsort(order), ts[order]
-
-    A0 = cbm.matrix_A()
-    b_scaled = jnp.asarray(alpha_unit, dtype=jnp.float64) * cbm.production_vector()
-    y_ss = cbm.steady_state_c14(q_std=q_std, alpha_unit=alpha_unit)
-    terms = _unpack_terms(production)
-
-    eff_t0 = ts_sorted[0] if (t0 is None and y0 is not None) else t0
-    t_start, step_ts, jump_ts = _collect_initial_time_and_events(
-        terms, ts_sorted[0], ts_sorted[-1], eff_t0
-    )
-    t_end = jnp.maximum(ts_sorted[-1], t_start + 1e-9)
-
-    dy_init, secular_anchor = _equilibrium_dy0_and_drift_anchor(A0, b_scaled, terms, t_start, q_std)
-    if y0 is not None:
-        dy_init = jnp.asarray(y0, dtype=jnp.float64) - y_ss
-        secular_anchor = jnp.zeros_like(secular_anchor)
-
-    rhs_args = (cbm, production, b_scaled, y_ss, A0, secular_anchor, q_std)
-    return _ODEIVPSetup(ts_sorted, inv_order, t_start, t_end, step_ts, jump_ts, dy_init, rhs_args)
-
-
 def _eval_ode_ddy(
     a_at_fn: Callable[[CarbonBoxModel, jax.Array], jax.Array],
     t: jax.Array,
@@ -1747,6 +1709,7 @@ class _AdaptiveODESolver(AbstractSolver):
 
     masses_fn: Callable[[jax.Array], jax.Array] | None = eqx.field(static=True)
     matrix_A_fn: Callable[[jax.Array], jax.Array] | None = eqx.field(static=True)
+    t_equilibrium: float | None = eqx.field(static=True)
 
     def _A_at(self, cbm: CarbonBoxModel, t: jax.Array) -> jax.Array:
         return self.matrix_A_fn(t) if self.matrix_A_fn is not None else cbm.matrix_A_at(t)
@@ -1802,6 +1765,59 @@ class _AdaptiveODESolver(AbstractSolver):
                     f"below 1e-6, with all masses positive).{why} {hint}"
                 )
 
+    def _prepare_ivp(
+        self, prob: _ODEProblem, ts: jax.Array, *, deduplicate: bool = False
+    ) -> _ODEIVPSetup:
+        """Sort timestamps, bracket the horizon and events, and resolve the initial state.
+
+        Without ``y0`` the solve starts from the equilibrium of the model's own masses, so
+        time-varying masses must still equal those at the integration start (to ``1e-6``).
+        """
+        cbm, production, q_std, alpha_unit, t0, y0 = prob
+        if deduplicate and not isinstance(ts, jax.core.Tracer):
+            ts_sorted, inv_order = jnp.unique(ts, return_inverse=True)
+        else:
+            order = jnp.argsort(ts)
+            inv_order, ts_sorted = jnp.argsort(order), ts[order]
+
+        A0 = cbm.matrix_A()
+        b_scaled = jnp.asarray(alpha_unit, dtype=jnp.float64) * cbm.production_vector()
+        y_ss = cbm.steady_state_c14(q_std=q_std, alpha_unit=alpha_unit)
+        terms = _unpack_terms(production)
+
+        eff_t0 = ts_sorted[0] if (t0 is None and y0 is not None) else t0
+        earliest = ts_sorted[0]
+        if self.t_equilibrium is not None:
+            earliest = jnp.minimum(earliest, self.t_equilibrium)
+        t_start, step_ts, jump_ts = _collect_initial_time_and_events(
+            terms, earliest, ts_sorted[-1], eff_t0
+        )
+        t_end = jnp.maximum(ts_sorted[-1], t_start + 1e-9)
+
+        dy_init, secular_anchor = _equilibrium_dy0_and_drift_anchor(
+            A0, b_scaled, terms, t_start, q_std
+        )
+        if y0 is not None:
+            dy_init = jnp.asarray(y0, dtype=jnp.float64) - y_ss
+            secular_anchor = jnp.zeros_like(secular_anchor)
+        elif self._uses_time_varying_masses(cbm):
+            ratio = self._masses_at(cbm, t_start) / cbm.reservoir_masses()
+            off = jnp.max(jnp.abs(ratio - 1.0))
+            msg = (
+                "Time-varying masses differ from the model's by more than 1e-6 where "
+                "integration starts, so the equilibrium initial state would be wrong. Set the "
+                "solver's t_equilibrium to a year before the masses change (or pass t0 or y0)."
+            )
+            if (off_np := _concrete(off)) is None:
+                dy_init = eqx.error_if(dy_init, off > 1e-6, msg)
+            elif off_np > 1e-6:
+                raise ValueError(f"{msg} Difference here: {float(off_np):.2e}.")
+
+        rhs_args = (cbm, production, b_scaled, y_ss, A0, secular_anchor, q_std)
+        return _ODEIVPSetup(
+            ts_sorted, inv_order, t_start, t_end, step_ts, jump_ts, dy_init, rhs_args
+        )
+
 
 class DiffraxSolver(_AdaptiveODESolver):
     """General adaptive ODE solver backed by ``diffrax`` (``Tsit5`` or ``Kvaerno5``).
@@ -1819,6 +1835,14 @@ class DiffraxSolver(_AdaptiveODESolver):
     `masses_fn`). At solve time a `ValueError` saying what to pass is raised if the
     shapes are wrong, a mass is not positive, or the fluxes differ by more than `1e-6`
     of their norm, checked at the first, middle and last time requested.
+
+    Without ``y0`` a solve starts from the equilibrium of the model's own masses, so the
+    masses must not yet have changed where it starts. Integration starts at the first time
+    requested, or earlier if the production needs it. Data beginning after the masses have
+    moved need `t_equilibrium`, a year (CE) before they move: integration then starts no
+    later than it. Otherwise a `ValueError` is raised (an `equinox` runtime error under
+    `jax.jit`). Only the masses at the start are checked, so a change that began and ended
+    before it goes unnoticed.
     """
 
     method: str = eqx.field(static=True)
@@ -1837,6 +1861,7 @@ class DiffraxSolver(_AdaptiveODESolver):
         dt0: float | None = None,
         masses_fn: Callable[[jax.Array], jax.Array] | None = None,
         matrix_A_fn: Callable[[jax.Array], jax.Array] | None = None,
+        t_equilibrium: float | None = None,
     ):
         if method not in ("Tsit5", "Kvaerno5", "Dopri5", "Dopri8"):
             raise ValueError(
@@ -1849,6 +1874,7 @@ class DiffraxSolver(_AdaptiveODESolver):
         self.dt0 = None if dt0 is None else float(dt0)
         self.masses_fn = masses_fn
         self.matrix_A_fn = matrix_A_fn
+        self.t_equilibrium = None if t_equilibrium is None else float(t_equilibrium)
 
     def _make_diffrax_solver(self) -> diffrax.AbstractSolver:
         if self.method == "Tsit5":
@@ -1896,9 +1922,7 @@ class DiffraxSolver(_AdaptiveODESolver):
     ) -> jax.Array:
         t_arr = jnp.atleast_1d(jnp.asarray(t_eval, dtype=jnp.float64))
         self._check_masses_matrix_consistent(cbm, t_arr)
-        ivp = _prepare_ode_ivp(
-            cbm, production, t_arr, q_std=q_std, alpha_unit=alpha_unit, t0=t0, y0=y0
-        )
+        ivp = self._prepare_ivp(_ODEProblem(cbm, production, q_std, alpha_unit, t0, y0), t_arr)
 
         def _rhs(t: jax.Array, dy: jax.Array, args: _ODERHSArgs) -> jax.Array:
             return _eval_ode_ddy(self._A_at, t, dy, args)
@@ -1923,9 +1947,8 @@ class DiffraxSolver(_AdaptiveODESolver):
         )
         all_bounds = jnp.concatenate([a_flat, b_flat])
         self._check_masses_matrix_consistent(cbm, all_bounds)
-        ivp = _prepare_ode_ivp(
-            cbm, production, all_bounds, q_std=q_std, alpha_unit=alpha_unit, t0=t0, y0=y0
-        )
+        prob = _ODEProblem(cbm, production, q_std, alpha_unit, t0, y0)
+        ivp = self._prepare_ivp(prob, all_bounds)
 
         def _aug_rhs(
             t: jax.Array, state: tuple[jax.Array, jax.Array], args: _ODERHSArgs
@@ -1944,10 +1967,7 @@ class DiffraxSolver(_AdaptiveODESolver):
     ) -> jax.Array:
         all_bounds = jnp.concatenate([a_flat, b_flat])
         self._check_masses_matrix_consistent(prob.cbm, all_bounds)
-        ivp = _prepare_ode_ivp(
-            prob.cbm, prob.production, all_bounds,
-            q_std=prob.q_std, alpha_unit=prob.alpha_unit, t0=prob.t0, y0=prob.y0,
-        )
+        ivp = self._prepare_ivp(prob, all_bounds)
 
         def _suess_rhs(
             t: jax.Array,
@@ -2040,7 +2060,8 @@ class ModaxSolver(_AdaptiveODESolver):
     forward-mode ``jvp`` / ``jacfwd``.
 
     `masses_fn` and `matrix_A_fn` must be a consistent pair, with the same rule and error
-    as [DiffraxSolver][ticktack.solvers.DiffraxSolver].
+    as [DiffraxSolver][ticktack.solvers.DiffraxSolver], which also describes
+    `t_equilibrium` (not passed to a custom `backend_fn`).
     """
 
     method: str = eqx.field(static=True)
@@ -2059,6 +2080,7 @@ class ModaxSolver(_AdaptiveODESolver):
         masses_fn: Callable[[jax.Array], jax.Array] | None = None,
         matrix_A_fn: Callable[[jax.Array], jax.Array] | None = None,
         backend_fn: Callable[..., jax.Array] | None = None,
+        t_equilibrium: float | None = None,
     ):
         if method not in ("Rodas5P", "Tsit5"):
             raise ValueError(
@@ -2071,6 +2093,7 @@ class ModaxSolver(_AdaptiveODESolver):
         self.masses_fn = masses_fn
         self.matrix_A_fn = matrix_A_fn
         self._custom_backend_fn = backend_fn
+        self.t_equilibrium = None if t_equilibrium is None else float(t_equilibrium)
 
     @staticmethod
     def wrap_log_likelihood(
@@ -2104,16 +2127,8 @@ class ModaxSolver(_AdaptiveODESolver):
             )
 
         modax = _load_modax_module()
-        ivp = _prepare_ode_ivp(
-            cbm,
-            production,
-            t_arr,
-            q_std=q_std,
-            alpha_unit=alpha_unit,
-            t0=t0,
-            y0=y0,
-            deduplicate=True,
-        )
+        prob = _ODEProblem(cbm, production, q_std, alpha_unit, t0, y0)
+        ivp = self._prepare_ivp(prob, t_arr, deduplicate=True)
         solver_cls = getattr(modax, self.method)
 
         def _rhs(t: jax.Array, dy: jax.Array, args: _ODERHSArgs) -> jax.Array:
