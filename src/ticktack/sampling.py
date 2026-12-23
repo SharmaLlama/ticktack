@@ -39,7 +39,8 @@ if not hasattr(dist, "distribution"):
 from jax.typing import ArrayLike
 from numpyro.infer import MCMC, NUTS, SVI, Trace_ELBO, autoguide
 
-from ._utils import _safe_psd_root, _sigma_with_jitter
+from ._utils import _safe_psd_root
+from .error_model import observation_sigma
 from .cbm import CarbonBoxModel, SubspaceCBM
 from .data import Dataset
 from .fields import LinearizedDCTOperator, build_linearized_dct_operator
@@ -50,8 +51,9 @@ from .likelihood import (
     ParameterSpace,
     _build_marginal_design,
     _eval_model_log_likelihood,
-    _extract_single_lgf,
     _make_fast_unconstrained_loglike,
+    _has_explicit_errors,
+    _is_lgf_marginal,
     _marginal_design_is_static,
     _offset_column_count,
     _offset_only_cfg,
@@ -172,9 +174,10 @@ def _nuts_cond_draw_one(
     model = fast_lk_spec.base_model
     dataset = fast_lk_spec.dataset
     n_series = dataset.n_series
-    n_off = _offset_column_count(lin_cfg, n_series)
     n_solar = _solar_coeff_count(model, lin_cfg)
     m_one = fast_lk_spec.parameter_space.constrain(u_one, model)
+    # Counted on the fitted model: its widths decide which columns linear_posterior builds.
+    n_off = _offset_column_count(lin_cfg, n_series, m_one.error_model)
     lp = linear_posterior(
         m_one,
         dataset,
@@ -187,7 +190,7 @@ def _nuts_cond_draw_one(
     )
     k_tot = lp.coeff_mean.shape[0]
     w_draw = lp.coeff_draws[0] if (lp.coeff_draws is not None and k_tot > 0) else lp.coeff_mean
-    g_draw, l_draw = _unpack_offset_coeffs(w_draw, lin_cfg, n_series)
+    g_draw, l_draw = _unpack_offset_coeffs(w_draw, lin_cfg, n_series, m_one.error_model)
     if n_solar > 0:
         s_draw = (
             w_draw[n_off : n_off + n_solar]
@@ -522,10 +525,12 @@ def _reconstruct_nuts_linear_posterior(
     parameter_space = fast_lk_spec.parameter_space
     cfg = fast_lk_spec.cfg_eff
     joint_mode = fast_lk_spec.joint_mode
-    is_lgf_marg = not joint_mode and _extract_single_lgf(model.production)[0] is not None
+    if _has_explicit_errors(model) and t_fine is None:
+        return  # offsets were sampled; with t_fine, linear_posterior below explains why not
+    is_lgf_marg = _is_lgf_marginal(model, joint_mode)
     lin_cfg = _offset_only_cfg(cfg) if (joint_mode or is_lgf_marg) else cfg
     n_series = dataset.n_series
-    n_off = _offset_column_count(lin_cfg, n_series)
+    n_off = _offset_column_count(lin_cfg, n_series, model.error_model)
     n_solar = _solar_coeff_count(model, lin_cfg)
     if n_off == 0 and n_solar == 0 and t_fine is None:
         return
@@ -548,7 +553,9 @@ def _reconstruct_nuts_linear_posterior(
         and dataset.n_obs > 0
         and _marginal_design_is_static(model, parameter_space, lin_cfg)
     ):
-        sigma_eff = _sigma_with_jitter(dataset.sigma_flat, fast_lk_spec.sigma_jitter_arr)
+        sigma_eff = observation_sigma(
+            model.error_model, dataset, fast_lk_spec.sigma_jitter_arr
+        )
         mu_0, gain_T, L_cov = _jit_static_linear_draw_factors(
             model, dataset, lin_cfg, sigma_eff
         )
@@ -559,7 +566,7 @@ def _reconstruct_nuts_linear_posterior(
             w_draws = (mu_0[None, :] + resids_all @ gain_T) + z_lin @ L_cov.T
         else:
             w_draws = jnp.zeros((n_draws_tot, 0), dtype=jnp.float64)
-        g_all, l_all = _unpack_offset_coeffs(w_draws, lin_cfg, n_series)
+        g_all, l_all = _unpack_offset_coeffs(w_draws, lin_cfg, n_series, model.error_model)
         s_all = (
             w_draws[:, n_off : n_off + n_solar]
             if n_solar > 0 and k_tot >= n_off + n_solar

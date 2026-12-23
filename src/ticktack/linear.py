@@ -416,6 +416,8 @@ def hierarchical_offset_design(
     global_prior_mean: float = 0.0,
     global_prior_sd: float = 200.0,
     lab_prior_sd: float = 1.0,
+    laboratory_of_series: Any | None = None,
+    laboratory_sd: Any = 0.0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Build ``(design, prior_mean, prior_sd)`` for ``Δ_global * r_c + δ_{lab,s}``.
 
@@ -424,6 +426,12 @@ def hierarchical_offset_design(
     steady-state specific-activity ratio ``r_c = (y_{ss,c}/M_{0,c}) / R_ref``
     (preserving ``Brehm21``'s ``4.38‰`` inter-hemispheric gradient) plus
     independent per-series inter-laboratory offsets ``δ_{lab,s} ~ N(0, lab_prior_sd²)``.
+
+    If ``laboratory_of_series`` (one laboratory number ``0 .. L - 1`` per series)
+    is given with a non-zero ``laboratory_sd``, one further offset
+    ``~ N(0, laboratory_sd²)`` is shared by all series of each laboratory; these
+    columns follow the per-series ones. Either width may be traced; a block whose
+    width is known to be zero is left out.
     """
     idx = jnp.asarray(series_indices, dtype=jnp.int32).reshape(-1)
     n_obs = idx.shape[0]
@@ -438,25 +446,24 @@ def hierarchical_offset_design(
             jnp.asarray(box_activity_ratios, dtype=jnp.float64), (n_obs,)
         )[:, None]
 
-    if lab_prior_sd > 0.0 and n_series > 0:
-        lab_cols = jax.nn.one_hot(idx, n_series, dtype=jnp.float64)
-        design = jnp.concatenate([global_col, lab_cols], axis=1)
-        mean = jnp.concatenate(
-            [
-                jnp.asarray([global_prior_mean], dtype=jnp.float64),
-                jnp.zeros((n_series,), dtype=jnp.float64),
-            ]
-        )
-        sd = jnp.concatenate(
-            [
-                jnp.asarray([global_prior_sd], dtype=jnp.float64),
-                jnp.full((n_series,), lab_prior_sd, dtype=jnp.float64),
-            ]
-        )
-    else:
-        design = global_col
-        mean = jnp.asarray([global_prior_mean], dtype=jnp.float64)
-        sd = jnp.asarray([global_prior_sd], dtype=jnp.float64)
+    blocks = [(idx, n_series, lab_prior_sd)]
+    if laboratory_of_series is not None:
+        lab_of_series = onp.asarray(laboratory_of_series, dtype=onp.int32)
+        n_labs = int(lab_of_series.max()) + 1
+        blocks.append((jnp.asarray(lab_of_series)[idx], n_labs, laboratory_sd))
+
+    columns = [global_col]
+    means = [jnp.asarray([global_prior_mean], dtype=jnp.float64)]
+    sds = [jnp.asarray([global_prior_sd], dtype=jnp.float64)]
+    for index, size, width in blocks:
+        known = _concrete(width)
+        if size > 0 and (known is None or known > 0.0):
+            columns.append(jax.nn.one_hot(index, size, dtype=jnp.float64))
+            means.append(jnp.zeros((size,), dtype=jnp.float64))
+            sds.append(jnp.full((size,), width, dtype=jnp.float64))
+    design = jnp.concatenate(columns, axis=1)
+    mean = jnp.concatenate(means)
+    sd = jnp.concatenate(sds)
     return design, mean, sd
 
 

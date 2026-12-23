@@ -39,6 +39,7 @@ from .constants import (
     SECONDS_PER_JULIAN_YEAR,
 )
 from .data import Dataset, TreeRingSeries
+from .error_model import ErrorModel
 from .production import ProductionTerm
 from .solvers import (
     AbstractSolver,
@@ -114,6 +115,9 @@ class RadiocarbonModel(zdx.Base):
     alpha_unit : float
         Conversion factor from ``atoms cm^-2 s^-1`` to ``kg yr^-1``
         (default CODATA value from :mod:`~ticktack.constants`).
+    error_model : ErrorModel, optional
+        Extra scatter, offsets and Student-t errors used by the likelihoods. If
+        omitted, only the quoted errors and the configured offsets apply.
     """
 
     cbm: CarbonBoxModel
@@ -121,6 +125,7 @@ class RadiocarbonModel(zdx.Base):
     solver: AbstractSolver
     q_std: jax.Array
     alpha_unit: jax.Array
+    error_model: ErrorModel | None
 
     def __init__(
         self,
@@ -130,6 +135,7 @@ class RadiocarbonModel(zdx.Base):
         *,
         q_std: ArrayLike = DEFAULT_Q_STD,
         alpha_unit: ArrayLike = ALPHA_ATOMS_CM2_S_TO_KG_YR,
+        error_model: ErrorModel | None = None,
     ) -> None:
         if not isinstance(cbm, CarbonBoxModel):
             raise TypeError(f"cbm must be a CarbonBoxModel, got {type(cbm)!r}.")
@@ -139,6 +145,9 @@ class RadiocarbonModel(zdx.Base):
             solver = ExactLinearSolver()
         if not isinstance(solver, AbstractSolver):
             raise TypeError(f"solver must be an AbstractSolver, got {type(solver)!r}.")
+        if error_model is not None and not isinstance(error_model, ErrorModel):
+            raise TypeError(f"error_model must be an ErrorModel, got {type(error_model)!r}.")
+        self.error_model = error_model
         self.cbm = cbm
         self.production = production
         self.solver = solver

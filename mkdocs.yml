@@ -78,6 +78,7 @@ nav:
       - "Solvers & RadiocarbonModel": api/solvers_model.md
       - "Data & Calendar Auditing": api/data.md
       - "Linear Marginalization & POD": api/linear.md
+      - "Measurement Errors": api/error_model.md
       - "IFT Fields & Kernel Selection": api/fields.md
       - "Likelihood, Fitting, Sampling & Fisher": api/inference.md
       - "Plotting & Legacy Compatibility": api/plotting_legacy.md

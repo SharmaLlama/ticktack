@@ -36,6 +36,7 @@ from typing import Any, Literal, NamedTuple, Self, TypeVar
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import jax.scipy as jsp
 import jax.scipy.linalg as jsl
 import numpy as np
 import optimistix as optx
@@ -48,10 +49,10 @@ from ._utils import (
     _concrete_f64_array,
     _concrete_scalar_f64,
     _safe_psd_root,
-    _sigma_with_jitter,
 )
 from .cbm import CarbonBoxModel
 from .data import Dataset
+from .error_model import ErrorModel, observation_sigma
 from .fields import (
     DCTResponseOperator,
     GaussianField,
@@ -366,6 +367,17 @@ def _sigmoid_constrain_jvp(
     log_span = math.log(span_s) + exp_scale * math.log(2.0)
     deriv = jnp.exp(log_span - jax.nn.softplus(-u_arr) - jax.nn.softplus(u_arr))
     return _sigmoid_constrain(u_arr, low, high), deriv * u_dot
+
+
+def _starting_value(model: Any, path: str) -> jax.Array:
+    """The value of ``model`` at ``path``, from which a fit starts."""
+    value = model.get(path)
+    if value is None:
+        raise ValueError(
+            f"{path!r} has no starting value. Give it one when building the model, "
+            "for example ErrorModel(..., series_sd=2.0)."
+        )
+    return jnp.asarray(value, dtype=jnp.float64)
 
 
 class ParamSpec(_ValidatedZodiaxBase):
@@ -738,7 +750,7 @@ class ParameterSpace(zdx.Base):
         cursor = 0
 
         for spec in self.specs:
-            leaf = jnp.asarray(reference_model.get(spec.path), dtype=jnp.float64)
+            leaf = _starting_value(reference_model, spec.path)
             shape = tuple(int(s) for s in leaf.shape)
             size = int(math.prod(shape))
             shapes.append(shape)
@@ -806,7 +818,7 @@ class ParameterSpace(zdx.Base):
         for spec, (start, stop) in zip(self.specs, self.spec_slices):
             if stop == start:
                 continue
-            val = jnp.asarray(model.get(spec.path), dtype=jnp.float64)
+            val = _starting_value(model, spec.path)
             parts.append(spec.unconstrain(val).reshape(-1))
         if not parts:
             return jnp.zeros((0,), dtype=jnp.float64)
@@ -1129,6 +1141,110 @@ def _project_single_gp_dataset(
     )
 
 
+def _obs_boxes(
+    model: RadiocarbonModel, dataset: Dataset
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Return each observation's box and activity ratio, and ``(y_trop, m_rel)``."""
+    cbm = model.cbm
+    y_ss = cbm.steady_state_c14(q_std=model.q_std, alpha_unit=model.alpha_unit)
+    trop_idx = jnp.asarray(cbm.topology.trop_box_indices, dtype=jnp.int32)
+    y_trop = jnp.sum(y_ss[trop_idx])
+    m_rel = cbm.relative_reservoir_masses()
+    box_indices_flat = jnp.array(
+        [model._box_index_for_series(s) for s in dataset.series for _ in range(s.n_obs)],
+        dtype=jnp.int32,
+    )
+    ratios = ((y_ss / y_trop) / m_rel)[box_indices_flat]
+    return box_indices_flat, ratios, y_trop, m_rel
+
+
+def _series_offset_sd(cfg: LinearMarginalConfig, error_model: ErrorModel | None) -> ArrayLike:
+    if error_model is None or error_model.series_sd is None:
+        return cfg.lab_prior_sd
+    return error_model.series_sd
+
+
+def _offset_widths(
+    cfg: LinearMarginalConfig, error_model: ErrorModel | None, dataset: Dataset
+) -> dict[str, Any]:
+    """Series and laboratory offset widths, as ``hierarchical_offset_design`` arguments."""
+    if error_model is None:
+        return {"lab_prior_sd": cfg.lab_prior_sd}
+    error_model.check_dataset(dataset)
+    return {
+        "lab_prior_sd": _series_offset_sd(cfg, error_model),
+        "laboratory_of_series": error_model.lab_of_series,
+        "laboratory_sd": error_model.lab_sd,
+    }
+
+
+def _known_zero(value: ArrayLike) -> bool:
+    known = _concrete(value)
+    return known is not None and bool(known == 0.0)
+
+
+def _refuse_ignored_widths(
+    model: RadiocarbonModel, result: jax.Array, how_to_use_them: str
+) -> jax.Array:
+    """Return ``result``, raising if it left out laboratory or series widths.
+
+    A ``lab_sd`` of zero leaves nothing out. Under ``jax.jit`` its value is only
+    known when the code runs, so the check travels with ``result``.
+    """
+    em = model.error_model
+    if em is None:
+        return result
+    message = f"ErrorModel lab_sd and series_sd {how_to_use_them}"
+    known = _concrete(em.lab_sd)
+    if em.series_sd is None and known is None:
+        return eqx.error_if(result, em.lab_sd != 0.0, message)
+    if em.series_sd is not None or known != 0.0:
+        raise ValueError(message)
+    return result
+
+
+def _check_offset_mode(
+    model: RadiocarbonModel, cfg: LinearMarginalConfig, result: jax.Array
+) -> jax.Array:
+    """Refuse laboratory or series widths that the chosen offset mode would ignore."""
+    if cfg.offset_mode == "hierarchical":
+        return result
+    return _refuse_ignored_widths(
+        model,
+        result,
+        "need LinearMarginalConfig(offset_mode='hierarchical'); "
+        f"got offset_mode={cfg.offset_mode!r}.",
+    )
+
+
+def _refuse_unused_widths(
+    model: RadiocarbonModel, cfg: LinearMarginalConfig | None, result: jax.Array
+) -> jax.Array:
+    """As :func:`_check_offset_mode`, for a likelihood that may have no ``cfg`` at all."""
+    if cfg is not None:
+        return _check_offset_mode(model, cfg, result)
+    return _refuse_ignored_widths(
+        model,
+        result,
+        "are not used without a LinearMarginalConfig: pass cfg=LinearMarginalConfig() to "
+        "integrate the offsets out, or sample them with ErrorModel.with_sampled_offsets().",
+    )
+
+
+def _has_explicit_errors(model: RadiocarbonModel) -> bool:
+    """True when offsets are sampled or errors are Student-t, so nothing is integrated out."""
+    em = model.error_model
+    return em is not None and (em.offset_z is not None or em.student_t_dof is not None)
+
+
+def _noise_varies(model: RadiocarbonModel, parameter_space: ParameterSpace) -> bool:
+    """True when a fit changes the noise, so nothing may be pre-factored from it."""
+    return _has_explicit_errors(model) or any(
+        spec.path == "error_model" or spec.path.startswith("error_model.")
+        for spec in parameter_space.specs
+    )
+
+
 def _build_marginal_design_with_projections(
     model: RadiocarbonModel,
     dataset: Dataset,
@@ -1150,21 +1266,7 @@ def _build_marginal_design_with_projections(
     n_series = dataset.n_series
     series_idx = dataset.series_indices
 
-    y_ss = cbm.steady_state_c14(q_std=model.q_std, alpha_unit=model.alpha_unit)
-    trop_idx = jnp.asarray(cbm.topology.trop_box_indices, dtype=jnp.int32)
-    y_trop = jnp.sum(y_ss[trop_idx])
-    m_rel = cbm.relative_reservoir_masses()
-    r_ss_ratio = (y_ss / y_trop) / m_rel
-
-    box_indices_flat = jnp.array(
-        [
-            model._box_index_for_series(s)
-            for s in dataset.series
-            for _ in range(s.n_obs)
-        ],
-        dtype=jnp.int32,
-    )
-    obs_activity_ratios = r_ss_ratio[box_indices_flat]
+    box_indices_flat, obs_activity_ratios, y_trop, m_rel = _obs_boxes(model, dataset)
 
     design_cols: list[jax.Array] = []
     pmean_parts: list[jax.Array] = []
@@ -1179,7 +1281,7 @@ def _build_marginal_design_with_projections(
             box_activity_ratios=obs_activity_ratios,
             global_prior_mean=cfg.global_prior_mean,
             global_prior_sd=cfg.global_prior_sd,
-            lab_prior_sd=cfg.lab_prior_sd,
+            **_offset_widths(cfg, model.error_model, dataset),
         )
         design_cols.append(H_off)
         pmean_parts.append(mu_off)
@@ -1385,7 +1487,7 @@ def _uses_joint_mode(
     cfg: LinearMarginalConfig,
 ) -> bool:
     """Return True when inference runs in joint mode rather than marginalizing ``production``."""
-    if isinstance(model.solver, ModaxSolver):
+    if isinstance(model.solver, ModaxSolver) or _has_explicit_errors(model):
         return True
     lgf, _ = _extract_single_lgf(model.production)
     if lgf is not None:
@@ -1398,6 +1500,11 @@ def _uses_joint_mode(
             for spec in parameter_space.specs
         )
     return _has_loggp(model.production)
+
+
+def _is_lgf_marginal(model: RadiocarbonModel, joint_mode: bool) -> bool:
+    """True when a ``LogGaussianField`` is integrated out by Laplace's method."""
+    return not joint_mode and _extract_single_lgf(model.production)[0] is not None
 
 
 def _eval_model_log_likelihood(
@@ -1423,7 +1530,7 @@ def _marginal_design_is_static(
     cfg: LinearMarginalConfig,
 ) -> bool:
     """Return True if ``(X, prior_mean, prior_sd)`` is invariant across ``parameter_space``."""
-    if isinstance(base_model.solver, ModaxSolver):
+    if isinstance(base_model.solver, ModaxSolver) or _noise_varies(base_model, parameter_space):
         return False
     joint_mode = _uses_joint_mode(base_model, parameter_space, cfg)
     for spec in parameter_space.specs:
@@ -1698,7 +1805,7 @@ def _make_fast_unconstrained_loglike(
         and not isinstance(base_model.solver, ModaxSolver)
         and _marginal_design_is_static(base_model, parameter_space, cfg_eff)
     ):
-        sigma = _sigma_with_jitter(dataset.sigma_flat, jit_arr)
+        sigma = observation_sigma(base_model.error_model, dataset, jit_arr)
         design_cfg = _offset_only_cfg(cfg_eff) if joint_mode else cfg_eff
         static_cache = _StaticLogLikeCache(
             whiten=_prefactor_design(base_model, dataset, design_cfg, sigma),
@@ -1762,13 +1869,8 @@ def _laplace_marginal_log_likelihood_lgf(
         include_field_initial_cov=False,
         whiten_method=cfg.whiten_method,
     )
-    model_no_lgf = RadiocarbonModel(
-        model.cbm,
-        _build_base_production(other_parts, model.q_std),
-        solver=model.solver,
-        q_std=model.q_std,
-        alpha_unit=model.alpha_unit,
-    )
+    base_prod = _build_base_production(other_parts, model.q_std)
+    model_no_lgf = eqx.tree_at(lambda m: m.production, model, base_prod)
     resid_base = _nonlinear_residual(model_no_lgf, dataset, cfg_no_field)
     X_o, pm_o, ps_o = _build_marginal_design(model_no_lgf, dataset, cfg_no_field)
     op_lgf = build_dct_response_operator(
@@ -1849,10 +1951,21 @@ def marginal_log_likelihood(
     *,
     sigma_jitter: ArrayLike | None = None,
 ) -> jax.Array:
-    """Exact marginal Gaussian log-likelihood (or Laplace-marginalized for ``LogGaussianField``)."""
+    """Exact marginal Gaussian log-likelihood (or Laplace-marginalized for ``LogGaussianField``).
+
+    ``model.error_model``, when set, adds extra scatter and laboratory offsets.
+    Student-t errors and sampled offsets need :func:`joint_log_likelihood`.
+    """
     if cfg is None:
         cfg = LinearMarginalConfig()
-    sigma = _sigma_with_jitter(dataset.sigma_flat, sigma_jitter)
+    if _has_explicit_errors(model):
+        raise ValueError(
+            "marginal_log_likelihood integrates the offsets out of Gaussian errors. With "
+            "Student-t errors (student_t_dof) or sampled offsets (offset_z) there is no such "
+            "closed form: use joint_log_likelihood."
+        )
+    sigma = observation_sigma(model.error_model, dataset, sigma_jitter)
+    sigma = _check_offset_mode(model, cfg, sigma)
 
     if cfg.marginalize_field and not isinstance(model.solver, ModaxSolver):
         lgf, other_parts = _extract_single_lgf(model.production)
@@ -1907,12 +2020,62 @@ def _offset_only_cfg(cfg: LinearMarginalConfig) -> LinearMarginalConfig:
     )
 
 
+def _sampled_offsets(
+    model: RadiocarbonModel, dataset: Dataset, cfg: LinearMarginalConfig
+) -> jax.Array:
+    """Baseline, series and laboratory offsets (permil) of each observation from ``offset_z``."""
+    if cfg.offset_mode != "hierarchical" or not math.isfinite(cfg.global_prior_sd):
+        raise ValueError(
+            "Sampled offsets (offset_z) need offset_mode='hierarchical' and a finite "
+            "global_prior_sd."
+        )
+    em = model.error_model
+    widths = _offset_widths(cfg, em, dataset)
+    z = em.offset_z
+    n_series = dataset.n_series
+    series = dataset.series_indices
+    _, ratios, _, _ = _obs_boxes(model, dataset)
+    baseline = cfg.global_prior_mean + cfg.global_prior_sd * z[0]
+    return (
+        ratios * baseline
+        + widths["lab_prior_sd"] * z[1 : 1 + n_series][series]
+        + em.lab_sd * z[1 + n_series :][em.lab_of_series][series]
+    )
+
+
+def _explicit_log_likelihood(
+    model: RadiocarbonModel,
+    dataset: Dataset,
+    cfg: LinearMarginalConfig | None,
+    sigma_jitter: ArrayLike | None,
+) -> jax.Array:
+    """Sum of Gaussian or Student-t log-densities with every offset a parameter."""
+    em = model.error_model
+    sigma = observation_sigma(em, dataset, sigma_jitter)
+    resid = dataset.d14c_flat - model.predict_d14c(dataset, offsets=None, concat=True)
+    if em.offset_z is not None:
+        cfg_eff = LinearMarginalConfig() if cfg is None else cfg
+        resid = resid - _sampled_offsets(model, dataset, cfg_eff)
+    elif cfg is not None and cfg.offset_mode != "none":
+        raise ValueError(
+            "Student-t errors cannot have their offsets integrated out. Sample them with "
+            "ErrorModel.with_sampled_offsets(), or set offset_mode='none' to have no offsets."
+        )
+    if em.student_t_dof is None:
+        total = jnp.sum(jsp.stats.norm.logpdf(resid, scale=sigma))
+    else:
+        total = jnp.sum(jsp.stats.t.logpdf(resid, em.student_t_dof, scale=sigma))
+    return total if em.offset_z is not None else _refuse_unused_widths(model, cfg, total)
+
+
 def _eval_joint_loglike_core(
     model: RadiocarbonModel,
     dataset: Dataset,
     cfg: LinearMarginalConfig | None,
     sigma_jitter: ArrayLike | None,
 ) -> jax.Array:
+    if _has_explicit_errors(model):
+        return _explicit_log_likelihood(model, dataset, cfg, sigma_jitter)
     if cfg is not None and cfg.offset_mode != "none":
         return marginal_log_likelihood(
             model,
@@ -1921,14 +2084,15 @@ def _eval_joint_loglike_core(
             sigma_jitter=sigma_jitter,
         )
 
-    sigma = _sigma_with_jitter(dataset.sigma_flat, sigma_jitter)
+    sigma = observation_sigma(model.error_model, dataset, sigma_jitter)
     pred_flat = model.predict_d14c(dataset, offsets=None, concat=True)
     resid = dataset.d14c_flat - pred_flat
-    return (
+    total = (
         -0.5 * jnp.sum(jnp.square(resid / sigma))
         - jnp.sum(jnp.log(sigma))
         - 0.5 * dataset.n_obs * math.log(2.0 * math.pi)
     )
+    return _refuse_unused_widths(model, cfg, total)
 
 
 def joint_log_likelihood(
@@ -1942,7 +2106,15 @@ def joint_log_likelihood(
 
     Evaluates all production terms explicitly (no GP/solar/trend marginalization),
     while analytically marginalizing baseline offsets whenever ``cfg`` is supplied
-    with ``cfg.offset_mode != "none"``. Automatically wraps ``ModaxSolver`` in
+    with ``cfg.offset_mode != "none"``.
+
+    If ``model.error_model`` has ``offset_z`` or ``student_t_dof``, nothing is
+    integrated out: the result is the sum of the log-densities of the data given the
+    sampled offsets, and the priors on ``offset_z`` belong to the ``ParameterSpace``.
+    Student-t errors with no ``offset_z`` have no offsets at all, not even the common
+    baseline.
+
+    Automatically wraps ``ModaxSolver`` in
     :func:`~ticktack.solvers.wrap_jvp_only_scalar_fn` for reverse-mode autodiff.
     """
     if isinstance(model.solver, ModaxSolver):
@@ -2034,9 +2206,15 @@ class LinearPosteriorResult(NamedTuple):
     """Marginal posterior SD of initial reservoir ``Delta14C(t_0)`` (‰), shape ``(n_boxes,)``, or ``None`` when no single shared initial-state anchor exists."""
 
 
-def _offset_column_count(cfg: LinearMarginalConfig, n_series: int) -> int:
+def _offset_column_count(
+    cfg: LinearMarginalConfig, n_series: int, error_model: ErrorModel | None = None
+) -> int:
     if cfg.offset_mode == "hierarchical":
-        return 1 + (n_series if cfg.lab_prior_sd > 0.0 and n_series > 0 else 0)
+        n_series_cols = 0 if _known_zero(_series_offset_sd(cfg, error_model)) else n_series
+        n_lab_cols = (
+            0 if error_model is None or _known_zero(error_model.lab_sd) else error_model.n_labs
+        )
+        return 1 + n_series_cols + n_lab_cols
     if cfg.offset_mode == "shared":
         return 1
     if cfg.offset_mode == "per_series":
@@ -2045,18 +2223,24 @@ def _offset_column_count(cfg: LinearMarginalConfig, n_series: int) -> int:
 
 
 def _unpack_offset_coeffs(
-    coeffs: jax.Array, cfg: LinearMarginalConfig, n_series: int
+    coeffs: jax.Array,
+    cfg: LinearMarginalConfig,
+    n_series: int,
+    error_model: ErrorModel | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """Extract ``(offset_global, offset_lab)`` from leading columns of ``(..., k_tot)``."""
+    """Extract ``(offset_global, offset_lab)`` from leading columns of ``(..., k_tot)``.
+
+    ``offset_lab`` holds the per-series offsets; laboratory offsets are not returned.
+    """
     batch = coeffs.shape[:-1]
-    n_off = _offset_column_count(cfg, n_series)
+    n_off = _offset_column_count(cfg, n_series, error_model)
     zeros_lab = jnp.zeros((*batch, n_series), dtype=jnp.float64)
     if n_off <= 0 or coeffs.shape[-1] < n_off:
         return jnp.zeros(batch, dtype=jnp.float64), zeros_lab
     if cfg.offset_mode == "hierarchical":
-        return coeffs[..., 0], (
-            coeffs[..., 1 : 1 + n_series] if n_off == 1 + n_series else zeros_lab
-        )
+        if _known_zero(_series_offset_sd(cfg, error_model)):
+            return coeffs[..., 0], zeros_lab
+        return coeffs[..., 0], coeffs[..., 1 : 1 + n_series]
     if cfg.offset_mode == "shared":
         return coeffs[..., 0], zeros_lab
     l_out = coeffs[..., :n_series]
@@ -2132,7 +2316,7 @@ def _linear_posterior_impl(
     box: int | None,
     sigma_jitter_arr: jax.Array | None,
 ) -> LinearPosteriorResult:
-    sigma = _sigma_with_jitter(dataset.sigma_flat, sigma_jitter_arr)
+    sigma = observation_sigma(model.error_model, dataset, sigma_jitter_arr)
 
     resid = _nonlinear_residual(model, dataset, cfg)
     X, prior_mean, prior_sd, gp_projs, field_init_roots, init_state_blocks = (
@@ -2159,9 +2343,9 @@ def _linear_posterior_impl(
     )
 
     # --- Reconstruct offsets ---
-    n_series = dataset.n_series
-    n_off = _offset_column_count(cfg, n_series)
-    offset_global_mean, offset_lab_means = _unpack_offset_coeffs(coeff_mean, cfg, n_series)
+    n_series, em = dataset.n_series, model.error_model
+    n_off = _offset_column_count(cfg, n_series, em)
+    offset_global_mean, offset_lab_means = _unpack_offset_coeffs(coeff_mean, cfg, n_series, em)
     baseline_d14c = offset_global_mean
 
     # --- Optional joint conditional Gaussian coefficient draws ---
@@ -2478,6 +2662,11 @@ def linear_posterior(
     """
     _require_hemisphere_for_t_fine("linear_posterior", t_fine, hemisphere, box=box)
     cfg_eff = LinearMarginalConfig() if cfg is None else cfg
+    if _has_explicit_errors(model):
+        raise ValueError(
+            "linear_posterior needs Gaussian errors with the offsets integrated out; with "
+            "student_t_dof or offset_z set there is no closed-form posterior."
+        )
     n_draws_int = int(n_draws)
     if n_draws_int > 0 and rng_key is None:
         raise ValueError("rng_key is required when n_draws > 0.")
@@ -2533,6 +2722,7 @@ def linear_posterior(
         box_int,
         jit_arr,
     )
+    res = res._replace(coeff_mean=_check_offset_mode(model, cfg_eff, res.coeff_mean))
     if not anchors_match:
         return res._replace(
             initial_state_mean=None,
