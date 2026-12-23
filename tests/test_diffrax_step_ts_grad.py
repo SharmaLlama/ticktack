@@ -342,6 +342,12 @@ def test_time_varying_masses_off_equilibrium_at_start_raises(jit: bool) -> None:
     with pytest.raises(Exception, match="t_equilibrium"):
         (jax.jit(_predict) if jit else _predict)(jnp.asarray(1.76)).block_until_ready()
 
+    # An explicit t0 states the initial condition, so it is honoured as given
+    at_t0 = solver.solve_delta_trajectory(
+        cbm, SteadyProduction(DEFAULT_Q_STD), jnp.array([1900.0]), t0=1900.0
+    )
+    np.testing.assert_allclose(at_t0, 0.0, atol=1e-6)
+
 
 def test_t_equilibrium_matches_scipy_and_ignores_first_observation() -> None:
     """``t_equilibrium`` gives the full dilution history, checked against SciPy DOP853."""

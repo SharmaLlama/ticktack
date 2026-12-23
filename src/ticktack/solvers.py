@@ -1770,8 +1770,8 @@ class _AdaptiveODESolver(AbstractSolver):
     ) -> _ODEIVPSetup:
         """Sort timestamps, bracket the horizon and events, and resolve the initial state.
 
-        Without ``y0`` the solve starts from the equilibrium of the model's own masses, so
-        time-varying masses must still equal those at the integration start (to ``1e-6``).
+        Without ``t0`` and ``y0`` the solve starts itself from the equilibrium of the model's
+        own masses, so time-varying masses must still equal those there (to ``1e-6``).
         """
         cbm, production, q_std, alpha_unit, t0, y0 = prob
         if deduplicate and not isinstance(ts, jax.core.Tracer):
@@ -1800,7 +1800,7 @@ class _AdaptiveODESolver(AbstractSolver):
         if y0 is not None:
             dy_init = jnp.asarray(y0, dtype=jnp.float64) - y_ss
             secular_anchor = jnp.zeros_like(secular_anchor)
-        elif self._uses_time_varying_masses(cbm):
+        elif t0 is None and self._uses_time_varying_masses(cbm):
             ratio = self._masses_at(cbm, t_start) / cbm.reservoir_masses()
             off = jnp.max(jnp.abs(ratio - 1.0))
             msg = (
@@ -1836,13 +1836,14 @@ class DiffraxSolver(_AdaptiveODESolver):
     shapes are wrong, a mass is not positive, or the fluxes differ by more than `1e-6`
     of their norm, checked at the first, middle and last time requested.
 
-    Without ``y0`` a solve starts from the equilibrium of the model's own masses, so the
-    masses must not yet have changed where it starts. Integration starts at the first time
-    requested, or earlier if the production needs it. Data beginning after the masses have
-    moved need `t_equilibrium`, a year (CE) before they move: integration then starts no
-    later than it. Otherwise a `ValueError` is raised (an `equinox` runtime error under
-    `jax.jit`). Only the masses at the start are checked, so a change that began and ended
-    before it goes unnoticed.
+    Without ``y0`` a solve starts from the equilibrium of the model's own masses. When the
+    solver chooses the start (no ``t0``), the masses must not yet have changed there. It is
+    the first time requested, or earlier if the production needs it. Data beginning after
+    the masses have moved need `t_equilibrium`, a year (CE) before they move: integration
+    then starts no later than it. Otherwise a `ValueError` is raised (an `equinox` runtime
+    error under `jax.jit`). Only the masses at the start are checked, so a change that
+    began and ended before it goes unnoticed. An explicit ``t0`` is taken as given: you
+    are stating that the cycle is in the model's equilibrium then.
     """
 
     method: str = eqx.field(static=True)

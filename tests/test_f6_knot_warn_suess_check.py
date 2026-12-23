@@ -78,7 +78,9 @@ def _solve(solver, cbm):
 
 def test_consistent_pair_passes():
     g15, masses_at, matrix_A_at = _suess_pair()
-    out = _solve(DiffraxSolver("Tsit5", masses_fn=masses_at, matrix_A_fn=matrix_A_at), g15)
+    out = _solve(DiffraxSolver(
+        "Tsit5", masses_fn=masses_at, matrix_A_fn=matrix_A_at, t_equilibrium=1850.0
+    ), g15)
     assert jnp.all(jnp.isfinite(out))
 
 
@@ -172,7 +174,10 @@ def test_sink_aware_pair_formula_passes():
     def A_fn(t):
         return (A0 + lam * eye) * (m0 / masses_at(t))[None, :] - lam * eye
 
-    out = _solve(DiffraxSolver("Tsit5", masses_fn=masses_at, matrix_A_fn=A_fn), g15)
+    solver = DiffraxSolver(
+        "Tsit5", masses_fn=masses_at, matrix_A_fn=A_fn, t_equilibrium=1850.0
+    )
+    out = _solve(solver, g15)
     assert jnp.all(jnp.isfinite(out))
 
 
