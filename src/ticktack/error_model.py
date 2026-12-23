@@ -55,6 +55,19 @@ def _optional_vector(value: ArrayLike | None):
     return None if value is None else jnp.asarray(value, dtype=jnp.float64).reshape(-1)
 
 
+def _checked_kappa(kappa: ArrayLike | None, student_t_dof: jax.Array | None):
+    """Return the Student-t weights as a vector, checking them when they are known."""
+    arr = _optional_vector(kappa)
+    if arr is None:
+        return None
+    if student_t_dof is None:
+        raise ValueError("ErrorModel: kappa needs student_t_dof.")
+    known = _concrete(arr)
+    if known is not None and not np.all(known > 0.0):
+        raise ValueError("ErrorModel: every kappa must be greater than zero.")
+    return arr
+
+
 class ErrorModel(zdx.Base):
     """How far the measurements may stray from the model beyond their quoted errors.
 
@@ -120,13 +133,7 @@ class ErrorModel(zdx.Base):
         self.student_t_dof = _optional_scalar(student_t_dof, "student_t_dof", positive=True)
         self.lab_scatter_z = _optional_vector(lab_scatter_z)
         self.offset_z = _optional_vector(offset_z)
-        self.kappa = _optional_vector(kappa)
-        if self.kappa is not None:
-            if self.student_t_dof is None:
-                raise ValueError("ErrorModel: kappa needs student_t_dof.")
-            known = _concrete(self.kappa)
-            if known is not None and not np.all(known > 0.0):
-                raise ValueError("ErrorModel: every kappa must be greater than zero.")
+        self.kappa = _checked_kappa(kappa, self.student_t_dof)
         for name, vec, size in (
             ("lab_scatter_z", self.lab_scatter_z, self.n_labs),
             ("offset_z", self.offset_z, 1 + len(self.laboratories) + self.n_labs),
@@ -168,7 +175,7 @@ class ErrorModel(zdx.Base):
         return eqx.tree_at(
             lambda e: e.kappa,
             self,
-            jnp.asarray(kappa, dtype=jnp.float64).reshape(-1),
+            _checked_kappa(kappa, self.student_t_dof),
             is_leaf=lambda x: x is None,
         )
 
@@ -188,6 +195,11 @@ class ErrorModel(zdx.Base):
         if self.student_t_dof is None:
             raise ValueError("ErrorModel: draw_kappa needs student_t_dof.")
         resid = jnp.asarray(residuals, dtype=jnp.float64).reshape(-1)
+        if resid.shape[0] != dataset.n_obs:
+            raise ValueError(
+                f"draw_kappa got {resid.shape[0]} residuals but the dataset has "
+                f"{dataset.n_obs} measurements; give one per measurement."
+            )
         scale = _error_scale(self, dataset, sigma_jitter)
         rate = 0.5 * (self.student_t_dof + jnp.square(resid / scale))
         shape = 0.5 * (self.student_t_dof + 1.0)

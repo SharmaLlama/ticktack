@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
+from ._utils import _concrete
 from .data import Dataset, TreeRingSeries
 from .likelihood import (
     LinearMarginalConfig,
@@ -57,7 +58,9 @@ def shift_timing(dataset: Dataset, timing_group: Sequence[int], delta: ArrayLike
     timing_group : sequence of int
         The group number (0, 1, ...) of each series, in the order of ``dataset.series``.
     delta : array
-        One offset in years per group. It may be traced, so it can be differentiated.
+        One offset in years per group. It may be traced, so it can be differentiated,
+        except with ``GriddedProduction``: there ``jax.grad`` and ``jax.jit`` raise
+        "requires concrete time-grid bounds", because the shift moves the solver's grid.
 
     Returns
     -------
@@ -66,13 +69,17 @@ def shift_timing(dataset: Dataset, timing_group: Sequence[int], delta: ArrayLike
         labels and the sub-window weights are unchanged. So is the extra scatter of
         :class:`~ticktack.error_model.ErrorModel`, which keeps using the stored years.
     """
-    groups = np.asarray(timing_group, dtype=np.int64).reshape(-1)
+    if isinstance(dataset, TreeRingSeries):
+        raise TypeError("shift_timing moves a Dataset, not one series; pass Dataset([series]).")
+    groups = np.asarray(timing_group).reshape(-1)
     offsets = jnp.atleast_1d(jnp.asarray(delta, dtype=jnp.float64))
     if groups.size != dataset.n_series:
         raise ValueError(
             f"timing_group needs one group number per series ({dataset.n_series}); "
             f"got {groups.size}."
         )
+    if groups.dtype.kind not in "iu":
+        raise ValueError(f"timing_group must be integers (0, 1, ...); got {groups.tolist()}.")
     if groups.min() < 0 or groups.max() + 1 != offsets.shape[0]:
         raise ValueError(
             "timing_group must number the groups 0, 1, ... with one delta per group; got "
@@ -107,6 +114,9 @@ def timing_mixture_log_likelihood(
         Their prior probabilities, in the same layout; each group's must sum to one.
     """
     for values, probs in zip(offsets, probabilities, strict=True):
+        known = _concrete(jnp.asarray(values, dtype=jnp.float64))
+        if not np.all(np.isfinite(probs)) or (known is not None and not np.all(np.isfinite(known))):
+            raise ValueError("Every offset and probability must be a finite number.")
         if len(values) != len(probs) or min(probs) < 0.0 or abs(sum(probs) - 1.0) > 1e-9:
             raise ValueError(
                 "Each group needs one probability per offset, none negative, summing to one."

@@ -183,3 +183,42 @@ def test_a_series_width_of_zero_leaves_nothing_out(cbm, data, cfg):
     assert float(tt.joint_log_likelihood(zero, data, cfg)) == want
     jitted = eqx.filter_jit(tt.joint_log_likelihood)(zero, data, cfg)
     assert float(jitted) == pytest.approx(want, rel=1e-12)
+
+
+@pytest.mark.parametrize(
+    "offsets, probabilities",
+    [
+        ([[0.0], [-1.0, 1.0]], [[1.0], [np.nan, 1.0]]),
+        ([[0.0], [np.nan, 1.0]], [[1.0], [0.0, 1.0]]),
+        ([[0.0], [np.inf, 1.0]], [[1.0], [0.5, 0.5]]),
+    ],
+)
+def test_non_finite_offsets_and_probabilities_are_refused(cbm, data, offsets, probabilities):
+    with pytest.raises(ValueError, match="finite"):
+        tt.timing_mixture_log_likelihood(_model(cbm), data, GROUPS, offsets, probabilities)
+
+
+def test_with_kappa_checks_what_the_constructor_checks():
+    with pytest.raises(ValueError, match="needs student_t_dof"):
+        tt.ErrorModel(LABS).with_kappa(np.ones(15))
+    heavy = tt.ErrorModel(LABS, student_t_dof=4.0)
+    for bad in (0.0, -1.0):
+        with pytest.raises(ValueError, match="greater than zero"):
+            heavy.with_kappa(np.full(15, bad))
+
+
+@pytest.mark.parametrize("count", [1, 14])
+def test_kappa_draw_refuses_the_wrong_number_of_residuals(data, count):
+    errors = tt.ErrorModel(LABS, student_t_dof=4.0)
+    with pytest.raises(ValueError, match=rf"{count} residuals.*15 measurements"):
+        errors.draw_kappa(jax.random.PRNGKey(0), data, np.zeros(count))
+
+
+def test_group_numbers_must_be_integers(data):
+    with pytest.raises(ValueError, match="integers"):
+        tt.shift_timing(data, [0.9, 0.9, 1.2], [0.0, 0.0])
+
+
+def test_shifting_a_single_series_says_what_to_pass(data):
+    with pytest.raises(TypeError, match=r"Dataset\(\[series\]\)"):
+        tt.shift_timing(data.series[0], [0], [1.0])

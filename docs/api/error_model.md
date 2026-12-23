@@ -48,7 +48,11 @@ heavy_space = tt.ParameterSpace(heavy, [tt.ParamSpec.normal("error_model.offset_
 
 Given one weight `kappa` per measurement the heavy-tailed errors are Gaussian, so
 `marginal_log_likelihood` and `linear_posterior` work. To sample the full
-posterior, alternate draws of the offsets with draws of `kappa`:
+posterior, alternate draws of the offsets with draws of `kappa`. The example below
+only shows the calls: its residuals are placeholder zeros and it draws no offsets.
+In a real sampler the residuals are `dataset.d14c_flat` minus
+`model.predict_d14c(dataset, concat=True)` minus the current draw of the offsets on
+each measurement:
 
 ```python
 import jax
@@ -56,7 +60,7 @@ import numpy as np
 
 weights = np.ones(dataset.n_obs)
 errors = tt.ErrorModel(["ETH", "ETH", "Nagoya"], student_t_dof=4.0, kappa=weights)
-residuals = np.zeros(dataset.n_obs)  # data minus model minus a draw of the offsets
+residuals = np.zeros(dataset.n_obs)  # placeholder
 errors = errors.with_kappa(errors.draw_kappa(jax.random.PRNGKey(0), dataset, residuals))
 ```
 
@@ -76,8 +80,9 @@ loglike = tt.timing_mixture_log_likelihood(
 
 The Kalman likelihoods raise for Student-t errors.
 
-The Kalman likelihoods in `ticktack.kalman` and the Fisher-information routines
-do not read `error_model` yet: they use the quoted errors only.
+Apart from that refusal, the Kalman likelihoods in `ticktack.kalman`, the
+field-fitting routines in `ticktack.fields` and the Fisher-information routines do
+not read `error_model` yet: they use the quoted errors only.
 
 ---
 

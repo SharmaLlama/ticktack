@@ -2579,6 +2579,10 @@ def kalman_gp_dataset_loglike(
     and the dense SciPy double-integral MVN oracle to ``rtol=1e-11`` (verified in
     ``test_kalman_intcal_scale.py``).
 
+    Of ``model.error_model`` this reads only ``student_t_dof``, to refuse Student-t
+    errors. It ignores the extra scatter ``tau`` and the offset widths: the errors are
+    the quoted ones and the offset widths are the arguments below.
+
     Parameters
     ----------
     model : RadiocarbonModel
@@ -2652,6 +2656,10 @@ def kalman_gp_dataset(
     2. ``model.predict_d14c(dataset, concat=True)`` subtracts all components in
        ``model.production`` deterministically at their current parameter values
        rather than analytically marginalizing ``HarmonicSolar`` or ``LinearTrend``.
+
+    Of ``model.error_model`` this reads only ``student_t_dof``, to refuse Student-t
+    errors. It ignores the extra scatter ``tau`` and the offset widths: the errors are
+    the quoted ones and the offset widths are the arguments below.
 
     Parameters
     ----------
