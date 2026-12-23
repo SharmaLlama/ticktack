@@ -79,7 +79,7 @@ The six executed five-cell notebooks in [`notebooks/v2/docs_examples/`](https://
 
 ## Timing
 
-No benchmark table is published here. Earlier drafts quoted speed-ups over `ticktack 1.x` from single, unreproduced runs; they have been removed until the benchmark package (B1) provides reproducible timings. The `v2` design choices that reduce cost are exact modal propagation of the linear system (no 2000-year burn-in), a stable `equinox` JIT cache across `fit_map`, `sample_nuts` and `sample_smc`, and closed-form marginalization of linear nuisance parameters.
+Timings have not yet been measured reproducibly, so none are quoted here. The `v2` design choices that reduce cost are exact matrix-exponential propagation of the linear system (no 2000-year burn-in) and closed-form marginalization of linear nuisance parameters.
 
 ---
 
