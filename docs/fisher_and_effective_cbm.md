@@ -79,6 +79,41 @@ Given noise-whitened forward Jacobians $\widetilde{J}_\theta = \Sigma_n^{-1/2} \
      I_{\text{bits}} = \frac{1}{2\ln 2}\sum_{k=1}^d \ln(1 + \mu_k).
      $$
 
+### When the production background is random: `cbm_gp_fisher_spectrum`
+
+`cbm_fisher_spectrum` treats every unknown as something that changes the predicted curve. `cbm_gp_fisher_spectrum` also allows an unknown, randomly varying production background (a Gaussian process) and measurement offsets. These are integrated out, so they add correlated scatter $\Sigma(\theta)$ to the data, and the information about the box model then has two sources:
+
+- **`mean_fisher`**: how the exchange rates change the *shape* of the expected curve, mainly the response to the event. With no event and a steady state that does not move, it is zero.
+- **`covariance_fisher`**: how the exchange rates change the *scatter* about that curve. A carbon cycle that damps or delays the background differently produces different ring-to-ring variations, even without an event.
+
+$$
+F_{ij} = \underbrace{\partial_i \mu^\top \Sigma^{-1} \partial_j \mu}_{\text{mean, with the event profiled out}}
++ \underbrace{\tfrac{1}{2}\operatorname{tr}\big(\Sigma^{-1}\partial_i\Sigma\,\Sigma^{-1}\partial_j\Sigma\big)}_{\text{covariance}}
+$$
+
+The two matrices add up to `marginal_fisher` (before prior whitening; their separate eigenvalues do not add up to the total's).
+
+`HarmonicSolar` and `LinearTrend` terms may be added to `spike`. With `marginalize_solar` / `marginalize_trend` on (the default), their amplitudes are integrated out with the widths `solar_prior_sd` / `trend_prior_sd` of `marginal_config`, as in `marginal_log_likelihood`; with a switch off, they are fitted with no prior, like the event.
+
+```python
+import jax.numpy as jnp
+import ticktack as tt
+
+dataset = tt.load_bundled_event("775CE")
+background = tt.MaternSpectrum(sigma=0.3, length_yr=4.0)
+event = tt.MiyakeSpike(t_start=774.5, duration=0.35, fluence=6.5, profile="boxcar")
+solar = tt.HarmonicSolar(periods=11.0)
+spec = tt.cbm_gp_fisher_spectrum(
+    tt.load_preset("Guttler15", chart="balanced"),
+    dataset,
+    background,
+    spike=event + solar,
+    marginal_config=tt.LinearMarginalConfig(solar_prior_sd=0.4),
+    prior_sd=0.35,
+)
+print(float(spec.d_eff), float(jnp.trace(spec.mean_fisher)), float(jnp.trace(spec.covariance_fisher)))
+```
+
 For relaxation-mode analysis in observable pole–residue coordinates $\{(r_k, \gamma_k)\}$ of the impulse response $g_{\text{trop}}(\tau) = \sum_k r_k e^{-\gamma_k \tau}$, `relaxation_fisher_modes` maps the data window directly onto the Laplace eigenmodes of $A$. To inspect which physical reservoirs participate in each Fisher direction, `plot_cbm_tikz_modes` renders the normalized signed reservoir loadings on the published [Zhang et al. (2022, arXiv:2210.13775)](https://arxiv.org/abs/2210.13775) TikZ box geometries using node `alpha` opacity weighting and a symmetric diverging `RdBu_r` colourbar.
 
 To connect reservoir loadings directly to observable time-domain signals, `cbm_mode_impulse_responses` computes the causal tropospheric $\Delta^{14}\text{C}$ impulse response $h_{\text{hem}}(\tau; \theta)$ (`permil_per_q0_yr`, `permil_per_fluence`, or `raw`) and each eigenmode's directional perturbation $\delta h_{\text{hem}, k}(\tau)$ for a $+1\sigma_{\text{prior}}$ step along mode $k$:
