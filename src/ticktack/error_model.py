@@ -5,7 +5,7 @@ likelihoods in :mod:`ticktack.likelihood` use it:
 
 * **Extra scatter** ``tau``: an independent error on every measurement, on top of the
   quoted one, with a variance ``tau**2 * F14C`` as in IntCal20 (Heaton et al. 2020,
-  Radiocarbon 62, 779).
+  Radiocarbon 62, 821).
 * **Offsets**: one shared by every series from a laboratory, plus one per series.
 * **Heavy tails**: Student-t errors in place of Gaussian ones, with the offsets
   sampled rather than integrated out.

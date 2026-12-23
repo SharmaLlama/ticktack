@@ -1147,6 +1147,12 @@ def _obs_boxes(
     return box_indices_flat, ratios, y_trop, m_rel
 
 
+def _series_offset_sd(cfg: LinearMarginalConfig, error_model: ErrorModel | None) -> ArrayLike:
+    if error_model is None or error_model.series_sd is None:
+        return cfg.lab_prior_sd
+    return error_model.series_sd
+
+
 def _offset_widths(
     cfg: LinearMarginalConfig, error_model: ErrorModel | None, dataset: Dataset
 ) -> dict[str, Any]:
@@ -1154,9 +1160,8 @@ def _offset_widths(
     if error_model is None:
         return {"lab_prior_sd": cfg.lab_prior_sd}
     error_model.check_dataset(dataset)
-    series_sd = error_model.series_sd
     return {
-        "lab_prior_sd": cfg.lab_prior_sd if series_sd is None else series_sd,
+        "lab_prior_sd": _series_offset_sd(cfg, error_model),
         "laboratory_of_series": error_model.lab_of_series,
         "laboratory_sd": error_model.lab_sd,
     }
@@ -2149,12 +2154,6 @@ class LinearPosteriorResult(NamedTuple):
 
     initial_state_d14c_sd: jax.Array | None = None
     """Marginal posterior SD of initial reservoir ``Delta14C(t_0)`` (‰), shape ``(n_boxes,)``, or ``None`` when no single shared initial-state anchor exists."""
-
-
-def _series_offset_sd(cfg: LinearMarginalConfig, error_model: ErrorModel | None) -> ArrayLike:
-    if error_model is None or error_model.series_sd is None:
-        return cfg.lab_prior_sd
-    return error_model.series_sd
 
 
 def _offset_column_count(
