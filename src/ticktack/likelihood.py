@@ -369,6 +369,17 @@ def _sigmoid_constrain_jvp(
     return _sigmoid_constrain(u_arr, low, high), deriv * u_dot
 
 
+def _starting_value(model: Any, path: str) -> jax.Array:
+    """The value of ``model`` at ``path``, from which a fit starts."""
+    value = model.get(path)
+    if value is None:
+        raise ValueError(
+            f"{path!r} has no starting value. Give it one when building the model, "
+            "for example ErrorModel(..., series_sd=2.0)."
+        )
+    return jnp.asarray(value, dtype=jnp.float64)
+
+
 class ParamSpec(_ValidatedZodiaxBase):
     """Specification for a parameter leaf (scalar or array) with a smooth bijector.
 
@@ -739,7 +750,7 @@ class ParameterSpace(zdx.Base):
         cursor = 0
 
         for spec in self.specs:
-            leaf = jnp.asarray(reference_model.get(spec.path), dtype=jnp.float64)
+            leaf = _starting_value(reference_model, spec.path)
             shape = tuple(int(s) for s in leaf.shape)
             size = int(math.prod(shape))
             shapes.append(shape)
@@ -807,7 +818,7 @@ class ParameterSpace(zdx.Base):
         for spec, (start, stop) in zip(self.specs, self.spec_slices):
             if stop == start:
                 continue
-            val = jnp.asarray(model.get(spec.path), dtype=jnp.float64)
+            val = _starting_value(model, spec.path)
             parts.append(spec.unconstrain(val).reshape(-1))
         if not parts:
             return jnp.zeros((0,), dtype=jnp.float64)
@@ -1172,16 +1183,52 @@ def _known_zero(value: ArrayLike) -> bool:
     return known is not None and bool(known == 0.0)
 
 
-def _check_offset_mode(model: RadiocarbonModel, cfg: LinearMarginalConfig) -> None:
-    """Refuse laboratory or series widths that the chosen offset mode would ignore."""
+def _refuse_ignored_widths(
+    model: RadiocarbonModel, result: jax.Array, how_to_use_them: str
+) -> jax.Array:
+    """Return ``result``, raising if it left out laboratory or series widths.
+
+    A ``lab_sd`` of zero leaves nothing out. Under ``jax.jit`` its value is only
+    known when the code runs, so the check travels with ``result``.
+    """
     em = model.error_model
-    if em is None or cfg.offset_mode == "hierarchical":
-        return
-    if em.series_sd is not None or not _known_zero(em.lab_sd):
-        raise ValueError(
-            "ErrorModel lab_sd and series_sd need LinearMarginalConfig("
-            f"offset_mode='hierarchical'); got offset_mode={cfg.offset_mode!r}."
-        )
+    if em is None:
+        return result
+    message = f"ErrorModel lab_sd and series_sd {how_to_use_them}"
+    known = _concrete(em.lab_sd)
+    if em.series_sd is None and known is None:
+        return eqx.error_if(result, em.lab_sd != 0.0, message)
+    if em.series_sd is not None or known != 0.0:
+        raise ValueError(message)
+    return result
+
+
+def _check_offset_mode(
+    model: RadiocarbonModel, cfg: LinearMarginalConfig, result: jax.Array
+) -> jax.Array:
+    """Refuse laboratory or series widths that the chosen offset mode would ignore."""
+    if cfg.offset_mode == "hierarchical":
+        return result
+    return _refuse_ignored_widths(
+        model,
+        result,
+        "need LinearMarginalConfig(offset_mode='hierarchical'); "
+        f"got offset_mode={cfg.offset_mode!r}.",
+    )
+
+
+def _refuse_unused_widths(
+    model: RadiocarbonModel, cfg: LinearMarginalConfig | None, result: jax.Array
+) -> jax.Array:
+    """As :func:`_check_offset_mode`, for a likelihood that may have no ``cfg`` at all."""
+    if cfg is not None:
+        return _check_offset_mode(model, cfg, result)
+    return _refuse_ignored_widths(
+        model,
+        result,
+        "are not used without a LinearMarginalConfig: pass cfg=LinearMarginalConfig() to "
+        "integrate the offsets out, or sample them with ErrorModel.with_sampled_offsets().",
+    )
 
 
 def _has_explicit_errors(model: RadiocarbonModel) -> bool:
@@ -1917,8 +1964,8 @@ def marginal_log_likelihood(
             "Student-t errors (student_t_dof) or sampled offsets (offset_z) there is no such "
             "closed form: use joint_log_likelihood."
         )
-    _check_offset_mode(model, cfg)
     sigma = observation_sigma(model.error_model, dataset, sigma_jitter)
+    sigma = _check_offset_mode(model, cfg, sigma)
 
     if cfg.marginalize_field and not isinstance(model.solver, ModaxSolver):
         lgf, other_parts = _extract_single_lgf(model.production)
@@ -1992,7 +2039,7 @@ def _sampled_offsets(
     return (
         ratios * baseline
         + widths["lab_prior_sd"] * z[1 : 1 + n_series][series]
-        + em.lab_sd * z[1 + n_series :][em.lab_of_series[series]]
+        + em.lab_sd * z[1 + n_series :][em.lab_of_series][series]
     )
 
 
@@ -2015,8 +2062,10 @@ def _explicit_log_likelihood(
             "ErrorModel.with_sampled_offsets(), or set offset_mode='none' to have no offsets."
         )
     if em.student_t_dof is None:
-        return jnp.sum(jsp.stats.norm.logpdf(resid, scale=sigma))
-    return jnp.sum(jsp.stats.t.logpdf(resid, em.student_t_dof, scale=sigma))
+        total = jnp.sum(jsp.stats.norm.logpdf(resid, scale=sigma))
+    else:
+        total = jnp.sum(jsp.stats.t.logpdf(resid, em.student_t_dof, scale=sigma))
+    return total if em.offset_z is not None else _refuse_unused_widths(model, cfg, total)
 
 
 def _eval_joint_loglike_core(
@@ -2035,16 +2084,15 @@ def _eval_joint_loglike_core(
             sigma_jitter=sigma_jitter,
         )
 
-    if cfg is not None:
-        _check_offset_mode(model, cfg)
     sigma = observation_sigma(model.error_model, dataset, sigma_jitter)
     pred_flat = model.predict_d14c(dataset, offsets=None, concat=True)
     resid = dataset.d14c_flat - pred_flat
-    return (
+    total = (
         -0.5 * jnp.sum(jnp.square(resid / sigma))
         - jnp.sum(jnp.log(sigma))
         - 0.5 * dataset.n_obs * math.log(2.0 * math.pi)
     )
+    return _refuse_unused_widths(model, cfg, total)
 
 
 def joint_log_likelihood(
@@ -2063,6 +2111,8 @@ def joint_log_likelihood(
     If ``model.error_model`` has ``offset_z`` or ``student_t_dof``, nothing is
     integrated out: the result is the sum of the log-densities of the data given the
     sampled offsets, and the priors on ``offset_z`` belong to the ``ParameterSpace``.
+    Student-t errors with no ``offset_z`` have no offsets at all, not even the common
+    baseline.
 
     Automatically wraps ``ModaxSolver`` in
     :func:`~ticktack.solvers.wrap_jvp_only_scalar_fn` for reverse-mode autodiff.
@@ -2617,7 +2667,6 @@ def linear_posterior(
             "linear_posterior needs Gaussian errors with the offsets integrated out; with "
             "student_t_dof or offset_z set there is no closed-form posterior."
         )
-    _check_offset_mode(model, cfg_eff)
     n_draws_int = int(n_draws)
     if n_draws_int > 0 and rng_key is None:
         raise ValueError("rng_key is required when n_draws > 0.")
@@ -2673,6 +2722,7 @@ def linear_posterior(
         box_int,
         jit_arr,
     )
+    res = res._replace(coeff_mean=_check_offset_mode(model, cfg_eff, res.coeff_mean))
     if not anchors_match:
         return res._replace(
             initial_state_mean=None,

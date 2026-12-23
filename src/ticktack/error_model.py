@@ -128,10 +128,13 @@ class ErrorModel(zdx.Base):
         return len(self.lab_names)
 
     @property
-    def lab_of_series(self) -> jax.Array:
-        """Laboratory number of each series, indexing :attr:`lab_names`."""
+    def lab_of_series(self) -> np.ndarray:
+        """Laboratory number of each series, indexing :attr:`lab_names`.
+
+        A NumPy array: it follows from the names, so it stays known under ``jax.jit``.
+        """
         names = self.lab_names
-        return jnp.asarray([names.index(n) for n in self.laboratories], dtype=jnp.int32)
+        return np.array([names.index(n) for n in self.laboratories], dtype=np.int32)
 
     def with_sampled_offsets(self) -> ErrorModel:
         """Return a copy whose offsets are parameters (starting at zero) to be sampled."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -10,6 +11,7 @@ from scipy import stats
 
 import ticktack as tt
 from ticktack.likelihood import _make_fast_unconstrained_loglike
+from ticktack.sampling import _nuts_cond_draw_one
 
 LABS = ["ETH", "ETH", "Nagoya"]
 
@@ -184,3 +186,79 @@ def test_gradient_is_zero_at_zero_width(base, data, width):
         return tt.marginal_log_likelihood(_with(base, em), data)
 
     assert float(jax.grad(log_likelihood)(0.0)) == pytest.approx(0.0, abs=1e-8)
+
+
+def test_marginal_likelihood_runs_under_jit(base, data):
+    model = _with(base, tt.ErrorModel(LABS, tau=0.001, lab_sd=1.0))
+    eager = float(tt.marginal_log_likelihood(model, data))
+    jitted = jax.jit(
+        lambda tau: tt.marginal_log_likelihood(
+            eqx.tree_at(lambda m: m.error_model.tau, model, tau), data
+        )
+    )
+    assert float(jitted(0.001)) == pytest.approx(eager, rel=1e-12)
+    assert float(eqx.filter_jit(tt.marginal_log_likelihood)(model, data)) == pytest.approx(
+        eager, rel=1e-12
+    )
+
+
+def test_fit_map_fits_the_scatter_with_laboratory_offsets(base, data):
+    model = _with(base, tt.ErrorModel(LABS, tau=0.001, lab_sd=1.0))
+    space = tt.ParameterSpace(model, [tt.ParamSpec.lognormal("error_model.tau", 0.001, 0.5)])
+    result = tt.fit_map(model, data, space, max_steps=100)
+    assert np.all(np.isfinite(np.asarray(result.u_map)))
+    assert float(result.model.error_model.tau) > 0.0
+
+
+def test_sample_nuts_fits_the_scatter_with_laboratory_offsets(base, data):
+    model = _with(base, tt.ErrorModel(LABS, tau=0.001, lab_sd=1.0))
+    space = tt.ParameterSpace(model, [tt.ParamSpec.lognormal("error_model.tau", 0.001, 0.5)])
+    idata = tt.sample_nuts(
+        model, data, space, num_warmup=5, num_samples=3, num_chains=1,
+        init_map=False, max_tree_depth=3, rng_key=jax.random.PRNGKey(0),
+    )
+    assert np.all(np.isfinite(np.asarray(idata.posterior["offset_global"])))
+
+
+@pytest.mark.parametrize("start", [0.0, 1.0])
+def test_solar_draws_follow_a_fitted_laboratory_width(base, data, start):
+    """The starting width must not decide which columns the fitted model's draws are read from."""
+    model = tt.RadiocarbonModel(
+        base.cbm,
+        tt.HarmonicSolar(periods=11.0),
+        error_model=tt.ErrorModel(LABS, tau=0.001, lab_sd=start),
+    )
+    space = tt.ParameterSpace(model, [tt.ParamSpec.normal("error_model.lab_sd", 1.0, 0.5)])
+    cfg = tt.LinearMarginalConfig()
+    spec = _make_fast_unconstrained_loglike(model, data, space, cfg)
+    u, key = jnp.array([1.5]), jax.random.PRNGKey(0)
+    fitted = space.constrain(u, model)
+    want = tt.linear_posterior(fitted, data, cfg, rng_key=key, n_draws=1).coeff_draws[0][-2:]
+    got = _nuts_cond_draw_one(u, key, spec, cfg, None, None)[2]
+    np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-10)
+
+
+@pytest.mark.parametrize("widths", [{"lab_sd": 5.0}, {"series_sd": 5.0}])
+def test_widths_are_refused_without_a_config(base, data, widths):
+    model = _with(base, tt.ErrorModel(LABS, **widths))
+    with pytest.raises(ValueError, match="LinearMarginalConfig"):
+        tt.joint_log_likelihood(model, data)
+    heavy = _with(base, tt.ErrorModel(LABS, student_t_dof=4.0, **widths))
+    with pytest.raises(ValueError, match="LinearMarginalConfig"):
+        tt.joint_log_likelihood(heavy, data)
+
+
+@pytest.mark.parametrize("cfg", [None, tt.LinearMarginalConfig(offset_mode="none")])
+def test_scatter_alone_needs_no_offsets_under_jit(base, data, cfg):
+    model = _with(base, tt.ErrorModel(LABS, tau=0.001))
+    jitted = eqx.filter_jit(tt.joint_log_likelihood)(model, data, cfg)
+    assert float(jitted) == pytest.approx(float(tt.joint_log_likelihood(model, data, cfg)))
+    wide = _with(base, tt.ErrorModel(LABS, lab_sd=1.0))
+    with pytest.raises(Exception, match="LinearMarginalConfig"):
+        float(eqx.filter_jit(tt.joint_log_likelihood)(wide, data, cfg))
+
+
+def test_fitting_an_omitted_width_asks_for_a_starting_value(base):
+    model = _with(base, tt.ErrorModel(LABS))
+    with pytest.raises(ValueError, match="starting value"):
+        tt.ParameterSpace(model, [tt.ParamSpec.normal("error_model.series_sd", 2.0, 0.5)])

@@ -448,9 +448,9 @@ def hierarchical_offset_design(
 
     blocks = [(idx, n_series, lab_prior_sd)]
     if laboratory_of_series is not None:
-        lab_of_series = jnp.asarray(laboratory_of_series, dtype=jnp.int32)
-        n_labs = int(onp.max(_concrete(lab_of_series))) + 1
-        blocks.append((lab_of_series[idx], n_labs, laboratory_sd))
+        lab_of_series = onp.asarray(laboratory_of_series, dtype=onp.int32)
+        n_labs = int(lab_of_series.max()) + 1
+        blocks.append((jnp.asarray(lab_of_series)[idx], n_labs, laboratory_sd))
 
     columns = [global_col]
     means = [jnp.asarray([global_prior_mean], dtype=jnp.float64)]

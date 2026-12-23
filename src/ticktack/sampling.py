@@ -174,9 +174,10 @@ def _nuts_cond_draw_one(
     model = fast_lk_spec.base_model
     dataset = fast_lk_spec.dataset
     n_series = dataset.n_series
-    n_off = _offset_column_count(lin_cfg, n_series, model.error_model)
     n_solar = _solar_coeff_count(model, lin_cfg)
     m_one = fast_lk_spec.parameter_space.constrain(u_one, model)
+    # Counted on the fitted model: its widths decide which columns linear_posterior builds.
+    n_off = _offset_column_count(lin_cfg, n_series, m_one.error_model)
     lp = linear_posterior(
         m_one,
         dataset,
@@ -189,7 +190,7 @@ def _nuts_cond_draw_one(
     )
     k_tot = lp.coeff_mean.shape[0]
     w_draw = lp.coeff_draws[0] if (lp.coeff_draws is not None and k_tot > 0) else lp.coeff_mean
-    g_draw, l_draw = _unpack_offset_coeffs(w_draw, lin_cfg, n_series, model.error_model)
+    g_draw, l_draw = _unpack_offset_coeffs(w_draw, lin_cfg, n_series, m_one.error_model)
     if n_solar > 0:
         s_draw = (
             w_draw[n_off : n_off + n_solar]
