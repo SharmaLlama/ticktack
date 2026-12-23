@@ -2319,8 +2319,8 @@ def _linear_posterior_impl(
     box: int | None,
     sigma_jitter_arr: jax.Array | None,
 ) -> LinearPosteriorResult:
-    sigma = observation_sigma(model.error_model, dataset, sigma_jitter_arr)
-    sigma = _check_offset_mode(model, cfg, sigma)
+    n_series, em = dataset.n_series, model.error_model
+    sigma = _check_offset_mode(model, cfg, observation_sigma(em, dataset, sigma_jitter_arr))
 
     resid = _nonlinear_residual(model, dataset, cfg)
     X, prior_mean, prior_sd, gp_projs, field_init_roots, init_state_blocks = (
@@ -2348,7 +2348,6 @@ def _linear_posterior_impl(
     )
 
     # --- Reconstruct offsets ---
-    n_series, em = dataset.n_series, model.error_model
     n_off = _offset_column_count(cfg, n_series, em)
     offset_global_mean, offset_lab_means = _unpack_offset_coeffs(coeff_mean, cfg, n_series, em)
     baseline_d14c = offset_global_mean
