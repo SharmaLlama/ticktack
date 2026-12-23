@@ -28,7 +28,7 @@ from tinygp.kernels import quasisep as tgq
 import ticktack as tt
 import ticktack.kalman as ttk
 
-cbm = tt.load_preset("Brehm21", kind="balanced")
+cbm = tt.load_preset("Brehm21", chart="balanced")
 model = tt.RadiocarbonModel(cbm, tt.SteadyProduction())
 series = tt.TreeRingSeries(
     years=[770.0, 771.0, 774.0, 775.0, 778.0],
