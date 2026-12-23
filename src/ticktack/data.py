@@ -958,7 +958,6 @@ class Dataset(zdx.Base):
 
     series: tuple[TreeRingSeries, ...]
     name: str = eqx.field(static=True)
-    _uniq_subwindows: tuple[tuple[float, ...], tuple[float, ...], tuple[int, ...], int] | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -977,24 +976,6 @@ class Dataset(zdx.Base):
                 raise TypeError(f"Expected TreeRingSeries, got {type(s)!r}.")
         self.series = items
         self.name = str(name)
-        try:
-            all_ts, all_te = self._padded_bounds()
-            m_max = int(all_ts.shape[1])
-            all_ts_np = np.asarray(all_ts, dtype=np.float64).reshape(-1)
-            all_te_np = np.asarray(all_te, dtype=np.float64).reshape(-1)
-            pairs = np.stack([all_ts_np, all_te_np], axis=1)
-            uniq_pairs, inv_idx = np.unique(pairs, axis=0, return_inverse=True)
-            if uniq_pairs.shape[0] < pairs.shape[0]:
-                self._uniq_subwindows = (
-                    tuple(float(v) for v in uniq_pairs[:, 0]),
-                    tuple(float(v) for v in uniq_pairs[:, 1]),
-                    tuple(int(i) for i in inv_idx),
-                    int(m_max),
-                )
-            else:
-                self._uniq_subwindows = None
-        except (jax.errors.TracerArrayConversionError, jax.errors.ConcretizationTypeError):
-            self._uniq_subwindows = None
 
     def _padded_bounds(self) -> tuple[jax.Array, jax.Array]:
         """Return ``(all_ts, all_te)`` edge-padded to ``(N_tot, M_max)`` without weights."""
@@ -1009,6 +990,25 @@ class Dataset(zdx.Base):
             ts_parts.append(jnp.pad(ts_s, ((0, 0), (0, pad_k)), mode="edge") if pad_k else ts_s)
             te_parts.append(jnp.pad(te_s, ((0, 0), (0, pad_k)), mode="edge") if pad_k else te_s)
         return jnp.concatenate(ts_parts, axis=0), jnp.concatenate(te_parts, axis=0)
+
+    def _shared_subwindows(self) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Distinct sub-windows ``(starts, ends, index)``, so each is solved only once.
+
+        ``starts[index]`` and ``ends[index]`` rebuild the flattened
+        :meth:`padded_subwindows` times. Worked out from the current series on
+        every call, so replaced windows are never missed. Returns ``None`` if no
+        window repeats, or if the times are traced: traced times cannot be
+        compared, and each window then needs its own gradient.
+        """
+        with jax.ensure_compile_time_eval():
+            all_ts, all_te = self._padded_bounds()
+        if isinstance(all_ts, jax.core.Tracer) or isinstance(all_te, jax.core.Tracer):
+            return None
+        pairs = np.stack([np.ravel(all_ts), np.ravel(all_te)], axis=1)
+        distinct, index = np.unique(pairs, axis=0, return_inverse=True)
+        if len(distinct) == len(pairs):
+            return None
+        return distinct[:, 0], distinct[:, 1], index.reshape(-1)
 
     def padded_subwindows(self) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Return ``(all_ts, all_te, all_w)`` padded to ``(N_tot, M_max)``.
