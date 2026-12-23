@@ -27,6 +27,7 @@ from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import math
 import operator
+import sys
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Self
 import warnings
 
@@ -842,6 +843,47 @@ class CorrelatedFieldSpectrum(SpectralKernel):
 # =============================================================================
 
 
+def _kernel_lengths(kernel: SpectralKernel) -> list[Any]:
+    """Correlation lengths (yr) of the kernel's smooth parts; Matern in the textbook convention."""
+    if isinstance(kernel, SumSpectrum):
+        return [x for part in kernel.parts for x in _kernel_lengths(part)]
+    if isinstance(kernel, MaternSpectrum):
+        return [kernel.length_scale]
+    return [kernel.length_yr] if isinstance(kernel, SquaredExpSpectrum) else []
+
+
+def _warn_if_subyear_structure(name: str, kernel: SpectralKernel, dt: float) -> None:
+    """Warn when the prior asks for structure a uniform knot field cannot represent.
+
+    A knot field is piecewise linear between knots and compared with annual tree-ring
+    data, so it cannot resolve variation shorter than one year or the knot spacing ``dt``.
+    Skipped when a length is traced (inside ``jit``/``grad``).
+    """
+    lengths = [_concrete(x) for x in _kernel_lengths(kernel)]
+    if not lengths or any(x is None for x in lengths):
+        return
+    length = float(min(lengths))
+    reasons = [r for ok, r in (
+        (length < 1.0, "shorter than one year, which annual tree-ring data cannot constrain"),
+        (dt > 1.0 and length < dt, f"shorter than the knot spacing ({dt:.3g} yr)"),
+    ) if ok]
+    if not reasons:
+        return
+    frame, level = sys._getframe(), 1
+    while frame is not None and (
+        frame.f_code.co_filename == __file__ or "/equinox/" in frame.f_code.co_filename
+    ):
+        frame, level = frame.f_back, level + 1
+    warnings.warn(
+        f"{name}: correlation length {length:g} yr is {' and '.join(reasons)}, so a knot "
+        f"field cannot represent it. Use a length of at least {max(1.0, dt):.3g} yr (raise "
+        "length_yr, or raise n_grid to shrink the spacing), or model a sub-annual event such "
+        "as a Miyake spike with MiyakeSpike instead of a knot field.",
+        UserWarning,
+        stacklevel=level,
+    )
+
+
 class _FieldBase(ProductionTerm):
     """Shared base class for standardized DCT-II IFT signal fields."""
 
@@ -893,6 +935,9 @@ class _FieldBase(ProductionTerm):
         self.kernel = kernel
         self.zero_mode = bool(zero_mode)
         self.template = tmpl
+        _warn_if_subyear_structure(
+            type(self).__name__, self.effective_kernel, (t1 - t0) / float(z.shape[0] - 1)
+        )
 
     @classmethod
     def zeros(
@@ -1181,6 +1226,10 @@ class GaussianField(_FieldBase):
         \eta = \operatorname{IDCT}_{\mathrm{II}}\!\left(\sqrt{S(\phi)} \odot z\right),
 
     optionally modulated by a temporal envelope ``template``.
+
+    A knot field cannot represent structure shorter than one year or than its knot spacing.
+    Building one with a correlation length (the textbook Matérn length for a Matérn kernel)
+    below either limit emits a `UserWarning` saying what to change.
     """
 
     def __init__(
@@ -1375,6 +1424,10 @@ class LogGaussianField(_FieldBase):
     ``-0.5 * dct_knot_variance(S)`` ensures ``E_{z ~ N(0, I)}[Q(t_g)] == q_mean * tilde_mu_g``
     across both interior and reflecting-boundary knots (pass ``ito_corrected=False`` for
     median-anchored ``median[Q(t_g)] == q_mean * tilde_mu_g``).
+
+    A knot field cannot represent structure shorter than one year or than its knot spacing.
+    Building one with a correlation length (the textbook Matérn length for a Matérn kernel)
+    below either limit emits a `UserWarning` saying what to change.
     """
 
     q_mean: jax.Array
