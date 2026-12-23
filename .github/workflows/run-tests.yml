@@ -1,0 +1,124 @@
+name: run-tests
+
+# Plans a test tier, runs it in parallel shards, then checks that every planned test ran once
+# and, when the whole suite ran, that the coverage floor holds.  Called by `integration` and `full`.
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "full = all of tests/; select = what the change can reach"
+        required: true
+        type: string
+      base-ref:
+        description: "ref the change is compared with (select mode)"
+        default: ""
+        type: string
+      constraints:
+        description: "pip constraints file; empty installs the latest versions"
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PIP_CONSTRAINT: ${{ inputs.constraints }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - id: plan
+        env:
+          MODE: ${{ inputs.mode }}
+          BASE: ${{ inputs.base-ref }}
+        run: python .github/scripts/ci_tiers.py plan --mode "$MODE" --base-ref "$BASE" --out plan.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan
+          path: plan.json
+
+  shard:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan
+      - name: Run this shard's tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          PYTHONPATH: .github/scripts
+        run: |
+          jq -r ".shards[$SHARD].ids[]" plan.json > shard.txt
+          cov=()
+          if [ "$(jq -r .full plan.json)" = "true" ]; then cov=(--cov=ticktack --cov-report=); fi
+          mkdir -p results
+          COVERAGE_FILE="results/coverage-data.$SHARD" CI_RESULTS_FILE="results/results-$SHARD.json" \
+            pytest -p ci_record --durations=15 "${cov[@]}" @shard.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.shard }}
+          path: results/
+
+  combine:
+    needs: [plan, shard]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: results
+          merge-multiple: true
+      - name: Every planned test ran exactly once
+        run: python .github/scripts/ci_tiers.py verify --plan plan.json --results results
+      - name: Coverage floor (full suite only)
+        run: |
+          if [ "$(jq -r .full plan.json)" != "true" ]; then
+            echo "Selected tests only: the coverage floor applies to the full suite."
+            exit 0
+          fi
+          coverage combine results/coverage-data.*
+          coverage report --show-missing \
+            --fail-under="$(python .github/scripts/check_ratchets.py --print-coverage-floor)"

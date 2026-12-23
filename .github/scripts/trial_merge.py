@@ -9,6 +9,9 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ci_tiers
+
 
 @dataclass(frozen=True)
 class TrialOutcome:
@@ -104,6 +107,7 @@ def _trial_merge_one(
     head_sha: str,
     pr: dict[str, object],
     overlap: tuple[str, ...],
+    current_files: set[str],
 ) -> TrialOutcome:
     other_num = int(pr["number"])  # type: ignore[arg-type]
     title = str(pr.get("title", ""))
@@ -141,7 +145,10 @@ def _trial_merge_one(
         return TrialOutcome(other_num, title, overlap, "conflict", "skipped")
 
     ruff_proc = subprocess.run(["ruff", "check", "src", "tests"], cwd=repo_root, check=False)
-    pytest_proc = subprocess.run(["pytest", "tests/"], cwd=repo_root, check=False)
+    # The merged tree gets the pull-request tier for both PRs' files; the nightly run is full.
+    files, reason = ci_tiers.select_tests(repo_root, sorted(current_files | pr_touched_paths(pr)))
+    print(f"Tests for this merge: {files or 'full suite'} ({reason})")
+    pytest_proc = subprocess.run(["pytest", *(files or ["tests/"])], cwd=repo_root, check=False)
     _run_git(repo_root, ["reset", "--hard", head_sha])
     _run_git(repo_root, ["clean", "-fd"])
 
@@ -190,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
 
     outcomes: list[TrialOutcome] = []
     for pr, overlap in overlapping:
-        outcomes.append(_trial_merge_one(args.repo_root, head_sha, pr, overlap))
+        outcomes.append(_trial_merge_one(args.repo_root, head_sha, pr, overlap, current_files))
 
     print_summary(outcomes, skipped, args.base_ref)
     failed = [o for o in outcomes if o.merge_status == "clean" and o.test_status != "pass"]
