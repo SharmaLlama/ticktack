@@ -2507,6 +2507,11 @@ def _prepare_dataset_kalman_inputs(
     """Validate and extract autonomous CBM operators, concrete windows, and nuisance spec."""
     if not isinstance(model, _model.RadiocarbonModel) or not isinstance(dataset, _data.Dataset):
         raise TypeError("kalman_gp_dataset requires (model: RadiocarbonModel, dataset: Dataset).")
+    if model.error_model is not None and model.error_model.student_t_dof is not None:
+        raise ValueError(
+            "The Kalman likelihoods do not support Student-t errors, with or without kappa. "
+            "Use marginal_log_likelihood with ErrorModel(kappa=...) instead."
+        )
     has_var_mass = bool(getattr(model.solver, "has_time_varying_masses", False))
     if _solvers._cbm_has_nonautonomous_masses(model.cbm) or has_var_mass:
         raise ValueError("State-space Kalman GP requires an autonomous CarbonBoxModel and solver.")
