@@ -220,3 +220,9 @@ def test_pinned_jax_matches_the_golden_reference() -> None:
     )
     environment = json.loads((REPO_ROOT / GOLDEN).read_text())["environment"]
     assert pins == {"jax": environment["jax"], "jaxlib": environment["jaxlib"]}
+
+
+def test_change_inside_a_subpackage_stays_selective() -> None:
+    files, _ = ci_tiers.select_tests(REPO_ROOT, ["src/ticktack/fields/evidence.py"])
+    assert files is not None and "tests/test_ift_fields.py" in files
+    assert "tests/test_ci_ratchets.py" not in files
