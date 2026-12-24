@@ -44,7 +44,7 @@ from .error_model import observation_sigma
 from .cbm import CarbonBoxModel, SubspaceCBM
 from .data import Dataset
 from .fields import LinearizedDCTOperator, build_linearized_dct_operator
-from .fitting import MAPResult, _fit_map_quietly, _laplace_covariance, fit_map
+from .fitting import MAPResult, _fit_map_quietly, _laplace_covariance
 from .likelihood import (
     FastLogLikeSpec,
     LinearMarginalConfig,
