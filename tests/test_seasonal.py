@@ -6,6 +6,7 @@ The SciPy side builds its matrix from the preset's published carbon fluxes and d
 
 from __future__ import annotations
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -143,14 +144,17 @@ def test_spin_up_reaches_the_repeating_yearly_cycle():
     assert error(t_equilibrium=900.0) < 5e-4
 
 
-def _pulse_loss(parameters: jax.Array) -> jax.Array:
+def _pulse_loss(
+    parameters: jax.Array, built_on: tt.CarbonBoxModel = CBM, solved: tt.CarbonBoxModel = CBM
+) -> jax.Array:
+    """Weighted D14C after a spike; `built_on` makes the callable, `solved` is integrated."""
     amplitude, phase = parameters
     exchange = tt.SeasonalExchange((tt.SeasonalTerm("north_stratosphere", amplitude, phase),))
     solver = tt.DiffraxSolver(
-        matrix_A_fn=exchange.matrix_A_fn(CBM), t_equilibrium=770.0, rtol=1e-11, atol=1e-11)
+        matrix_A_fn=exchange.matrix_A_fn(built_on), t_equilibrium=770.0, rtol=1e-11, atol=1e-11)
     spike = tt.MiyakeSpike(t_start=774.3, duration=0.5, fluence=60.0)
     starts = jnp.array([774.33, 775.33])
-    d14c = solver.predict_d14c(CBM, spike, starts, starts + 0.42, box_indices=TROP_N)
+    d14c = solver.predict_d14c(solved, spike, starts, starts + 0.42, box_indices=TROP_N)
     return jnp.sum(d14c * jnp.array([1.0, 0.5]))
 
 
@@ -162,6 +166,28 @@ def test_gradients_match_finite_differences_under_jit():
     step = 1e-4
     numeric = [(loss(at + step * e) - loss(at - step * e)) / (2 * step) for e in jnp.eye(2)]
     assert np.all(np.abs(grad) > 0.1)
+    np.testing.assert_allclose(grad, numeric, rtol=1e-5)
+
+
+def _scaled_exchange(factor: jax.Array) -> tt.CarbonBoxModel:
+    """Brehm21 with the northern stratosphere-troposphere carbon flux scaled, both ways."""
+    north = {CBM.topology.box_index(name, "north") for name in ("Stratosphere", "Troposphere")}
+    ends = zip(CBM.topology.edges_src, CBM.topology.edges_dst)
+    edges = np.array([k for k, pair in enumerate(ends) if set(pair) == north])
+    assert edges.size == 2
+    fluxes = CBM.chart.edge_fluxes.at[edges].multiply(factor, unique_indices=True)
+    return eqx.tree_at(lambda c: c.chart.edge_fluxes, CBM, fluxes)
+
+
+def test_gradient_with_respect_to_a_box_model_rate():
+    at = jnp.array([0.5, 0.37])
+    # The callable is built once, on the unchanged model; the solver must still follow
+    # the rates of the model it is given.
+    grad = jax.jit(jax.grad(lambda k: _pulse_loss(at, CBM, _scaled_exchange(k))))(1.0)
+    step = 1e-4
+    high, low = (_scaled_exchange(1.0 + sign * step) for sign in (1.0, -1.0))
+    numeric = (_pulse_loss(at, high, high) - _pulse_loss(at, low, low)) / (2 * step)
+    assert abs(grad) > 0.1
     np.testing.assert_allclose(grad, numeric, rtol=1e-5)
 
 
