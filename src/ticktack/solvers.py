@@ -2086,7 +2086,8 @@ def _load_modax_module() -> ModuleType:
         raise ImportError(
             "ModaxSolver requires the optional CUDA package 'modax-solvers' "
             "(Berry et al. 2026, arXiv:2609.35661). Install via "
-            "`pip install 'ticktack[cuda]'` on a CUDA-enabled machine, or use "
+            "`pip install 'ticktack[cuda] @ git+https://github.com/SharmaLlama/ticktack.git'` "
+            "on a CUDA-enabled machine, or use "
             "`ExactLinearSolver` / `DiffraxSolver`."
         ) from exc
 

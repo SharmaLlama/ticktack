@@ -9,10 +9,12 @@ inferring cosmic-ray production histories from tree-ring radiocarbon data.
 
     import ticktack as tt
 
+    # t_start and duration are in years (CE). fluence is the extra 14C production of
+    # the event, in atoms cm^-2 s^-1 yr (6.5 is about 2.1e8 atoms cm^-2).
     cbm        = tt.load_preset("Brehm21")
     production = tt.ProductionSum(
         steady = tt.SteadyProduction(),
-        spike  = tt.MiyakeSpike(t_start=774.3, duration=1.0, fluence=120.0),
+        spike  = tt.MiyakeSpike(t_start=774.3, duration=0.25, fluence=6.5),
         solar  = tt.HarmonicSolar.from_polar(amplitudes=0.0, phases=0.0),
     )
     model = tt.RadiocarbonModel(cbm, production)
