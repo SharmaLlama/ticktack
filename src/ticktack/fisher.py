@@ -1685,20 +1685,90 @@ def _build_reml_whitening_and_sb(
     return _eval_whitened
 
 
-@dataclass(frozen=True)
+def _check_cbm_sd(sd: onp.ndarray) -> None:
+    """Refuse widths that are nan or not positive (``+inf`` is checked later)."""
+    if not onp.all(sd > 0.0):
+        raise ValueError("cbm_sd must be finite and strictly positive (no nan).")
+
+
+def _check_cbm_cov(cov: onp.ndarray, dtype: Any) -> None:
+    """Refuse a matrix that is not a covariance (``+inf`` variances are checked later)."""
+    if cov.ndim != 2 or cov.shape[0] != cov.shape[1]:
+        raise ValueError(f"cbm_cov must be a square matrix; got shape {cov.shape}.")
+    variance = onp.diag(cov)
+    off_diagonal = cov - onp.diag(variance)
+    if onp.any(onp.isnan(variance)) or not onp.all(onp.isfinite(off_diagonal)):
+        raise ValueError("cbm_cov must be finite: it holds nan, or inf off the diagonal.")
+    eps = onp.finfo(dtype).eps if onp.issubdtype(dtype, onp.floating) else 0.0
+    scale = onp.abs(cov[onp.isfinite(cov)]).max(initial=0.0)
+    if not onp.allclose(off_diagonal, off_diagonal.T, rtol=0.0, atol=max(1e-10, 100 * eps) * scale):
+        raise ValueError("cbm_cov must be symmetric.")
+    keep = onp.flatnonzero(onp.isfinite(variance))
+    block = 0.5 * (cov + cov.T)[onp.ix_(keep, keep)]
+    if onp.any(variance == -onp.inf) or (keep.size and onp.linalg.eigvalsh(block)[0] <= 0.0):
+        raise ValueError("cbm_cov must be positive definite.")
+
+
+def _check_prior_fits(cbm: Any, prior: "FisherPrior") -> None:
+    """Check that the box-model prior has one entry for each parameter of ``cbm``."""
+    if not isinstance(prior, FisherPrior):
+        raise TypeError(
+            "prior must be a FisherPrior, for example prior=FisherPrior(cbm_sd=0.3); "
+            f"got {type(prior).__name__}."
+        )
+    n_full = _partition_inexact(cbm)[0].shape[0]
+    mask = _auto_exclude_total_mass_mask(cbm)
+    excluded = onp.zeros(n_full, dtype=bool) if mask is None else ~mask
+    sizes = sorted({n_full - int(excluded.sum()), n_full})
+    lengths = " or ".join(str(n) for n in sizes)
+    if prior.cbm_cov is None:
+        name, value = "cbm_sd", jnp.asarray(prior.cbm_sd)
+        if value.shape not in [(), (1,)] + [(n,) for n in sizes]:
+            raise ValueError(
+                f"cbm_sd must be one number or have length {lengths}; got shape {value.shape}."
+            )
+        variance = _concrete(jnp.broadcast_to(value, (n_full,)) if value.size == 1 else value)
+    else:
+        name, value = "cbm_cov", jnp.asarray(prior.cbm_cov)
+        if value.shape not in [(n, n) for n in sizes]:
+            raise ValueError(
+                f"cbm_cov must have shape (n, n) with n = {lengths}; got shape {value.shape}."
+            )
+        variance = _concrete(jnp.diag(value))
+    if variance is None:
+        return
+    allowed = excluded if variance.size == n_full else onp.zeros(variance.size, dtype=bool)
+    if onp.any(onp.isinf(variance) & ~allowed):
+        raise ValueError(
+            f"{name} must be finite. The one exception is inf, in a full-length prior, for a "
+            "parameter that is left out anyway (the total carbon mass)."
+        )
+
+
+@dataclass(frozen=True, eq=False)
 class FisherPrior:
     """What is assumed before seeing the data, for :func:`cbm_gp_fisher_spectrum`.
 
     Parameters
     ----------
     cbm_sd : float or ArrayLike, optional
-        How uncertain the box model's log exchange rates are: one standard
-        deviation, shared by all or one each. Give this or ``cbm_cov``; there is
-        no default width.
+        How uncertain the box model's parameters are: one standard deviation,
+        shared by all or one each. Give this or ``cbm_cov``; there is no default
+        width. The parameters are the box model's floating-point values laid end
+        to end; for the usual charts they are logarithms (``ReversibleChart``:
+        log masses, then log fluxes; ``BalancedChart``: log rates, then the log
+        total mass). This lists their names and shapes in order::
+
+            jax.tree_util.tree_leaves_with_path(equinox.filter(cbm, equinox.is_inexact_array))
+
+        Give one value for each, or leave out the total carbon mass where the
+        model has one, since it is not estimated. A full-length prior may hold
+        ``inf`` there and nowhere else.
     cbm_cov : ArrayLike, optional
-        The same as a full covariance matrix, for rates whose uncertainties are
-        linked (for example the posterior of an earlier fit). It must be square,
-        symmetric and positive definite.
+        The same as a full covariance matrix, in the same order, for parameters
+        whose uncertainties are linked (for example the posterior of an earlier
+        fit). It must be square, symmetric and positive definite. A full-size one
+        keeps the total carbon mass in the calculation instead of leaving it out.
     spike_precision : ArrayLike, optional
         Prior precision (one over variance: scalar, vector or matrix) on the fitted
         parameters of ``spike``, not counting solar or trend terms that are
@@ -1724,18 +1794,17 @@ class FisherPrior:
                 "(covariance) for the box model; there is no default width."
             )
         if self.cbm_cov is None:
+            sd = _concrete(jnp.asarray(self.cbm_sd, dtype=jnp.float64))
+            if sd is not None:
+                _check_cbm_sd(sd)
             return
-        cov = _concrete(jnp.asarray(self.cbm_cov, dtype=jnp.float64))
-        if cov is None:
-            return
-        if cov.ndim != 2 or cov.shape[0] != cov.shape[1]:
-            raise ValueError(f"cbm_cov must be a square matrix; got shape {cov.shape}.")
-        finite = onp.abs(cov[onp.isfinite(cov)])
-        if not onp.allclose(cov, cov.T, rtol=0.0, atol=1e-10 * finite.max(initial=0.0)):
-            raise ValueError("cbm_cov must be symmetric.")
+        given = jnp.asarray(self.cbm_cov)
+        cov = _concrete(given.astype(jnp.float64))
+        if cov is not None:
+            _check_cbm_cov(cov, onp.dtype(given.dtype))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class FisherSettings:
     """How :func:`cbm_gp_fisher_spectrum` does its sums. The defaults suit most uses.
 
@@ -1882,6 +1951,7 @@ def cbm_gp_fisher_spectrum(
     from .data import Dataset, TreeRingSeries
     from .likelihood import LinearMarginalConfig
 
+    _check_prior_fits(cbm, prior)
     opts = FisherSettings() if settings is None else settings
     if isinstance(dataset, TreeRingSeries):
         ds = Dataset((dataset,), name=dataset.name)

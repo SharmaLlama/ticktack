@@ -366,3 +366,11 @@ def test_marginalized_offsets_follow_the_season():
     want = -0.5 * (residual @ np.linalg.solve(cov, residual) + logdet)
     got = tt.marginal_log_likelihood(model, _DATA, cfg)
     np.testing.assert_allclose(got, want, rtol=1e-9)
+
+
+def test_a_model_lacking_a_box_gives_a_value_error():
+    names = list(SPEC.box_names)
+    names[SPEC.box_index("Stratosphere", "south")] = "Upper air"
+    cbm = FixedCBM.from_spec(dataclasses.replace(SPEC, box_names=tuple(names)))
+    with pytest.raises(ValueError, match="box this model lacks"):
+        _exchange({"south_stratosphere": (0.1, 0.5)}).matrix_A_fn(cbm)

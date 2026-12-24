@@ -21,6 +21,8 @@ What the model cannot represent:
 * ``amplitude`` is therefore an effective rate of tracer exchange, fitted or assumed for
   radiocarbon. It is not a flux of air, and published air fluxes do not convert into it.
 * There is no latitude within a hemisphere and only one stratospheric box in each.
+* ``north_air_sea`` is refused on ``Brehm21`` and ``Buntgen18``: the northern troposphere
+  and surface water do not exchange equal amounts of carbon each way there.
 * The published evidence is from after 1950; using it for earlier centuries is an assumption.
 
 Evidence tiers
@@ -272,5 +274,8 @@ def _box_pair(cbm: CarbonBoxModel, kind: str) -> tuple[int, int]:
     if not cbm.topology.is_hemispheric:
         raise ValueError(
             f"{kind} needs a model with northern and southern boxes, such as Brehm21.")
-    i, j = (cbm.topology.box_index(name, hemi) for name, hemi in _KINDS[kind].boxes)
+    try:
+        i, j = (cbm.topology.box_index(name, hemi) for name, hemi in _KINDS[kind].boxes)
+    except KeyError as err:
+        raise ValueError(f"{kind} needs a box this model lacks: {err.args[0]}") from None
     return i, j

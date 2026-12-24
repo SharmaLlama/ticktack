@@ -148,7 +148,10 @@ On autonomous LTI benchmarks, `ExactLinearSolver`, `DiffraxSolver`, and `ModaxSo
 In the two-hemisphere presets a two-way exchange can be made faster in one season and slower in
 the opposite one. Box masses stay fixed. It is not calibrated: use it to see how much a season
 could matter. The limits, evidence tiers and terms are set out in
-[`ticktack.seasonal`](api/solvers_model.md).
+[`ticktack.seasonal`](api/solvers_model.md). The amplitude of 0.5 below is only an
+illustration: the published work supports the rough timing of the northern exchange, not its
+size. The `north_air_sea` term is refused on `Brehm21` and `Buntgen18`, where that pair does
+not exchange equal amounts of carbon each way.
 
 ```python
 import jax.numpy as jnp
@@ -170,3 +173,6 @@ A negative amplitude makes the phase the time of slowest exchange. To fit amplit
 build the terms and the solver inside the function you differentiate or `jit`; the
 [`ticktack.seasonal`](api/solvers_model.md) notes show how. Routines that assume one fixed
 matrix, such as the field fits and the marginalized solar and GP terms, raise `ValueError`.
+A marginalized trend is allowed, but its design column also contains the seasonal background
+(about 0.3 permil in northern growing-season windows with the settings above), which the
+mean prediction already includes.

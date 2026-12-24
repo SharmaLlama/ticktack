@@ -4,7 +4,9 @@ The numbers below were computed with the earlier signature, where each option wa
 its own keyword (``prior_sd``, ``n_grid`` and so on).
 """
 
+import equinox as eqx
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -65,3 +67,57 @@ def test_same_numbers_as_the_earlier_signature(name: str) -> None:
     got = _call(name)
     np.testing.assert_allclose(got.eigenvalues[: len(eigenvalues)], eigenvalues, rtol=1e-8)
     np.testing.assert_allclose(got.d_eff, d_eff, rtol=1e-8)
+
+
+@pytest.mark.parametrize(
+    "widths",
+    [
+        {"cbm_sd": np.nan},
+        {"cbm_sd": -np.inf},
+        {"cbm_sd": np.array([0.3, np.nan])},
+        {"cbm_cov": np.diag([1.0, np.nan])},
+        {"cbm_cov": np.diag([1.0, -np.inf])},
+        {"cbm_cov": np.array([[1.0, np.inf], [np.inf, 1.0]])},
+    ],
+)
+def test_non_finite_priors_are_refused(widths: dict) -> None:
+    with pytest.raises(ValueError, match="cbm_"):
+        tt.FisherPrior(**widths)
+
+
+def test_prior_must_fit_the_box_model() -> None:
+    cbm = tt.EffectiveCBM(K=2)
+    n = sum(x.size for x in jax.tree_util.tree_leaves(eqx.filter(cbm, eqx.is_inexact_array)))
+    dataset = tt.Dataset(
+        (tt.TreeRingSeries(years=np.array([774.0]), d14c=np.array([1.0]), sigma_d14c=np.array([1.0]), hemisphere="north"),)
+    )
+
+    def run(prior: object) -> None:
+        tt.cbm_gp_fisher_spectrum(cbm, dataset, None, prior=prior)
+
+    for bad in (np.inf, np.full(n, np.inf)):
+        with pytest.raises(ValueError, match="cbm_sd must be finite"):
+            run(tt.FisherPrior(cbm_sd=bad))
+    with pytest.raises(ValueError, match="cbm_cov must be finite"):
+        run(tt.FisherPrior(cbm_cov=np.diag([np.inf] + [1.0] * (n - 1))))
+    with pytest.raises(ValueError, match=f"length {n}"):
+        run(tt.FisherPrior(cbm_sd=np.ones(n + 1)))
+    with pytest.raises(ValueError, match="shape"):
+        run(tt.FisherPrior(cbm_cov=np.eye(n + 1)))
+    for wrong in (None, 0.35):
+        with pytest.raises(TypeError, match="FisherPrior"):
+            run(wrong)
+
+
+def test_priors_holding_arrays_can_be_hashed_and_compared() -> None:
+    prior = tt.FisherPrior(cbm_cov=np.eye(2), spike_precision=np.ones(3))
+    assert prior == prior
+    assert prior != tt.FisherPrior(cbm_cov=np.eye(2))
+    assert len({prior, tt.FisherSettings(q_std=jnp.asarray(1.0))}) == 2
+
+
+def test_symmetry_tolerance_follows_the_precision() -> None:
+    cov = np.array([[1.0, 0.5], [0.5 + 1e-6, 1.0]])
+    tt.FisherPrior(cbm_cov=cov.astype(np.float32))
+    with pytest.raises(ValueError, match="symmetric"):
+        tt.FisherPrior(cbm_cov=cov)
