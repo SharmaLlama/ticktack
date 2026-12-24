@@ -1019,7 +1019,7 @@ def _compress_obs_channels(
             c_scales = jnp.broadcast_to(jnp.asarray(obs_scale, dtype=jnp.float64), (n_obs,))
             return _ObsChannels(c_chan, c_scales, inv_b.astype(np.int32), c_obs)
         return _ObsChannels(c_obs, jnp.ones((n_obs,), jnp.float64), None, c_obs)
-    c_np = _concrete(c_obs)
+    c_np = _concrete(obs_matrix)  # not c_obs, a tracer under jax.jit
     if c_np is None:
         return _ObsChannels(c_obs, jnp.ones((n_obs,), jnp.float64), None, c_obs)
     return _dedup_concrete_obs_directions(np.asarray(c_np, dtype=np.float64), c_obs)
