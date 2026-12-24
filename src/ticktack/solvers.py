@@ -542,7 +542,8 @@ def _eval_boxcar_pointwise_van_loan(
         _, psi1_act_b = van_loan_psi1_vec(A * da, b_scaled, 1.0)
         return sc * (jax.scipy.linalg.expm(A * dp) @ psi1_act_b)
 
-    return jax.vmap(_one_t)(delta_act, delta_post, scale)
+    # Batched: one matrix exponential per time at once needs hundreds of GB on a long grid.
+    return jax.lax.map(lambda x: _one_t(*x), (delta_act, delta_post, scale), batch_size=1024)
 
 
 def _eval_boxcar_pointwise(
@@ -653,9 +654,11 @@ def _eval_smooth_spike_pointwise_van_loan(
     t: jax.Array,
 ) -> jax.Array:
     """Van Loan ``expm`` fallback for smooth ``MiyakeSpike`` pointwise evaluation."""
-    return jax.vmap(
-        lambda ti: _smooth_prefix_van_loan_one(A, b_scaled, spike, ti, ti >= spike.t_start)
-    )(t)
+    return jax.lax.map(
+        lambda ti: _smooth_prefix_van_loan_one(A, b_scaled, spike, ti, ti >= spike.t_start),
+        t,
+        batch_size=32,
+    )
 
 
 def _eval_smooth_spike_pointwise(
