@@ -35,6 +35,7 @@ from __future__ import annotations
 import math
 import warnings
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import equinox as eqx
@@ -1402,7 +1403,7 @@ def _resolve_spike_prior_precision(
     if arr.ndim == 2 and arr.shape == (p_spike, p_spike):
         return 0.5 * (arr + arr.T)
     raise ValueError(
-        f"spike_prior_precision must be scalar, ({p_spike},), or ({p_spike}, {p_spike}); "
+        f"FisherPrior.spike_precision must be scalar, ({p_spike},), or ({p_spike}, {p_spike}); "
         f"got shape {arr.shape}."
     )
 
@@ -1448,7 +1449,7 @@ def _resolve_gp_fisher_model_and_cfg(
             eff_g_sd = float(per_series_prior_sd)
             if math.isnan(eff_g_sd) or eff_g_sd <= 0.0:
                 raise ValueError(
-                    "per_series_prior_sd must be positive, +inf, or None; "
+                    "FisherPrior.per_series_sd must be positive, +inf, or None; "
                     f"got {per_series_prior_sd!r}."
                 )
     if cfg.offset_mode not in ("hierarchical", "per_series", "shared", "none"):
@@ -1520,7 +1521,7 @@ def _split_marginalized_terms(
     if fitted is None:
         if spike_prior_precision is not None:
             raise ValueError(
-                "spike_prior_precision was given but no spike parameter is left to fit "
+                "FisherPrior.spike_precision was given but no spike parameter is left to fit "
                 "(solar and trend widths come from marginal_config); remove it."
             )
         return linear, None, None
@@ -1650,23 +1651,99 @@ def _build_reml_whitening_and_sb(
     return _eval_whitened
 
 
+@dataclass(frozen=True)
+class FisherPrior:
+    """What is assumed before seeing the data, for :func:`cbm_gp_fisher_spectrum`.
+
+    Parameters
+    ----------
+    cbm_sd : float or ArrayLike, optional
+        How uncertain the box model's log exchange rates are: one standard
+        deviation, shared by all or one each. Give this or ``cbm_cov``; there is
+        no default width.
+    cbm_cov : ArrayLike, optional
+        The same as a full covariance matrix, for rates whose uncertainties are
+        linked (for example the posterior of an earlier fit). It must be square,
+        symmetric and positive definite.
+    spike_precision : ArrayLike, optional
+        Prior precision (one over variance: scalar, vector or matrix) on the fitted
+        parameters of ``spike``, not counting solar or trend terms that are
+        integrated out. ``None`` (default) assumes nothing about the event.
+    per_series_sd : float, ``"from_config"`` or None, optional
+        Width of the offset of each tree-ring series, when
+        ``marginal_config.offset_mode == "per_series"``. ``"from_config"``
+        (default) uses ``marginal_config.global_prior_sd``; ``None`` or ``inf``
+        means the offsets are completely unknown, and both mean and covariance
+        rows are projected onto the REML orthogonal complement of the per-series
+        indicator matrix.
+    """
+
+    cbm_sd: float | ArrayLike | None = None
+    cbm_cov: ArrayLike | None = None
+    spike_precision: ArrayLike | None = None
+    per_series_sd: float | Literal["from_config"] | None = "from_config"
+
+    def __post_init__(self) -> None:
+        if (self.cbm_sd is None) == (self.cbm_cov is None):
+            raise ValueError(
+                "FisherPrior needs exactly one of cbm_sd (widths) or cbm_cov "
+                "(covariance) for the box model; there is no default width."
+            )
+        if self.cbm_cov is None:
+            return
+        cov = _concrete(jnp.asarray(self.cbm_cov, dtype=jnp.float64))
+        if cov is None:
+            return
+        if cov.ndim != 2 or cov.shape[0] != cov.shape[1]:
+            raise ValueError(f"cbm_cov must be a square matrix; got shape {cov.shape}.")
+        finite = onp.abs(cov[onp.isfinite(cov)])
+        if not onp.allclose(cov, cov.T, rtol=0.0, atol=1e-10 * finite.max(initial=0.0)):
+            raise ValueError("cbm_cov must be symmetric.")
+
+
+@dataclass(frozen=True)
+class FisherSettings:
+    """How :func:`cbm_gp_fisher_spectrum` does its sums. The defaults suit most uses.
+
+    Parameters
+    ----------
+    n_grid : int, optional
+        Number of grid points for the background when ``gp_or_field`` is a
+        :class:`~ticktack.fields.SpectralKernel` (default ``56``).
+    pad_years : float, optional
+        Years of background simulated before the first ring, in the same case
+        (default ``15.0``).
+    q_std, alpha_unit : float, optional
+        Reference steady-state production rate and unit conversion factor.
+    include_covariance_fisher : bool, optional
+        ``True`` (default) also counts what the scatter about the curve says about
+        the box model (the exact Slepian--Bangs term from ``dH_GP/dtheta`` and
+        ``dX_off/dtheta``); ``False`` counts the shape of the curve only, with
+        ``Sigma_eff`` frozen at ``cbm``.
+    mass_fn, flux_fn : callable, optional
+        Physical quantities of the box model to express the modes in, passed to
+        :func:`cbm_fisher_spectrum`. ``mass_fn`` defaults to
+        ``lambda m: m.reservoir_masses()`` when available.
+    """
+
+    n_grid: int = 56
+    pad_years: float = 15.0
+    q_std: float = DEFAULT_Q_STD
+    alpha_unit: float = ALPHA_ATOMS_CM2_S_TO_KG_YR
+    include_covariance_fisher: bool = True
+    mass_fn: Callable[[Any], Any] | None = None
+    flux_fn: Callable[[Any], Any] | None = None
+
+
 def cbm_gp_fisher_spectrum(
     cbm: CarbonBoxModel,
     dataset: Dataset | TreeRingSeries,
     gp_or_field: SpectralKernel | GaussianField | GPProduction | None,
     *,
+    prior: FisherPrior,
     spike: ProductionTerm | None = None,
-    spike_prior_precision: ArrayLike | None = None,
     marginal_config: LinearMarginalConfig | None = None,
-    per_series_prior_sd: float | Literal["from_config"] | None = "from_config",
-    prior_sd: float | ArrayLike | None = None,
-    n_grid: int = 56,
-    pad_years: float = 15.0,
-    q_std: float = DEFAULT_Q_STD,
-    alpha_unit: float = ALPHA_ATOMS_CM2_S_TO_KG_YR,
-    include_covariance_fisher: bool = True,
-    mass_fn: Callable[[Any], Any] | None = None,
-    flux_fn: Callable[[Any], Any] | None = None,
+    settings: FisherSettings | None = None,
 ) -> FisherSpectrumResult:
     r"""Compute the GP- and offset-marginalized CBM Fisher eigenspectrum.
 
@@ -1700,19 +1777,19 @@ def cbm_gp_fisher_spectrum(
             \Sigma_{\mathrm{eff}}^{-1}\,\frac{\partial \Sigma_{\mathrm{eff}}}{\partial \theta_j}
           \right).
 
-    When ``include_covariance_fisher=True`` (default), the covariance-sensitivity term
+    When ``FisherSettings.include_covariance_fisher=True`` (default), the covariance-sensitivity term
     is stacked directly into the whitened Jacobian via an exact reduced-QR factorization
     of ``L_eff^{-1} H_cov(cbm0)`` without squaring condition numbers or forming
     ``O(N^2)`` tensors, then nonlinear :class:`~ticktack.production.MiyakeSpike` tangents
     (and any uninformative infinite-variance offset columns) are projected out via the
     Schur complement inside :func:`cbm_fisher_spectrum`. Setting
-    ``include_covariance_fisher=False`` selects the mean-only Gauss--Newton
+    ``include_covariance_fisher=False`` in ``settings`` selects the mean-only Gauss--Newton
     approximation with ``Sigma_eff`` frozen at the reference ``cbm``. The returned
     :class:`FisherSpectrumResult` can be passed directly to
     :meth:`~ticktack.cbm.SubspaceCBM.from_fisher`.
 
     **Mean and covariance information.** A second call with
-    ``include_covariance_fisher=False`` gives the information from the shape of the
+    ``settings=FisherSettings(include_covariance_fisher=False)`` gives the information from the shape of the
     predicted curve alone (mainly the response to the event). The default call's
     ``marginal_fisher`` minus that one is the information from how the box model
     damps and delays the background scatter. The two matrices add because the
@@ -1741,10 +1818,6 @@ def cbm_gp_fisher_spectrum(
         :func:`~ticktack.likelihood.marginal_log_likelihood`; the amplitudes stored
         in the term are then not used. With the switch off, they are fitted like the
         event parameters, about their stored values.
-    spike_prior_precision : ArrayLike, optional
-        Optional Gaussian prior precision on the fitted parameters of ``spike`` (scalar,
-        1D, or 2D matrix), not counting solar or trend terms that are integrated out;
-        defaults to zero precision (uninformative).
     marginal_config : LinearMarginalConfig, optional
         Linear marginalization configuration; defaults to ``LinearMarginalConfig()``
         (``offset_mode="hierarchical"`` with ``global_prior_sd=200.0`` and
@@ -1755,39 +1828,17 @@ def cbm_gp_fisher_spectrum(
         ``prior_sd -> inf`` generative limit when ``col(X_0)`` is CBM-independent, and
         evaluating the fixed-subspace REML projection without unphysical
         ``O(global_prior_sd^2)`` covariance blow-up on multi-troposphere CBMs).
-    per_series_prior_sd : float, ``"from_config"``, or None, optional
-        Prior SD on per-series offsets when ``marginal_config.offset_mode == "per_series"``.
-        ``"from_config"`` (default) uses ``marginal_config.global_prior_sd``; passing
-        ``None`` or ``jnp.inf`` projects both mean and covariance rows onto the REML
-        orthogonal complement of the per-series indicator matrix.
-    prior_sd : float or ArrayLike
-        Required Gaussian prior standard deviation on CBM log-rate parameters
-        (no implicit default prior width).
-    n_grid : int, optional
-        Uniform DCT-II grid size used when ``gp_or_field`` is a :class:`SpectralKernel`
-        (default ``56``).
-    pad_years : float, optional
-        Pre-data spin-up padding (years) when ``gp_or_field`` is a :class:`SpectralKernel`
-        (default ``15.0``).
-    q_std, alpha_unit : float, optional
-        Reference steady-state production rate and unit conversion factor.
-    include_covariance_fisher : bool, optional
-        If ``True`` (default), include the exact Slepian--Bangs covariance-sensitivity
-        term from ``dH_GP/dtheta`` and ``dX_off/dtheta``; if ``False``, compute the
-        mean-only approximation with ``Sigma_eff`` frozen at ``cbm``.
-    mass_fn, flux_fn : callable, optional
-        Optional physical observable maps passed to :func:`cbm_fisher_spectrum`.
-        ``mass_fn`` defaults to ``lambda m: m.reservoir_masses()`` when available.
+    prior : FisherPrior
+        Required: the prior on the box model (widths or a full covariance), and
+        optionally on the event and the per-series offsets.
+    settings : FisherSettings, optional
+        Grid, units, which information to count, and extra physical outputs;
+        ``None`` (default) means ``FisherSettings()``.
     """
     from .data import Dataset, TreeRingSeries
     from .likelihood import LinearMarginalConfig
 
-    if prior_sd is None:
-        raise ValueError(
-            "prior_sd must be specified explicitly for cbm_gp_fisher_spectrum "
-            "(no implicit default prior width)."
-        )
-
+    opts = FisherSettings() if settings is None else settings
     if isinstance(dataset, TreeRingSeries):
         ds = Dataset((dataset,), name=dataset.name)
     elif isinstance(dataset, Dataset):
@@ -1804,26 +1855,27 @@ def cbm_gp_fisher_spectrum(
             f"got {type(cfg).__name__}."
         )
 
-    q_std_f = float(q_std)
-    alpha_unit_f = float(alpha_unit)
+    q_std_f = float(opts.q_std)
+    alpha_unit_f = float(opts.alpha_unit)
     stoch_prod, cfg_cov = _resolve_gp_fisher_model_and_cfg(
-        ds, gp_or_field, cfg, per_series_prior_sd, n_grid, pad_years, q_std_f
+        ds, gp_or_field, cfg, prior.per_series_sd, opts.n_grid, opts.pad_years, q_std_f
     )
     linear_terms, fitted, prior_psi_prec = _split_marginalized_terms(
-        spike, cfg, spike_prior_precision
+        spike, cfg, prior.spike_precision
     )
     for term in linear_terms:
         stoch_prod = stoch_prod + term
     eval_whitened = _build_reml_whitening_and_sb(
-        cbm, ds, stoch_prod, cfg_cov, q_std_f, alpha_unit_f, include_covariance_fisher
+        cbm, ds, stoch_prod, cfg_cov, q_std_f, alpha_unit_f,
+        opts.include_covariance_fisher,
     )
 
     def _fwd(cbm_v: CarbonBoxModel, sp_v: ProductionTerm | None = None) -> jax.Array:
         return eval_whitened(cbm_v, sp_v)
 
     eff_mass_fn = (
-        mass_fn
-        if mass_fn is not None
+        opts.mass_fn
+        if opts.mass_fn is not None
         else (
             (lambda m: m.reservoir_masses())
             if hasattr(cbm, "reservoir_masses")
@@ -1836,9 +1888,10 @@ def cbm_gp_fisher_spectrum(
         cbm,
         1.0,
         psi_nuisance=fitted,
-        prior_cbm_sd=prior_sd,
+        prior_cbm_sd=prior.cbm_sd,
+        prior_cbm_cov=prior.cbm_cov,
         prior_psi_prec=prior_psi_prec,
         mass_fn=eff_mass_fn,
-        flux_fn=flux_fn,
+        flux_fn=opts.flux_fn,
         noise_kind="sigma",
     )

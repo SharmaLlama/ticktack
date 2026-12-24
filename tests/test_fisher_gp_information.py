@@ -107,8 +107,20 @@ def _dense_parts(background: bool, linear: bool) -> tuple[np.ndarray, np.ndarray
 
 def _spectrum(background: bool, linear: bool, **kwargs: object) -> tt.FisherSpectrumResult:
     spike = SPIKE + SOLAR + TREND if linear else SPIKE
-    options: dict = {"spike": spike, "marginal_config": CFG, "prior_sd": PRIOR_SD}
-    options.update(kwargs)
+    options: dict = {"spike": spike, "marginal_config": CFG}
+    prior: dict = {"cbm_sd": PRIOR_SD}
+    settings: dict = {}
+    for key, value in kwargs.items():
+        if key in ("cbm_cov", "spike_precision", "per_series_sd"):
+            prior[key] = value
+        elif key == "include_covariance_fisher":
+            settings[key] = value
+        else:
+            options[key] = value
+    if "cbm_cov" in prior:
+        del prior["cbm_sd"]
+    options["prior"] = tt.FisherPrior(**prior)
+    options["settings"] = tt.FisherSettings(**settings)
     return tt.cbm_gp_fisher_spectrum(
         options.pop("cbm", tt.EffectiveCBM(K=2)),
         _dataset(),
@@ -160,7 +172,7 @@ def test_agrees_under_jit(offset_mode: str) -> None:
     cfg = CFG.set("offset_mode", offset_mode)
     kwargs = {"marginal_config": cfg}
     if offset_mode == "per_series":
-        kwargs["per_series_prior_sd"] = None
+        kwargs["per_series_sd"] = None
 
     def parts(cbm: tt.EffectiveCBM) -> tuple[jax.Array, jax.Array]:
         full = _spectrum(True, True, cbm=cbm, **kwargs)
@@ -179,5 +191,46 @@ def test_unsupported_settings_are_refused() -> None:
     fitted_period = tt.HarmonicSolar(11.0, 0.2, fit_periods=True)
     with pytest.raises(ValueError, match="fit_periods=False"):
         _spectrum(False, False, spike=SPIKE + fitted_period)
-    with pytest.raises(ValueError, match="spike_prior_precision"):
-        _spectrum(False, False, spike=SOLAR, spike_prior_precision=1.0)
+    with pytest.raises(ValueError, match="spike_precision"):
+        _spectrum(False, False, spike=SOLAR, spike_precision=1.0)
+
+
+def test_diagonal_covariance_equals_widths() -> None:
+    by_width = _spectrum(True, True)
+    n_rates = by_width.marginal_fisher.shape[0]
+    by_cov = _spectrum(True, True, cbm_cov=PRIOR_SD**2 * np.eye(n_rates))
+    for name in ("eigenvalues", "d_eff", "posterior_cov"):
+        _close(getattr(by_cov, name), np.asarray(getattr(by_width, name)),
+               np.asarray(getattr(by_width, name)), rtol=1e-10)
+
+
+def test_linked_rates_match_dense_calculation() -> None:
+    mean, cov = _dense_parts(True, True)
+    fisher = mean + cov
+    n_rates = fisher.shape[0]
+    root = PRIOR_SD * (np.eye(n_rates) + 0.5 * np.tri(n_rates, k=-1))
+    prior_cov = root @ root.T
+    got = _spectrum(True, True, cbm_cov=prior_cov)
+    posterior = np.linalg.inv(np.linalg.inv(prior_cov) + fisher)
+    _close(got.posterior_cov, posterior, posterior)
+
+
+@pytest.mark.parametrize(
+    ("cov", "message"),
+    [
+        (np.ones(2), "square"),
+        (np.array([[1.0, 0.5], [0.0, 1.0]]), "symmetric"),
+        (np.array([[1.0, 2.0], [2.0, 1.0]]), "positive definite"),
+        (np.eye(7), "shape"),
+    ],
+)
+def test_bad_prior_covariance_is_refused(cov: np.ndarray, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _spectrum(False, False, cbm_cov=cov)
+
+
+def test_prior_needs_exactly_one_of_widths_and_covariance() -> None:
+    with pytest.raises(ValueError, match="exactly one"):
+        tt.FisherPrior()
+    with pytest.raises(ValueError, match="exactly one"):
+        tt.FisherPrior(cbm_sd=0.3, cbm_cov=np.eye(2))

@@ -91,9 +91,11 @@ F_{ij} = \underbrace{\partial_i \mu^\top \Sigma^{-1} \partial_j \mu}_{\text{mean
 + \underbrace{\tfrac{1}{2}\operatorname{tr}\big(\Sigma^{-1}\partial_i\Sigma\,\Sigma^{-1}\partial_j\Sigma\big)}_{\text{covariance}}
 $$
 
-`include_covariance_fisher=False` returns the spectrum of the mean term alone. Subtracting its `marginal_fisher` from the default call's gives the covariance term. The matrices add because the fitted event parameters change only the mean; their `eigenvalues`, `d_eff` and `info_bits` do **not** add.
+`settings=FisherSettings(include_covariance_fisher=False)` returns the spectrum of the mean term alone. Subtracting its `marginal_fisher` from the default call's gives the covariance term. The matrices add because the fitted event parameters change only the mean; their `eigenvalues`, `d_eff` and `info_bits` do **not** add.
 
 `HarmonicSolar` and `LinearTrend` terms may be added to `spike`. With `marginalize_solar` / `marginalize_trend` on (the default), their amplitudes are integrated out with the widths `solar_prior_sd` / `trend_prior_sd` of `marginal_config`, as in `marginal_log_likelihood`; with a switch off, they are fitted with no prior, like the event.
+
+What you assume beforehand goes in `prior=FisherPrior(...)`: how uncertain the box model's log exchange rates are (`cbm_sd` for independent widths, or `cbm_cov` for a full covariance, such as an earlier fit's posterior), and optionally a precision on the event (`spike_precision`) and on per-series offsets (`per_series_sd`). There is no default width. How the sums are done goes in `settings=FisherSettings(...)`, whose defaults suit most uses.
 
 ```python
 import jax.numpy as jnp
@@ -106,13 +108,12 @@ solar = tt.HarmonicSolar(periods=11.0)
 options = dict(
     spike=event + solar,
     marginal_config=tt.LinearMarginalConfig(solar_prior_sd=0.4),
-    prior_sd=0.35,
+    prior=tt.FisherPrior(cbm_sd=0.35),
 )
 cbm = tt.load_preset("Guttler15", chart="balanced")
 full = tt.cbm_gp_fisher_spectrum(cbm, dataset, background, **options)
-mean_only = tt.cbm_gp_fisher_spectrum(
-    cbm, dataset, background, include_covariance_fisher=False, **options
-)
+shape_only = tt.FisherSettings(include_covariance_fisher=False)
+mean_only = tt.cbm_gp_fisher_spectrum(cbm, dataset, background, settings=shape_only, **options)
 covariance_fisher = full.marginal_fisher - mean_only.marginal_fisher
 print(float(full.d_eff), float(mean_only.d_eff), float(jnp.trace(covariance_fisher)))
 ```

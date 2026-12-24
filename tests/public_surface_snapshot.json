@@ -21,6 +21,8 @@
     "ErrorModel",
     "EvidenceGridResult",
     "ExactLinearSolver",
+    "FisherPrior",
+    "FisherSettings",
     "FisherSpectrumResult",
     "FisherSubspaceCBM",
     "FixedCBM",

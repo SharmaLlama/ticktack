@@ -133,6 +133,8 @@ from .linear import (  # noqa: E402
 # Fisher / information-geometry
 from .fisher import (  # noqa: E402
     CBMModeImpulseResult,
+    FisherPrior,
+    FisherSettings,
     FisherSpectrumResult,
     RelaxationModesResult,
     cbm_fisher_spectrum,
@@ -301,6 +303,8 @@ __all__ = [
     "RelaxationModesResult",
     "cbm_fisher_spectrum",
     "cbm_gp_fisher_spectrum",
+    "FisherPrior",
+    "FisherSettings",
     "cbm_mode_impulse_responses",
     "expected_fisher",
     "fisher_projection",
