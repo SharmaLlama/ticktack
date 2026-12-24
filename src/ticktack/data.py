@@ -210,9 +210,11 @@ def parse_growth_season_bounds(
     # end_year (dated to completion year).
     if year_convention is None:
         raise ValueError(
-            f"Cross-New-Year growth season {season!r} requires explicit "
-            "year_convention='schulman_start' (e.g. [0.75, 1.25] for Büntgen18 SH) "
-            "or year_convention='end_year' (e.g. [-0.25, 0.25] for Guttler15_Kauri)."
+            f"The growing season {season!r} crosses New Year (Southern Hemisphere trees), "
+            "so which year labels each ring? Pass year_convention='schulman_start' if a "
+            "ring is named for the year its growth began (e.g. Büntgen18 SH), or "
+            "year_convention='end_year' if it is named for the year its growth finished "
+            "(e.g. Guttler15_Kauri)."
         )
     if year_convention == "schulman_start":
         return (m_start / 12.0, 1.0 + (m_end + 1) / 12.0)
@@ -660,6 +662,55 @@ def _resolve_series_windows(
     return jnp.min(sub_s, axis=1), jnp.max(sub_e, axis=1), sub_s, sub_e, sub_w, sw
 
 
+def _read_table(
+    csv_path: Path,
+) -> tuple[int, list[str], list[tuple[int, dict[str, str | None]]]]:
+    """Return the header line number, column names and ``(line number, row)`` pairs of a table."""
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+        raw_lines = f.readlines()
+
+    header_idx = next((i for i, ln in enumerate(raw_lines) if ln.strip()), None)
+    if header_idx is None:
+        raise ValueError(
+            f"{csv_path}: the file is empty. Its first line must name the columns, "
+            "for example year,d14c,sig_d14c."
+        )
+
+    header = raw_lines[header_idx]
+    if "," in header:
+        reader = csv.DictReader(raw_lines[header_idx:])
+        rows = [(header_idx + reader.line_num, row) for row in reader]
+        return header_idx + 1, list(reader.fieldnames or []), rows
+
+    fieldnames = header.split()
+    rows = []
+    for number, ln in enumerate(raw_lines[header_idx + 1 :], start=header_idx + 2):
+        tokens = ln.split()
+        if not tokens or tokens[0].startswith("#"):
+            continue
+        row = {col: (tokens[j] if j < len(tokens) else "") for j, col in enumerate(fieldnames)}
+        rows.append((number, row))
+    return header_idx + 1, fieldnames, rows
+
+
+def _parse_cell(row: Mapping[str, str | None], column: str, line: int, csv_path: Path) -> float:
+    """Read one finite number from a table row, or say where the problem is."""
+    where = f"{csv_path}, line {line}, column {column!r}"
+    text = (row.get(column) or "").strip()
+    if not text:
+        raise ValueError(f"{where}: the value is missing. Fill it in or delete the line.")
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        raise ValueError(
+            f"{where}: {text!r} is not a number. Use digits, a decimal point and an ordinary "
+            "hyphen for minus (-14.2), with no units or footnote marks."
+        )
+    return value
+
+
 class TreeRingSeries(zdx.Base):
     """Single audited tree-ring ``Delta14C`` time series (:class:`zodiax.Base`).
 
@@ -822,39 +873,7 @@ class TreeRingSeries(zdx.Base):
         t_end_list: list[float] = []
         csv_season: str | None = None
 
-        with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
-            raw_lines = f.readlines()
-
-        header_idx: int | None = None
-        for idx_line, ln in enumerate(raw_lines):
-            if ln.strip():
-                header_idx = idx_line
-                break
-        if header_idx is None:
-            raise ValueError(f"CSV file {csv_path} has no header row.")
-
-        header_line = raw_lines[header_idx]
-        if "," in header_line:
-            dict_reader = csv.DictReader(raw_lines[header_idx:])
-            fieldnames = list(dict_reader.fieldnames or [])
-            rows_iter: list[dict[str, str | None]] = list(dict_reader)
-        else:
-            fieldnames = header_line.split()
-            rows_iter = []
-            for ln in raw_lines[header_idx + 1 :]:
-                stripped = ln.strip()
-                if not stripped or stripped.startswith("#"):
-                    continue
-                tokens = stripped.split()
-                rows_iter.append(
-                    {
-                        col: (tokens[i] if i < len(tokens) else "")
-                        for i, col in enumerate(fieldnames)
-                    }
-                )
-
-        if not fieldnames:
-            raise ValueError(f"CSV file {csv_path} has no header row.")
+        header_line, fieldnames, rows_iter = _read_table(csv_path)
         norm_map = {h.strip().lower(): h for h in fieldnames if h is not None}
 
         year_col = norm_map.get("year")
@@ -870,31 +889,34 @@ class TreeRingSeries(zdx.Base):
 
         if year_col is None or d14c_col is None or sig_col is None:
             raise ValueError(
-                f"CSV {csv_path} must contain 'year', 'd14c', and 'sig_d14c' columns; "
-                f"found {list(norm_map.keys())}."
+                f"{csv_path}, line {header_line}: the column names must include 'year', 'd14c' "
+                f"and 'sig_d14c' (the 1-sigma error, permil); found {list(norm_map.keys())}. "
+                "Rename the columns, and separate them with commas or spaces."
             )
 
-        for row in rows_iter:
-            if not row or all((v is None or not v.strip()) for v in row.values()):
+        for line, row in rows_iter:
+            if None in row:
+                raise ValueError(
+                    f"{csv_path}, line {line}: there are more values than column names. "
+                    "Write decimals with a point (-14.2, not -14,2) and remove extra commas."
+                )
+            if all((v is None or not v.strip()) for v in row.values()):
                 continue
-            raw_y = row.get(year_col)
-            raw_d = row.get(d14c_col)
-            raw_sig = row.get(sig_col)
-            if not raw_y or not raw_d or not raw_sig:
-                raise ValueError(f"Incomplete data row in {csv_path}: {row!r}.")
-            years_list.append(float(raw_y.strip()))
-            d14c_list.append(float(raw_d.strip()))
-            sig_list.append(float(raw_sig.strip()))
+            years_list.append(_parse_cell(row, year_col, line, csv_path))
+            d14c_list.append(_parse_cell(row, d14c_col, line, csv_path))
+            sig_list.append(_parse_cell(row, sig_col, line, csv_path))
+            if sig_list[-1] <= 0.0:
+                raise ValueError(
+                    f"{csv_path}, line {line}, column {sig_col!r}: the error is "
+                    f"{sig_list[-1]}, but it must be greater than zero. Enter the "
+                    "laboratory's 1-sigma error in permil."
+                )
             if season_col is not None and csv_season is None:
-                raw_s = row.get(season_col)
-                if raw_s is not None and raw_s.strip():
-                    csv_season = raw_s.strip()
+                csv_season = (row.get(season_col) or "").strip() or None
             if ts_col is not None and te_col is not None:
-                raw_ts = row.get(ts_col, "")
-                raw_te = row.get(te_col, "")
-                if raw_ts and raw_te and raw_ts.strip() and raw_te.strip():
-                    t_start_list.append(float(raw_ts.strip()))
-                    t_end_list.append(float(raw_te.strip()))
+                if (row.get(ts_col) or "").strip() and (row.get(te_col) or "").strip():
+                    t_start_list.append(_parse_cell(row, ts_col, line, csv_path))
+                    t_end_list.append(_parse_cell(row, te_col, line, csv_path))
 
         eff_season = growth_season if growth_season is not None else csv_season
         if year_convention is None:
@@ -902,28 +924,36 @@ class TreeRingSeries(zdx.Base):
                 eff_convention: YearConvention = "explicit_bounds"
             elif hemisphere == "south":
                 raise ValueError(
-                    f"Southern Hemisphere CSV {csv_path.name!r} requires explicit "
-                    "year_convention ('schulman_start', 'end_year', or 'explicit_bounds') "
-                    "to prevent a 1.00-year calendar shift."
+                    f"{csv_path}: these are Southern Hemisphere trees, whose growing season "
+                    "crosses New Year, so which year labels each ring? Pass "
+                    "year_convention='schulman_start' if a ring is named for the year its "
+                    "growth began (the Schulman convention), or year_convention='end_year' if "
+                    "it is named for the year its growth finished. The season is taken to be "
+                    "October to March; pass growth_season= if yours differs. (With exact "
+                    "t_start and t_end columns, use 'explicit_bounds'.) The wrong choice moves "
+                    "every date by one year."
                 )
             else:
                 eff_convention = "schulman_start"
         else:
             eff_convention = year_convention
 
-        series = cls(
-            years_list,
-            d14c_list,
-            sig_list,
-            hemisphere=hemisphere,
-            calendar=calendar,
-            year_convention=eff_convention,
-            seasonal_weights=eff_season,
-            t_starts=t_start_list if eff_convention == "explicit_bounds" else None,
-            t_ends=t_end_list if eff_convention == "explicit_bounds" else None,
-            name=series_name,
-            box_name=box_name,
-        )
+        try:
+            series = cls(
+                years_list,
+                d14c_list,
+                sig_list,
+                hemisphere=hemisphere,
+                calendar=calendar,
+                year_convention=eff_convention,
+                seasonal_weights=eff_season,
+                t_starts=t_start_list if eff_convention == "explicit_bounds" else None,
+                t_ends=t_end_list if eff_convention == "explicit_bounds" else None,
+                name=series_name,
+                box_name=box_name,
+            )
+        except ValueError as err:
+            raise ValueError(f"{csv_path}: {err}") from err
 
         if not sort_by_time or series.n_obs <= 1:
             return series
@@ -1541,6 +1571,17 @@ def load_bundled_event(
         and (hemisphere is None or entry.hemisphere == hemisphere)
     ]
     if not matched:
-        raise ValueError(f"No bundled datasets matched event={event!r}, hemisphere={hemisphere!r}.")
+        available = sorted(
+            {
+                entry.event
+                for entry in BUNDLED_DATASET_CATALOGUE.values()
+                if (include_repo_notebooks or entry.location == "package_data")
+                and (hemisphere is None or entry.hemisphere == hemisphere)
+            }
+        )
+        raise ValueError(
+            f"No bundled datasets matched event={event!r}, hemisphere={hemisphere!r}. "
+            f"Available events for this choice: {', '.join(available) or 'none'}."
+        )
     series_list = [load_bundled_series(entry.key) for entry in matched]
     return Dataset(series_list, name=event)

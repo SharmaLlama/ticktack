@@ -44,7 +44,7 @@ from .error_model import observation_sigma
 from .cbm import CarbonBoxModel, SubspaceCBM
 from .data import Dataset
 from .fields import LinearizedDCTOperator, build_linearized_dct_operator
-from .fitting import MAPResult, _laplace_covariance, fit_map
+from .fitting import MAPResult, _fit_map_quietly, _laplace_covariance, fit_map
 from .likelihood import (
     FastLogLikeSpec,
     LinearMarginalConfig,
@@ -294,7 +294,7 @@ def _resolve_nuts_center_and_cov(
     elif init_map:
         rng_key, map_key = jax.random.split(rng_key)
         try:
-            map_res = fit_map(
+            map_res = _fit_map_quietly(
                 model, dataset, pspace, cfg, method="BFGS", max_steps=500, tol=1e-5,
                 rng_key=map_key, sigma_jitter=sigma_jitter,
                 compute_laplace=(d <= 16), compute_linear_posterior=False,
@@ -841,7 +841,7 @@ def _init_smc_tempering_state(
     ):
         rng_key, pre_key = jax.random.split(rng_key)
         try:
-            pre_map = fit_map(
+            pre_map = _fit_map_quietly(
                 model, dataset, pspace, cfg, method="BFGS", max_steps=300, tol=1e-5,
                 rng_key=pre_key, sigma_jitter=sigma_jitter,
                 compute_laplace=True, compute_linear_posterior=False,
@@ -1863,7 +1863,7 @@ def fit_subspace_cbm_gp(  # shape-exempt(carbon): named allow_high_pareto_k keyw
     map_max_steps = int(skw.pop("map_max_steps", 1000))
     map_tol = float(skw.pop("map_tol", 1e-6))
 
-    map_result = fit_map(
+    map_result = _fit_map_quietly(
         model,
         dataset,
         parameter_space,

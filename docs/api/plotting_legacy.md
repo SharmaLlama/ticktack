@@ -72,4 +72,4 @@ def plot_corner(
 | `LEGACY_V1_C14_OVER_C12_RATIO` | `ticktack.presets` | Exact `14.003242 / 12.0` factor serialized into `v1` `Miyake17.hd5`. |
 | `ALPHA_LEGACY_V1` | `ticktack.constants` | `ticktack 1.x` production conversion factor ($365\text{-day}$ year and $4\pi R_\oplus^2 = 5.11 \times 10^{18}\text{ cm}^2$). |
 | `DECAY_KUTSCHERA` | `ticktack.constants` | $\ln 2 / 5700\;\text{yr}^{-1}$ decay rate used as the default in `ticktack 1.x`. |
-| `pip install "ticktack[legacy]"` | `pyproject.toml` optional extra | Installs `astropy` alongside `ticktack` for scripts converting legacy `astropy.units` quantities. |
+| `pip install "ticktack[legacy] @ git+https://github.com/SharmaLlama/ticktack.git"` | `pyproject.toml` optional extra | Installs `astropy` alongside `ticktack` for scripts converting legacy `astropy.units` quantities. |
