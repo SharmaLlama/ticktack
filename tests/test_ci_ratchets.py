@@ -262,6 +262,14 @@ def test_repo_ratchets_config_matches_baseline() -> None:
     assert total_lines <= int(cfg["max_src_code_lines"])
 
 
+def test_every_fields_module_needs_claude_review() -> None:
+    cfg = json.loads((REPO_ROOT / ".github" / "ci_ratchets.json").read_text())
+    files = (REPO_ROOT / "src" / "ticktack" / "fields").rglob("*.py")
+    present = {f.relative_to(REPO_ROOT).as_posix() for f in files}
+    missing = present - set(cfg["claude_review_modules"])
+    assert present and not missing, f"add to claude_review_modules: {sorted(missing)}"
+
+
 def test_ci_scripts_obey_function_shape_limits() -> None:
     """Every function in `.github/scripts/*.py` must be <=80 code lines and <=8 parameters."""
     for script in sorted(SCRIPTS_DIR.glob("*.py")):
