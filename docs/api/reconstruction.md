@@ -38,6 +38,25 @@ model makes of each sample, and the fitted offsets.
 Every growing season must start and end on a time step. April to September fits
 steps of 0.25 yr; May to September needs `1 / 12`.
 
+For averages over blocks of years, such as 20 yr means of solar activity, give
+`ReconstructionSetup` the years that bound them, for example
+`report_edges=[772.5, 774.5, 776.5]` in the setup above (each year must fall on a
+time step). `history.block_mean` and `history.block_cov` then hold the averages
+and their covariance, which keeps track of how neighbouring blocks trade off.
+
+`background_weights` weighs a pattern of ¹⁴C, such as the step a single event
+would leave, against everything else that moves the measurements. Continuing the
+example above:
+
+```python
+import numpy as np
+
+step = np.where(np.arange(5) >= 3, 10.0, 0.0)[:, None]  # permil, one column
+w = tt.background_weights(model, kernel, setup, step)
+residual = rings.d14c - model.predict_d14c(setup.dataset, concat=True)
+score = w.weights.T @ residual / np.sqrt(np.sum(step * w.weights, axis=0))
+```
+
 ::: ticktack.reconstruction
     options:
       show_root_heading: false

@@ -68,6 +68,9 @@ accumulating the stationary pre-history covariance over $0.25 \times 2^{24} \app
 
 For long annual records where $\mathcal{O}(N)$ state-space complexity is preferred over modal bases, `kalman_gp_marginal` integrates the augmented CBM+GP system directly with a stabilized Joseph-form Kalman filter.
 
+!!! warning "`kalman_gp_marginal` and `kalman_gp_dataset` are deprecated"
+    They still work, with a `DeprecationWarning`. For new code use `production_log_likelihood` and `reconstruct_production` from [`ticktack.reconstruction`](api/reconstruction.md).
+
 ---
 
 ## 3. Reflecting-Boundary IFT Signal Fields (`ticktack.fields`)

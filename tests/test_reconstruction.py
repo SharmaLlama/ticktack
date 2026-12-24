@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import scipy.linalg as sla
+import tinygp
 from tinygp.kernels import quasisep
 
 import ticktack as tt
@@ -122,11 +123,12 @@ def _boxes(model, dataset):
     return box, 1000.0 / (y_trop * mass[box]), y_ss[box] / y_trop / mass[box]
 
 
-def _gp_covariance(model, dataset, pars, nodes=(), boxes=()):
+def _gp_covariance(model, dataset, pars, nodes=(), boxes=(), blocks=()):
     """Covariance that the GP causes, of the window averages of box Delta14C (permil^2).
 
     After those come, for each time in ``nodes`` (steps from the first season), the
-    production and the Delta14C of ``boxes``.
+    production and the Delta14C of ``boxes``. ``blocks`` are ``(first step, last
+    step)`` pairs: the average of production over each follows the measurements.
     """
     a_mat = np.asarray(model.cbm.matrix_A())
     b = model.alpha_unit * np.asarray(model.cbm.production_vector())
@@ -153,8 +155,10 @@ def _gp_covariance(model, dataset, pars, nodes=(), boxes=()):
             )
     start = min(first for win in windows for first, _, _ in win)
     nodes = [start + k for k in nodes]
+    blocks = [(start + a, start + z) for a, z in blocks]
+    n_acc = n_obs + len(blocks)
     edges = sorted({k for win in windows for first, last, _ in win for k in (first, last)}
-                   | set(nodes))
+                   | set(nodes) | {k for block in blocks for k in block})
 
     # What is copied out of the state at each node: production, then the boxes.
     pick = np.zeros((1 + len(boxes), n))
@@ -165,12 +169,12 @@ def _gp_covariance(model, dataset, pars, nodes=(), boxes=()):
     for row, b_i in enumerate(boxes, start=1):
         pick[row, b_i] = 1000.0 / (y_trop * mass[b_i])
 
-    size = n + n_obs + len(nodes) * len(pick)
+    size = n + n_acc + len(nodes) * len(pick)
     cov = np.zeros((size, size))
     cov[:n, :n] = stationary
     def copy_out(k):
         if k in nodes:
-            at = n + n_obs + nodes.index(k) * len(pick)
+            at = n + n_acc + nodes.index(k) * len(pick)
             cross = pick @ cov[:n]
             cross[:, at : at + len(pick)] = cross[:, :n] @ pick.T
             cov[at : at + len(pick)] = cross
@@ -178,15 +182,18 @@ def _gp_covariance(model, dataset, pars, nodes=(), boxes=()):
 
     copy_out(edges[0])
     for first, last in zip(edges[:-1], edges[1:]):
-        f_aug = np.zeros((n + n_obs, n + n_obs))
+        f_aug = np.zeros((n + n_acc, n + n_acc))
         f_aug[:n, :n] = drift
         for i, win in enumerate(windows):
             for a, z, rate in win:
                 if a <= first and last <= z:
                     f_aug[n + i, box[i]] += rate * scale[i]
-        q_aug = sla.block_diag(diffusion, np.zeros((n_obs, n_obs)))
+        for j, (a, z) in enumerate(blocks):
+            if a <= first and last <= z:
+                f_aug[n + n_obs + j, n_box:n] = h_gp / ((z - a) * STEP)
+        q_aug = sla.block_diag(diffusion, np.zeros((n_acc, n_acc)))
         phi, q = _repeat(*_discretize(f_aug, q_aug, STEP), last - first)
-        live = n + n_obs
+        live = n + n_acc
         cov[:live] = phi @ cov[:live]
         cov[:, :live] = cov[:, :live] @ phi.T
         cov[:live, :live] += q
@@ -433,10 +440,11 @@ def test_out_of_range_box_indices_fail_under_jit(cbm):
         jax.jit(loglike)(0.3)
 
 
-def test_docstring_example():
+@pytest.mark.parametrize("function", [tt.production_log_likelihood, tt.background_weights])
+def test_docstring_example(function):
     finder = doctest.DocTestFinder()
     runner = doctest.DocTestRunner(optionflags=doctest.ELLIPSIS)
-    for test in finder.find(tt.production_log_likelihood, globs={}):
+    for test in finder.find(function, globs={}):
         runner.run(test)
     assert runner.tries > 0 and runner.failures == 0
 
@@ -727,7 +735,7 @@ def test_reconstruction_docstring_example():
 
 
 def test_reconstruction_memory_over_the_holocene(cbm):
-    """14,400 yr at 0.25 yr steps, the default report."""
+    """14,400 yr at 0.25 yr steps: the default report, then with 600 blocks of 20 yr."""
     years = np.array_split(np.linspace(-12400, 2000, 15000).round(), 250)
     series = [
         tt.TreeRingSeries(
@@ -744,12 +752,206 @@ def test_reconstruction_memory_over_the_holocene(cbm):
     spike = tt.MiyakeSpike(t_start=774.5)
     spiked = tt.RadiocarbonModel(cbm, tt.ProductionSum(steady=tt.SteadyProduction(), spike=spike))
 
-    for model in (_model(cbm), spiked):
+    start = float(np.min(series[0].quadrature_windows()[0]))
+    blocks = tt.ReconstructionSetup(
+        setup.dataset, step_years=0.25, report_edges=start + 20.0 * np.arange(601)
+    )
 
-        def reconstruct(scale, model=model):
+    for model, setup in ((_model(cbm), setup), (spiked, setup), (_model(cbm), blocks)):
+
+        def reconstruct(scale, model=model, setup=setup):
             return tt.reconstruct_production(model, _kernel([(0.3, scale)]), setup)
 
         memory = jax.jit(reconstruct).lower(100.0).compile().memory_analysis()
         peak = memory.temp_size_in_bytes + memory.argument_size_in_bytes
         print(f"peak {peak / 1e9:.3f} GB")
         assert peak < 2e9
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_background_weights_match_the_dense_inverse(cbm, masked):
+    dataset = _dataset()
+    model = _model(cbm)
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP)
+    used = np.ones(dataset.n_obs, dtype=bool)
+    if masked:
+        used[1::3] = False
+        setup = setup.with_used(used)
+    columns = np.random.default_rng(3).normal(size=(dataset.n_obs, 3))
+    pars = TWO_TERMS
+    got = tt.background_weights(model, _kernel(pars), setup, columns)
+    # C from the dense calculation, then the measurements left out are dropped.
+    x = _design(model, dataset)[0]
+    cov = _gp_covariance(model, dataset, pars)[: dataset.n_obs, : dataset.n_obs]
+    cov = cov + x @ x.T + np.diag(_noise_variance(dataset, model.error_model))
+    inverse = np.linalg.inv(cov[np.ix_(used, used)])
+    weights = np.zeros_like(columns)
+    weights[used] = inverse @ columns[used]
+    diagonal = np.zeros(dataset.n_obs)
+    diagonal[used] = np.diag(inverse)
+    np.testing.assert_allclose(got.weights, weights, rtol=0, atol=1e-8 * np.abs(weights).max(axis=0).min())
+    np.testing.assert_allclose(got.diagonal, diagonal, rtol=1e-8)
+
+
+def test_background_weights_under_jit_and_clear_errors(cbm, dataset):
+    model, kernel = _model(cbm), _kernel(ONE_TERM)
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP)
+    columns = np.eye(dataset.n_obs)[:, :2]
+    plain = tt.background_weights(model, kernel, setup, columns)
+    jitted = jax.jit(tt.background_weights)(model, kernel, setup, columns)
+    np.testing.assert_allclose(jitted.weights, plain.weights, rtol=1e-10, atol=1e-12)
+    # A unit column of C⁻¹ holds its own diagonal element.
+    np.testing.assert_allclose(np.diag(np.asarray(plain.weights)[:2]), plain.diagonal[:2], rtol=1e-8)
+    for wrong in (columns[:, 0], columns[1:], np.full_like(columns, np.nan)):
+        with pytest.raises(ValueError, match="columns"):
+            tt.background_weights(model, kernel, setup, wrong)
+
+
+def test_review_messages_and_numbered_series(cbm, dataset):
+    model, kernel = _model(cbm), _kernel(ONE_TERM)
+    with pytest.raises(TypeError, match=r"\[12\]"):
+        tt.ReconstructionSetup(dataset, step_years=STEP, report_boxes=12)
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP, report_boxes=["Troposphere"])
+    with pytest.raises(ValueError, match=r'\("Troposphere", "north"\)'):
+        tt.reconstruct_production(model, kernel, setup)
+    with pytest.raises(ValueError, match="reconstruct_production requires"):
+        setup = tt.ReconstructionSetup(dataset, step_years=STEP)
+        tt.reconstruct_production(model, tinygp.kernels.ExpSquared(1.0), setup)
+    twice = tt.Dataset(
+        [
+            _series([772.0, 773.0], "north", name, i, seasonal_weights="may-september")
+            for i, name in enumerate(["series", "oak", "series"])
+        ]
+    )
+    setup = tt.ReconstructionSetup(twice, step_years=STEP)
+    names = tt.reconstruct_production(model, kernel, setup).offset_names
+    assert names == ("level", "series:series 1", "series:oak", "series:series 2")
+
+
+def test_old_names_warn(cbm):
+    model, kernel = _model(cbm), _kernel(ONE_TERM)
+    short = tt.Dataset([_series([772.0, 773.0], "north", "a", 1, seasonal_weights="may-september")])
+    with pytest.warns(DeprecationWarning, match="production_log_likelihood"):
+        kalman_gp_dataset_loglike(model, short, kernel, dt=STEP)
+    with pytest.warns(DeprecationWarning, match="reconstruct_production"):
+        tt.kalman.kalman_gp_dataset(model, short, kernel, dt=STEP)
+
+
+def test_background_weights_when_the_signal_dwarfs_the_noise(cbm, dataset):
+    model, pars = _model(cbm), [(30.0, 5.0)]
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP)
+    signal = _gp_covariance(model, dataset, pars)[: dataset.n_obs, : dataset.n_obs]
+    noise = _noise_variance(dataset, model.error_model)
+    assert np.max(np.diag(signal) / noise) > 1e4
+    x = _design(model, dataset)[0]
+    inverse = np.linalg.inv(signal + x @ x.T + np.diag(noise))
+    got = tt.background_weights(model, _kernel(pars), setup, np.eye(dataset.n_obs))
+    scale = np.sqrt(np.outer(np.diag(inverse), np.diag(inverse)))
+    np.testing.assert_allclose(got.weights / scale, inverse / scale, rtol=0, atol=1e-7)
+    np.testing.assert_allclose(got.diagonal, np.diag(inverse), rtol=1e-7)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_block_averages_match_dense(cbm, masked):
+    dataset, model = _short_dataset(), _model(cbm, _errors())
+    used = np.ones(dataset.n_obs, dtype=bool)
+    # Blocks early, across a long gap with several chunks of time steps, and late.
+    nodes = [-24, 7, 30, 3000, 9600, 9840, 10032]  # both ends lie outside the measurements
+    start = min(float(np.min(s.quadrature_windows()[0])) for s in dataset.series)
+    edges = start + STEP * np.array(nodes)
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=edges)
+    if masked:
+        used[[1, 4, 5, 9]] = False
+        setup = setup.with_used(used)
+    got = tt.reconstruct_production(model, _kernel(TWO_TERMS), setup)
+    assert float(got.year[0]) == edges[0] and float(got.year[-1]) == pytest.approx(edges[-1])
+
+    n_obs, n_block = dataset.n_obs, len(nodes) - 1
+    joint = _gp_covariance(
+        model, dataset, TWO_TERMS, blocks=list(zip(nodes[:-1], nodes[1:]))
+    )
+    x, widths, mean = _design(model, dataset)
+    level = np.zeros((n_block, x.shape[1]))
+    level[:, 0] = widths[0] * float(model.q_std) / 1000.0
+    c = joint[:n_obs, :n_obs] + x @ x.T + np.diag(_noise_variance(dataset, model.error_model))
+    a = joint[n_obs:, :n_obs] + level @ x.T
+    prior = joint[n_obs:, n_obs:] + level @ level.T
+    gain = np.linalg.solve(c[np.ix_(used, used)], a[:, used].T).T
+    cov = prior - gain @ a[:, used].T
+    resid = np.asarray(dataset.d14c_flat) - mean
+    sd = np.sqrt(np.diag(prior))
+    assert np.all(np.abs(got.block_mean - (model.q_std + gain @ resid[used])) <= 1e-8 * sd)
+    assert np.all(np.abs(got.block_cov - cov) <= 1e-8 * np.outer(sd, sd))
+    posterior = np.sqrt(np.diag(cov))
+    assert np.all(np.abs(got.block_cov - cov) <= 1e-7 * np.outer(posterior, posterior))
+
+
+def test_blocks_leave_the_rest_alone_and_average_exactly(cbm, dataset):
+    model, kernel = _model(cbm), _kernel(TWO_TERMS)
+    start = min(float(np.min(s.quadrature_windows()[0])) for s in dataset.series)
+    steps = np.array([0, 12, 24, 36, 9600, 9840, 9900])
+    edges = start + STEP * steps
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=edges)
+    got = jax.jit(tt.reconstruct_production)(model, kernel, setup)
+    base = tt.reconstruct_production(model, kernel, tt.ReconstructionSetup(dataset, STEP))
+    np.testing.assert_allclose(got.d14c_mean, base.d14c_mean, rtol=1e-10)
+    np.testing.assert_allclose(got.production_sd, base.production_sd, rtol=1e-10)
+    assert base.block_mean is None and base.block_cov is None
+    np.testing.assert_allclose(got.block_cov, got.block_cov.T, rtol=0, atol=1e-15)
+    merged = tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=edges[[0, 2, 4, 6]])
+    coarse = tt.reconstruct_production(model, kernel, merged)
+    width = np.diff(steps).astype(float)
+    join = np.zeros((3, 6))
+    for row, (a, b) in enumerate([(0, 2), (2, 4), (4, 6)]):
+        join[row, a:b] = width[a:b] / width[a:b].sum()
+    np.testing.assert_allclose(coarse.block_mean, join @ got.block_mean, rtol=1e-10)
+    np.testing.assert_allclose(coarse.block_cov, join @ got.block_cov @ join.T, rtol=0, atol=1e-9)
+
+
+def test_report_edges_are_checked(cbm, dataset):
+    for wrong in ([771.0], [773.0, 772.0]):
+        with pytest.raises(ValueError, match="report_edges"):
+            tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=wrong)
+    with pytest.raises(ValueError, match="largest step that fits"):
+        tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=[772.0, 772.125])
+    with pytest.raises(ValueError, match=r"775\.14159 is not \(the nearest year that is: 775\.1667\)"):
+        tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=[772.0, 775.14159])
+    for wrong in ([772.0, np.inf], [np.nan, 775.0], ["772", "775"]):
+        with pytest.raises(ValueError, match="finite numbers of years"):
+            tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=wrong)
+
+
+def test_documented_score_allows_for_extra_terms(cbm, dataset):
+    """The recipe in ``background_weights``, with an extra term of non-zero prior mean."""
+    model = _model(cbm, _errors())
+    design = np.linspace(0.0, 1.0, dataset.n_obs)[:, None]
+    extra = tt.LinearMarginal(design, prior_mean=jnp.array([5.0]), prior_sd=jnp.array([2.0]))
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP, extra_terms=extra)
+    h = np.where(np.arange(dataset.n_obs) % 2, 3.0, 1.0)
+    w = np.asarray(tt.background_weights(model, _kernel(TWO_TERMS), setup, h[:, None]).weights[:, 0])
+    quiet = np.asarray(model.predict_d14c(dataset, concat=True))
+    d = np.asarray(dataset.d14c_flat) - quiet - np.asarray(extra.design @ extra.prior_mean)
+
+    x, _, mean = _design(model, dataset, extra)
+    cov = _gp_covariance(model, dataset, TWO_TERMS) + x @ x.T
+    cov += np.diag(_noise_variance(dataset, model.error_model))
+    solved = np.linalg.solve(cov, h)
+    expected = solved @ (np.asarray(dataset.d14c_flat) - mean) / np.sqrt(h @ solved)
+    np.testing.assert_allclose(w @ d / np.sqrt(h @ w), expected, rtol=1e-8)
+
+
+@pytest.mark.parametrize(("family", "scale"), [("Matern52", 0.1), ("Matern32", 0.01)])
+def test_too_short_a_length_scale_is_named(cbm, dataset, family, scale):
+    model, setup = _model(cbm), tt.ReconstructionSetup(dataset, step_years=STEP)
+    kernel = quasisep.Matern32(scale=5.0, sigma=0.3) + getattr(quasisep, family)(
+        scale=scale, sigma=0.3
+    )
+    column = np.ones((dataset.n_obs, 1))
+    for call in (
+        lambda: tt.production_log_likelihood(model, kernel, setup),
+        lambda: tt.reconstruct_production(model, kernel, setup),
+        lambda: tt.background_weights(model, kernel, setup, column),
+    ):
+        with pytest.raises(ValueError, match=f"{family} {scale} yr"):
+            call()
+    assert np.isnan(jax.jit(lambda: tt.production_log_likelihood(model, kernel, setup))())
