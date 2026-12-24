@@ -142,3 +142,26 @@ When reservoir $^{12}\text{C}$ masses $M_c(t)$ vary in time (e.g. post-1850 indu
 - **`ModaxSolver`**: Provides a lightweight custom adaptive Dormand–Prince / RK solver with continuous adjoint sensitivities implemented via `@jax.custom_vjp`. When wrapping forward-mode-only (`jax.jvp`) functions inside reverse-mode (`jax.grad`) pipelines such as `optimistix` BFGS or `NumPyro` NUTS, `wrap_jvp_only_scalar_fn` bridges `jvp` tangents into a valid reverse-mode `custom_vjp` gradient rule.
 
 On autonomous LTI benchmarks, `ExactLinearSolver`, `DiffraxSolver`, and `ModaxSolver` agree to $< 10^{-7}\text{‰}$ across all bundled presets.
+
+### Seasonal exchange (reference model, off by default)
+
+In the two-hemisphere presets a two-way exchange can be made faster in one season and slower in
+the opposite one. Box masses stay fixed. It is not calibrated: use it to see how much a season
+could matter. The limits, evidence tiers and terms are set out in
+[`ticktack.seasonal`](api/solvers_model.md).
+
+```python
+import jax.numpy as jnp
+import ticktack as tt
+
+cbm = tt.load_preset("Brehm21")
+# Northern stratosphere-troposphere exchange, 50 % faster than average in mid-May.
+exchange = tt.SeasonalExchange((tt.SeasonalTerm("north_stratosphere", 0.5, 0.37),))
+# Start well before the data, so the repeating yearly cycle has established itself.
+solver = tt.DiffraxSolver(matrix_A_fn=exchange.matrix_A_fn(cbm), t_equilibrium=720.0)
+
+spike = tt.MiyakeSpike(t_start=774.3, duration=0.5, fluence=60.0)
+years = jnp.arange(772.0, 778.0)
+trop_north = cbm.topology.box_index("Troposphere", "north")
+d14c = solver.predict_d14c(cbm, spike, years + 0.33, years + 0.75, box_indices=trop_north)
+```

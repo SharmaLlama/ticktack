@@ -44,6 +44,7 @@ import zodiax as zdx
 from .cbm import CarbonBoxModel, EffectiveCBM, ReversibleCBM
 from ._utils import _concrete
 from .constants import ALPHA_ATOMS_CM2_S_TO_KG_YR, DEFAULT_Q_STD
+from .seasonal import SeasonalMatrix
 from .production import (
     GPProduction,
     GriddedProduction,
@@ -1712,6 +1713,8 @@ class _AdaptiveODESolver(AbstractSolver):
     t_equilibrium: float = eqx.field(static=True)  # +inf when not given
 
     def _A_at(self, cbm: CarbonBoxModel, t: jax.Array) -> jax.Array:
+        if isinstance(self.matrix_A_fn, SeasonalMatrix):
+            return self.matrix_A_fn.matrix(cbm, t)  # on the rates of the model being solved
         return self.matrix_A_fn(t) if self.matrix_A_fn is not None else cbm.matrix_A_at(t)
 
     def _masses_at(self, cbm: CarbonBoxModel, t: jax.Array) -> jax.Array:
@@ -1733,6 +1736,16 @@ class _AdaptiveODESolver(AbstractSolver):
         first, middle and last time requested, to 1e-6 of the norm of the model's own
         fluxes. Skipped when times or callbacks are traced (inside ``jit``).
         """
+        if isinstance(self.matrix_A_fn, SeasonalMatrix):
+            # Seasonal exchange changes gross fluxes on purpose; each stays balanced, so the
+            # masses stay fixed and there is no M(t) to agree with.
+            if self.masses_fn is not None or _cbm_has_nonautonomous_masses(cbm):
+                raise ValueError(
+                    "Seasonal exchange needs fixed carbon masses: drop masses_fn and use a "
+                    "model whose masses do not change with time."
+                )
+            self.matrix_A_fn.check(cbm)
+            return
         if not self._uses_time_varying_masses(cbm) or (t_np := _concrete(ts)) is None:
             return
         n, lam = cbm.n_boxes, float(cbm.decay_rate)

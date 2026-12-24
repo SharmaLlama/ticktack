@@ -1,0 +1,199 @@
+"""Seasonal exchange, checked against an independent NumPy/SciPy model of the same equations.
+
+The SciPy side builds its matrix from the preset's published carbon fluxes and does not call
+`ticktack.seasonal`.
+"""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from scipy.integrate import solve_ivp
+
+import ticktack as tt
+from ticktack.constants import ALPHA_ATOMS_CM2_S_TO_KG_YR, DECAY_CAMBRIDGE, DEFAULT_Q_STD
+
+SPEC = tt.presets.get_preset_spec("Brehm21")
+CBM = tt.load_preset("Brehm21")
+Y_SS = np.asarray(CBM.steady_state_c14())
+TROP_N = CBM.topology.box_index("Troposphere", "north")
+ATMOSPHERE = [i for i, name in enumerate(CBM.topology.box_names) if "sphere" in name]
+
+# kind -> (box, hemisphere) pair, written out again here on purpose.
+PAIRS = {
+    "north_stratosphere": (("Stratosphere", "north"), ("Troposphere", "north")),
+    "south_stratosphere": (("Stratosphere", "south"), ("Troposphere", "south")),
+    "interhemispheric": (("Troposphere", "north"), ("Troposphere", "south")),
+    "south_air_sea": (("Troposphere", "south"), ("Surface Water", "south")),
+}
+ALL_TERMS = {
+    "north_stratosphere": (0.5, 0.37),
+    "south_stratosphere": (0.2, 0.55),
+    "interhemispheric": (-0.3, 0.1),
+    "south_air_sea": (0.25, 0.8),
+}
+
+
+def _exchange(terms: dict[str, tuple[float, float]]) -> tt.SeasonalExchange:
+    return tt.SeasonalExchange(
+        tuple(tt.SeasonalTerm(k, a, p) for k, (a, p) in terms.items()), experimental=True)
+
+
+def _solver(terms: dict[str, tuple[float, float]], **kwargs) -> tt.DiffraxSolver:
+    kwargs.setdefault("rtol", 1e-11)
+    kwargs.setdefault("atol", 1e-11)
+    return tt.DiffraxSolver(matrix_A_fn=_exchange(terms).matrix_A_fn(CBM), **kwargs)
+
+
+def _oracle_matrix(terms: dict[str, tuple[float, float]], t: float) -> np.ndarray:
+    """dy/dt = A y + b: fluxes F[i, j] (GtC/yr, i to j) over the mass of the source box."""
+    F = np.array(SPEC.flux_matrix())
+    M = np.array(SPEC.masses)
+    for kind, (amplitude, phase) in terms.items():
+        i, j = (SPEC.box_index(name, hemi) for name, hemi in PAIRS[kind])
+        factor = 1.0 + amplitude * np.cos(2.0 * np.pi * (t - phase))
+        F[i, j] *= factor
+        F[j, i] *= factor
+    rates = (F / M[:, None]).T
+    leaving = F.sum(axis=1) / M + np.array(SPEC.sink_rates) + DECAY_CAMBRIDGE
+    return rates - np.diag(leaving)
+
+
+B = ALPHA_ATOMS_CM2_S_TO_KG_YR * np.array(SPEC.prod_coefficients) * DEFAULT_Q_STD
+
+
+def _oracle(terms, y0: np.ndarray, t0: float, times: np.ndarray) -> np.ndarray:
+    sol = solve_ivp(
+        lambda t, y: _oracle_matrix(terms, t) @ y + B, (t0, times[-1]), y0,
+        method="DOP853", t_eval=times, rtol=1e-13, atol=1e-15)
+    return sol.y.T
+
+
+def _limit_cycle(terms) -> np.ndarray:
+    """State on 1 January of the repeating year: (I - Phi) y = d over one year."""
+    def rhs(t, flat):
+        Z = flat.reshape(22, 23)
+        dZ = _oracle_matrix(terms, t) @ Z
+        dZ[:, 22] += B
+        return dZ.ravel()
+
+    start = np.hstack([np.eye(22), np.zeros((22, 1))]).ravel()
+    end = solve_ivp(rhs, (0.0, 1.0), start, method="DOP853", rtol=1e-13, atol=1e-16)
+    Z = end.y[:, -1].reshape(22, 23)
+    return np.linalg.solve(np.eye(22) - Z[:, :22], Z[:, 22])
+
+
+def _permil(y: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    return (np.asarray(y) - reference) / Y_SS * 1000.0
+
+
+@pytest.mark.parametrize("terms", [{}, {k: (0.0, v[1]) for k, v in ALL_TERMS.items()}])
+def test_zero_amplitude_reproduces_the_static_model(terms):
+    spike = tt.MiyakeSpike(t_start=774.3, duration=0.5, fluence=60.0)
+    starts, ends = jnp.arange(772.0, 780.0) + 0.33, jnp.arange(772.0, 780.0) + 0.75
+    static = tt.ExactLinearSolver().predict_d14c(CBM, spike, starts, ends, box_indices=TROP_N)
+    seasonal = _solver(terms).predict_d14c(CBM, spike, starts, ends, box_indices=TROP_N)
+    np.testing.assert_allclose(seasonal, static, rtol=0, atol=1e-5)  # permil
+
+
+def test_carbon_mass_and_radiocarbon_are_conserved_at_all_times():
+    A_fn = _exchange(ALL_TERMS).matrix_A_fn(CBM)
+    A0, M = np.asarray(CBM.matrix_A()), np.asarray(CBM.reservoir_masses())
+    for t in np.linspace(773.0, 774.0, 13):
+        A = np.asarray(A_fn(t))
+        np.testing.assert_allclose(A, _oracle_matrix(ALL_TERMS, t), rtol=1e-12, atol=1e-14)
+        # Net carbon into every box is unchanged, so masses stay fixed ...
+        np.testing.assert_allclose((A - A0) @ M, 0.0, atol=1e-9)
+        # ... and exchange only moves radiocarbon about: it is lost as in the static model.
+        np.testing.assert_allclose(A.sum(axis=0), A0.sum(axis=0), rtol=0, atol=1e-13)
+        for kind, (i_box, j_box) in PAIRS.items():
+            i, j = CBM.topology.box_index(*i_box), CBM.topology.box_index(*j_box)
+            np.testing.assert_allclose(A[j, i] * M[i], A[i, j] * M[j], rtol=1e-9, err_msg=kind)
+
+
+def test_response_to_injected_radiocarbon_agrees_with_scipy():
+    y0 = Y_SS.copy()
+    y0[CBM.topology.box_index("Stratosphere", "north")] *= 1.3
+    times = np.array([773.25, 773.5, 774.0, 774.6, 776.0, 783.0])
+    steady = tt.SteadyProduction(rate=DEFAULT_Q_STD)
+    got = _solver(ALL_TERMS).solve_trajectory(CBM, steady, times, t0=773.1, y0=y0)
+    want = _oracle(ALL_TERMS, y0, 773.1, times)
+    np.testing.assert_allclose(_permil(got, want), 0.0, atol=1e-5)
+    # The season matters: the static model is permil away.
+    assert np.abs(_permil(_oracle({}, y0, 773.1, times), want)).max() > 1.0
+
+
+def test_spin_up_reaches_the_repeating_yearly_cycle():
+    terms = {"north_stratosphere": (0.5, 0.37)}
+    cycle = _limit_cycle(terms)
+    times = np.array([1000.0, 1000.3, 1000.7])
+    want = _oracle(terms, cycle, 1000.0, times)
+    steady = tt.SteadyProduction(rate=DEFAULT_Q_STD)
+
+    def error(**kwargs):
+        got = _solver(terms, **kwargs).solve_trajectory(CBM, steady, times)
+        # The two stratospheres and tropospheres. Slow stores such as sediments take
+        # millennia to settle, but barely touch the air.
+        return np.abs(_permil(got, want))[:, ATMOSPHERE].max()
+
+    assert error() > 0.5  # the static equilibrium is not on the cycle
+    assert error(t_equilibrium=950.0) < 2e-3
+    assert error(t_equilibrium=900.0) < 5e-4
+
+
+def _pulse_loss(parameters: jax.Array) -> jax.Array:
+    amplitude, phase = parameters
+    exchange = tt.SeasonalExchange((tt.SeasonalTerm("north_stratosphere", amplitude, phase),))
+    solver = tt.DiffraxSolver(
+        matrix_A_fn=exchange.matrix_A_fn(CBM), t_equilibrium=770.0, rtol=1e-11, atol=1e-11)
+    spike = tt.MiyakeSpike(t_start=774.3, duration=0.5, fluence=60.0)
+    starts = jnp.array([774.33, 775.33])
+    d14c = solver.predict_d14c(CBM, spike, starts, starts + 0.42, box_indices=TROP_N)
+    return jnp.sum(d14c * jnp.array([1.0, 0.5]))
+
+
+def test_gradients_match_finite_differences_under_jit():
+    at = jnp.array([0.5, 0.37])
+    value, grad = jax.jit(jax.value_and_grad(_pulse_loss))(at)
+    loss = jax.jit(_pulse_loss)
+    np.testing.assert_allclose(value, loss(at), rtol=1e-9)
+    step = 1e-4
+    numeric = [(loss(at + step * e) - loss(at - step * e)) / (2 * step) for e in jnp.eye(2)]
+    assert np.all(np.abs(grad) > 0.1)
+    np.testing.assert_allclose(grad, numeric, rtol=1e-5)
+
+
+def test_every_term_states_its_tier_and_citation():
+    for kind, tier in [("north_stratosphere", "B"), ("south_stratosphere", "C"),
+                       ("interhemispheric", "C"), ("north_air_sea", "C"), ("south_air_sea", "C")]:
+        term = tt.SeasonalTerm(kind, 0.1, 0.5)
+        assert term.tier == tier
+        assert "doi:10." in term.citation
+    assert tt.SeasonalExchange().terms == ()
+
+
+@pytest.mark.parametrize(("make", "message"), [
+    (lambda: tt.SeasonalTerm("biosphere", 0.1, 0.5), "carbon-12 cycle"),
+    (lambda: tt.SeasonalTerm("polar_production", 0.1, 0.5), "production term"),
+    (lambda: tt.SeasonalTerm("north", 0.1, 0.5), "Unknown seasonal term"),
+    (lambda: tt.SeasonalTerm("north_stratosphere", 1.0, 0.5), "between -1 and 1"),
+    (lambda: tt.SeasonalTerm("north_stratosphere", 0.1, np.nan), "finite"),
+    (lambda: tt.SeasonalExchange((tt.SeasonalTerm("interhemispheric", 0.1, 0.5),)), "tier C"),
+    (lambda: tt.SeasonalExchange((tt.SeasonalTerm("north_stratosphere", 0.1, 0.5),) * 2),
+     "once"),
+    (lambda: _exchange({"north_air_sea": (0.1, 0.5)}).matrix_A_fn(CBM), "box masses"),
+    (lambda: _exchange(ALL_TERMS).matrix_A_fn(tt.load_preset("Guttler15")),
+     "northern and southern"),
+])
+def test_refusals_say_why(make, message):
+    with pytest.raises(ValueError, match=message):
+        make()
+
+
+def test_time_varying_masses_are_refused():
+    A_fn = _exchange(ALL_TERMS).matrix_A_fn(CBM)
+    solver = tt.DiffraxSolver(matrix_A_fn=A_fn, masses_fn=lambda t: CBM.reservoir_masses())
+    with pytest.raises(ValueError, match="fixed carbon masses"):
+        solver.solve_delta_trajectory(CBM, tt.SteadyProduction(rate=DEFAULT_Q_STD), [1000.0])
