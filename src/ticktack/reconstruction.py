@@ -1095,25 +1095,27 @@ def _check_count(value: int, name: str) -> int:
 def _in_batches(one_batch, rng_key: jax.Array, n: int) -> tuple:
     """Run ``one_batch(key)`` for enough batches and put the draws along the first axis.
 
-    ``one_batch`` returns arrays whose last axis runs over ``_DRAW_BATCH`` draws.
+    ``one_batch`` returns arrays (or ``None``) whose last axis runs over ``_DRAW_BATCH``
+    draws. Return the final quantities from it: each large array made after this
+    point would be held twice.
     """
 
     def _first(number):
         parts = one_batch(jax.random.fold_in(rng_key, number))
-        return tuple(jnp.moveaxis(part, -1, 0) for part in parts)
+        return jax.tree.map(lambda part: jnp.moveaxis(part, -1, 0), parts)
 
     stacked = jax.lax.map(_first, jnp.arange(-(-n // _DRAW_BATCH)))
-    return tuple(part.reshape((-1, *part.shape[2:]))[:n] for part in stacked)
+    return jax.tree.map(lambda part: part.reshape((-1, *part.shape[2:]))[:n], stacked)
 
 
 def _split_rows(rows: jax.Array, report: _Report, setup: ReconstructionSetup) -> tuple:
-    """``(production, box Delta14C, block averages)`` from drawn rows ``(n, T, rows)``."""
+    """``(production, box Delta14C, block averages)`` from drawn rows ``(T, rows, n)``."""
     n_boxes = report.n_boxes
-    production = report.steady + rows[:, :, 0]
-    d14c = report.d14c + rows[:, :, 1 : 1 + n_boxes]
+    production = report.steady + rows[:, 0]
+    d14c = report.d14c[:, :, None] + rows[:, 1 : 1 + n_boxes]
     block = None
     if setup.report_edges is not None:
-        block = report.steady + rows[:, _block_nodes(setup)[1:], -1]
+        block = report.steady + rows[_block_nodes(setup)[1:], -1]
     return production, d14c, block
 
 
@@ -1202,11 +1204,10 @@ def sample_production(
         )
         rows = states + (report.rows_b @ beta)[None] + result.node_mean
         fitted = setup.d14c[:, None] + result.obs_mean - errors
-        return rows, fitted, beta + result.offset_mean
+        return *_split_rows(rows, report, setup), fitted, beta + result.offset_mean
 
-    rows, fitted, beta = _in_batches(_batch, rng_key, n_draws)
-    _check_finite(kernel, "sample_production", rows, fitted)
-    production, d14c, block = _split_rows(rows, report, setup)
+    production, d14c, block, fitted, beta = _in_batches(_batch, rng_key, n_draws)
+    _check_finite(kernel, "sample_production", production, d14c, fitted)
     return ProductionDraws(
         log_likelihood=production_log_likelihood(model, kernel, setup),
         year=report.year,
@@ -1305,11 +1306,11 @@ def simulate_measurements(
             weights = jax.random.gamma(key_weight, 0.5 * dof, (n_obs, _DRAW_BATCH)) / (0.5 * dof)
             noise = noise / jnp.sqrt(weights)
         fitted = base[:, None] + seen + offsets.columns @ beta
-        return states + (report.rows_b @ beta)[None], fitted, fitted + noise, beta
+        rows = states + (report.rows_b @ beta)[None]
+        return *_split_rows(rows, report, setup), fitted, fitted + noise, beta
 
-    rows, fitted, d14c, beta = _in_batches(_batch, rng_key, n_datasets)
-    _check_finite(kernel, "simulate_measurements", rows, d14c)
-    production, box_d14c, block = _split_rows(rows, report, setup)
+    production, box_d14c, block, fitted, d14c, beta = _in_batches(_batch, rng_key, n_datasets)
+    _check_finite(kernel, "simulate_measurements", production, box_d14c, d14c)
     return SimulatedMeasurements(
         d14c=d14c,
         year=report.year,
