@@ -1894,6 +1894,7 @@ class _CompressedScanChunks(NamedTuple):
     track_rate: jax.Array
     track_chan: jax.Array
     meas_row: jax.Array
+    row_take: jax.Array
 
 
 class _CompressedKalmanSchedule(NamedTuple):
@@ -1961,18 +1962,6 @@ def _resolve_auto_step_dt(
     raise ValueError(f"Windows from t0={t0} are not commensurate with dt >= {_AUTO_DT_MIN_YR} yr.")
 
 
-def _qr_accum_nuisance(qr_state, sin_s: jax.Array, sex_s: jax.Array):
-    """Update ``O(p_nuis²)`` reduced-QR + DGKS sufficient statistics without squaring ``κ(U)``."""
-    r_mat, z_vec, q_res = qr_state
-    if r_mat.shape[0] == 0:
-        return r_mat, z_vec, q_res + jnp.sum(jnp.square(sin_s))
-    q_red, r_new = jnp.linalg.qr(jnp.concatenate([r_mat, sex_s], axis=0), mode="reduced")
-    v_cat = jnp.concatenate([z_vec, sin_s], axis=0)
-    z_1 = q_red.T @ v_cat
-    v_p = v_cat - q_red @ z_1
-    return r_new, z_1 + q_red.T @ v_p, q_res + jnp.sum(jnp.square(v_p - q_red @ (q_red.T @ v_p)))
-
-
 def _cluster_active_windows(tracks: _TrackAssignment):
     """Partition overlapping active windows into contiguous clusters separated by empty gaps."""
     n_obs = tracks.obs_s_min.shape[0]
@@ -1987,6 +1976,36 @@ def _cluster_active_windows(tracks: _TrackAssignment):
     n_steps = int(cluster_step_offsets[-1] + (cluster_ends[-1] - cluster_starts[-1]))
     obs_step_shifts = cluster_step_offsets[obs_cluster] - cluster_starts[obs_cluster]
     return cluster_starts, cluster_ends, cluster_step_offsets, obs_step_shifts, n_steps
+
+
+def _chunk_positions(rows_at_step: np.ndarray) -> tuple[np.ndarray, int]:
+    """Where each step goes in the flattened ``(n_chunks, 256)`` scan arrays.
+
+    Every chunk returns as many measurement rows as the busiest one, so memory
+    would grow with how tightly the dates cluster. A crowded chunk is therefore
+    closed early and its remaining places are left as empty steps. Returns the
+    place of each step and the number of chunks.
+    """
+    n_steps = rows_at_step.size
+    total = np.r_[0, np.cumsum(rows_at_step)]
+    n_even = max((n_steps + _KALMAN_CHUNK_SIZE - 1) // _KALMAN_CHUNK_SIZE, 1)
+    # A quarter more than the average, so that evenly spread dates need no extra chunks.
+    cap = max(int(np.max(rows_at_step, initial=0)), math.ceil(1.25 * total[-1] / n_even))
+    place = np.zeros(n_steps, dtype=np.int64)
+    start = n_chunks = 0
+    while start < n_steps:
+        fits = int(np.searchsorted(total, total[start] + cap, side="right")) - 1
+        end = min(start + _KALMAN_CHUNK_SIZE, fits, n_steps)
+        place[start:end] = n_chunks * _KALMAN_CHUNK_SIZE + np.arange(end - start)
+        start, n_chunks = end, n_chunks + 1
+    return place, max(n_chunks, 1)
+
+
+def _spread(values: np.ndarray, place: np.ndarray, n_pad: int, empty: int = 0) -> np.ndarray:
+    """``values`` (one row per step) moved to ``place``, with ``empty`` everywhere else."""
+    out = np.full((n_pad, *values.shape[1:]), empty, dtype=values.dtype)
+    out[place] = values
+    return out
 
 
 def _build_compressed_kalman_schedule(
@@ -2007,21 +2026,36 @@ def _build_compressed_kalman_schedule(
     cl_s, cl_e, cl_off, obs_shifts, n_steps = _cluster_active_windows(tracks)
     meas_nodes, obs_meas_row = np.unique(tracks.obs_e_max + obs_shifts, return_inverse=True)
     meas_rows, _ = _pack_obs_node_slots(obs_meas_row, meas_nodes.size, tracks.obs_track)
-    n_chunks = max((n_steps + _KALMAN_CHUNK_SIZE - 1) // _KALMAN_CHUNK_SIZE, 1)
-    n_pad = n_chunks * _KALMAN_CHUNK_SIZE
-    gap_code = np.full(n_pad, _STEP_PAD, dtype=np.int32)
-    gap_code[:n_steps] = _STEP_ACTIVE
+    gap_code = np.full(n_steps, _STEP_ACTIVE, dtype=np.int32)
     uniq_gap_steps = np.zeros(1, dtype=np.float64)
     if cl_s.size > 1:
         uniq_gap_steps, gap_code[cl_off[1:] - 1] = np.unique(cl_s[1:] - cl_e[:-1], return_inverse=True)
-    meas_at_step = np.full(n_pad, -1, dtype=np.int32)
+    meas_at_step = np.full(n_steps, -1, dtype=np.int32)
     meas_at_step[meas_nodes[meas_nodes > 0] - 1] = np.flatnonzero(meas_nodes > 0)
-    keep_np, rate_np, tchan_np = _fill_track_step_arrays(tracks, obs_shifts, n_pad, step_dt, ch.obs_chan)
+    per_node = np.bincount(obs_meas_row)
+    place, n_chunks = _chunk_positions(np.where(meas_at_step >= 0, per_node[meas_at_step], 0))
+    n_pad = n_chunks * _KALMAN_CHUNK_SIZE
+    gap_code = _spread(gap_code, place, n_pad, _STEP_PAD)
+    meas_at_step = _spread(meas_at_step, place, n_pad, -1)
+    keep_np, rate_np, tchan_np = (
+        _spread(a, place, n_pad)
+        for a in _fill_track_step_arrays(tracks, obs_shifts, n_steps, step_dt, ch.obs_chan)
+    )
     sh2, sh3 = (n_chunks, _KALMAN_CHUNK_SIZE), (n_chunks, _KALMAN_CHUNK_SIZE, tracks.n_tracks)
+    # Where each chunk's measurement rows sit among its (step, slot) outputs; unused
+    # places point one past the end, at a row of zeros.
+    n_slots = meas_rows[0].shape[1]
+    count_at_step = np.where(meas_at_step >= 0, per_node[meas_at_step], 0)
+    step, slot = np.nonzero(np.arange(n_slots) < count_at_step[:, None])
+    chunk = step // _KALMAN_CHUNK_SIZE
+    per_chunk = np.bincount(chunk, minlength=n_chunks)
+    row_take = np.full((n_chunks, per_chunk.max()), _KALMAN_CHUNK_SIZE * n_slots, dtype=np.int32)
+    first = np.cumsum(per_chunk) - per_chunk
+    row_take[chunk, np.arange(step.size) - first[chunk]] = step % _KALMAN_CHUNK_SIZE * n_slots + slot
     chunks = _CompressedScanChunks(
         gap_code=jnp.asarray(gap_code.reshape(sh2), jnp.int32), keep_mask=jnp.asarray(keep_np.reshape(sh3)),
         track_rate=jnp.asarray(rate_np.reshape(sh3)), track_chan=jnp.asarray(tchan_np.reshape(sh3)),
-        meas_row=jnp.asarray(meas_at_step.reshape(sh2)),
+        meas_row=jnp.asarray(meas_at_step.reshape(sh2)), row_take=jnp.asarray(row_take),
     )
     return _CompressedKalmanSchedule(
         n_tracks=tracks.n_tracks, n_steps=n_steps, step_dt=step_dt,
@@ -2043,20 +2077,22 @@ def _run_compressed_kalman_loglike(
     z_tt = jnp.zeros((n_tr, n_tr), dtype=jnp.float64)
     z_tp = jnp.zeros((n_tr, p_nuis), dtype=jnp.float64)
 
+    n_slots = comp.meas_slots[0].shape[1]
+    no_rows = jnp.zeros((n_slots, 1 + p_nuis), dtype=jnp.float64)
+
     def _meas_row(state_c, r_id):
-        mc, pc, mxc, ll_c, qr_c = state_c
+        mc, pc, mxc, ll_c = state_c
         upd = _node_measurement_updates(
             mc, pc, mxc, r_id, comp, nuis.resid_shifted, comp.r_vars, nuis.nuis_u_raw
         )
-        qr_nx = _qr_accum_nuisance(qr_c, upd.std_innov, upd.std_extra)
-        return upd.mean, upd.cov, upd.m_extra, ll_c + upd.ll_node, qr_nx
+        rows = jnp.concatenate([upd.std_innov[:, None], upd.std_extra], axis=1)
+        return (upd.mean, upd.cov, upd.m_extra, ll_c + upd.ll_node), rows
 
-    qr0 = (jnp.eye(p_nuis, dtype=z_tt.dtype), jnp.zeros(p_nuis, z_tt.dtype), jnp.float64(0.0))
     c0 = (
         jnp.zeros((n_tr + d_xi,), dtype=jnp.float64), jsl.block_diag(z_tt, sigma_xi_inf),
-        jnp.zeros((n_tr + d_xi, p_nuis), dtype=jnp.float64), jnp.asarray(0.0, jnp.float64), qr0,
+        jnp.zeros((n_tr + d_xi, p_nuis), dtype=jnp.float64), jnp.asarray(0.0, jnp.float64),
     )
-    carry = _meas_row(c0, jnp.int32(comp.node0_row)) if comp.node0_row >= 0 else c0
+    carry, rows0 = _meas_row(c0, jnp.int32(comp.node0_row)) if comp.node0_row >= 0 else (c0, no_rows)
 
     def _gap_pred(s, g_idx):
         idx_g = jnp.maximum(g_idx, 0)
@@ -2069,26 +2105,32 @@ def _run_compressed_kalman_loglike(
         w_ch_k = rt_k[:, None] * jax.nn.one_hot(tch_k, r_ch, dtype=jnp.float64)
         return _block_predict(s, kp_k, w_ch_k, dyn)
 
-    def _step(c_in, step: _CompressedScanChunks):
-        mc, pc, mxc, ll_c, qr_c = c_in
+    def _step(c_in, step):
+        gap_code, keep_mask, track_rate, track_chan, meas_row = step
+        mc, pc, mxc, ll_c = c_in
         mp, pp, mxp = jax.lax.cond(
-            step.gap_code >= 0, lambda s: _gap_pred(s, step.gap_code),
-            lambda s: _act_pred(s, step.keep_mask, step.track_rate, step.track_chan), (mc, pc, mxc),
+            gap_code >= 0, lambda s: _gap_pred(s, gap_code),
+            lambda s: _act_pred(s, keep_mask, track_rate, track_chan), (mc, pc, mxc),
         )
-        c_nx = jax.lax.cond(
-            step.meas_row >= 0, lambda pc_i: _meas_row(pc_i, jnp.maximum(step.meas_row, 0)),
-            lambda pc_i: pc_i, (mp, pp, mxp, ll_c, qr_c),
+        c_nx, rows = jax.lax.cond(
+            meas_row >= 0, lambda pc_i: _meas_row(pc_i, jnp.maximum(meas_row, 0)),
+            lambda pc_i: (pc_i, no_rows), (mp, pp, mxp, ll_c),
         )
-        return jax.lax.cond(step.gap_code == _STEP_PAD, lambda _: c_in, lambda _: c_nx, None), None
+        return jax.lax.cond(gap_code == _STEP_PAD, lambda _: c_in, lambda _: c_nx, None), rows
 
     @jax.checkpoint
     def _chunk(c_in, ch_in):
-        return jax.lax.scan(_step, c_in, ch_in)[0], None
+        c_out, rows = jax.lax.scan(_step, c_in, tuple(ch_in[:-1]))
+        rows = jnp.concatenate([rows.reshape(-1, 1 + p_nuis), no_rows[:1]])
+        return c_out, rows[ch_in.row_take]
 
-    fin = jax.lax.scan(_chunk, carry, comp.chunks)[0] if n_steps > 0 else carry
-    _, _, _, log_norm, (r_fin, _, quad_fin) = fin
-    half_ld = jnp.sum(jnp.log(jnp.abs(jnp.diag(r_fin)))) if p_nuis > 0 else 0.0
-    return log_norm - 0.5 * quad_fin - half_ld
+    if n_steps > 0:
+        fin, rows = jax.lax.scan(_chunk, carry, comp.chunks)
+        rows0 = jnp.concatenate([rows0, rows.reshape(-1, 1 + p_nuis)])
+    else:
+        fin = carry
+    offsets = _qr_whiten_and_posterior(rows0[:, 0], rows0[:, 1:])  # one factorization
+    return fin[3] - 0.5 * offsets.quad - offsets.half_logdet
 
 
 def _assoc_balance_scales(
@@ -2245,11 +2287,14 @@ def _run_compressed_associative_loglike(
     gap_props = _van_loan_smith_propagators(dyn.f_joint, dyn.q_joint, comp.gap_split)
     d_bal_pair = (d_bal, d_bal_inv)
     n_pad = comp.chunks.gap_code.size
-    kp_j = comp.chunks.keep_mask.reshape(n_pad, n_tr)[:n_steps]
-    rt_j = comp.chunks.track_rate.reshape(n_pad, n_tr)[:n_steps]
-    tch_j = comp.chunks.track_chan.reshape(n_pad, n_tr)[:n_steps]
-    gc_j = comp.chunks.gap_code.reshape(n_pad)[:n_steps]
-    mrow_j = comp.chunks.meas_row.reshape(n_pad)[:n_steps]
+    # The real steps, in order: chunks may hold empty ones between them.
+    empty = comp.chunks.gap_code.reshape(n_pad) == _STEP_PAD
+    real = jnp.argsort(empty, stable=True)[:n_steps]
+    kp_j = comp.chunks.keep_mask.reshape(n_pad, n_tr)[real]
+    rt_j = comp.chunks.track_rate.reshape(n_pad, n_tr)[real]
+    tch_j = comp.chunks.track_chan.reshape(n_pad, n_tr)[real]
+    gc_j = comp.chunks.gap_code.reshape(n_pad)[real]
+    mrow_j = comp.chunks.meas_row.reshape(n_pad)[real]
     fq_seq = jax.vmap(
         lambda kp_k, rt_k, tch_k, gc_k: _assoc_bal_step_fq(
             (kp_k, rt_k, tch_k, gc_k), dyn, gap_props, d_bal_pair
@@ -2501,6 +2546,13 @@ def _concat_concrete_windows(dataset: _data.Dataset) -> tuple[np.ndarray, np.nda
     return np.concatenate(ts_l, axis=0), np.concatenate(te_l, axis=0), np.concatenate(w_l, axis=0)
 
 
+def _require_autonomous(model: _model.RadiocarbonModel) -> None:
+    """Raise unless the reservoirs stay the same in time."""
+    has_var_mass = bool(getattr(model.solver, "has_time_varying_masses", False))
+    if _solvers._cbm_has_nonautonomous_masses(model.cbm) or has_var_mass:
+        raise ValueError("State-space Kalman GP requires an autonomous CarbonBoxModel and solver.")
+
+
 def _prepare_dataset_kalman_inputs(
     model: _model.RadiocarbonModel, dataset: _data.Dataset,
     dt: float | None, offset_mode: str, global_sd: float, lab_sd: float,
@@ -2510,12 +2562,10 @@ def _prepare_dataset_kalman_inputs(
         raise TypeError("kalman_gp_dataset requires (model: RadiocarbonModel, dataset: Dataset).")
     if model.error_model is not None and model.error_model.student_t_dof is not None:
         raise ValueError(
-            "The Kalman likelihoods do not support Student-t errors, with or without kappa. "
-            "Use marginal_log_likelihood with ErrorModel(kappa=...) instead."
+            "These Kalman likelihoods do not support Student-t errors, with or without kappa. "
+            "Use production_log_likelihood with ErrorModel(kappa=...) instead."
         )
-    has_var_mass = bool(getattr(model.solver, "has_time_varying_masses", False))
-    if _solvers._cbm_has_nonautonomous_masses(model.cbm) or has_var_mass:
-        raise ValueError("State-space Kalman GP requires an autonomous CarbonBoxModel and solver.")
+    _require_autonomous(model)
     c_gsd, c_lsd = _concrete(global_sd), _concrete(lab_sd)
     valid_modes = ("hierarchical", "per_series", "shared", "none")
     if c_gsd is None or c_lsd is None or offset_mode not in valid_modes:
