@@ -20,7 +20,7 @@ from jax.typing import ArrayLike
 import tinygp.kernels as tk
 import zodiax as zdx
 
-from ._utils import _concrete_scalar_f64
+from ._utils import _concrete, _concrete_scalar_f64
 from .constants import DEFAULT_Q_STD
 
 if TYPE_CHECKING:
@@ -417,15 +417,16 @@ class HarmonicSolar(ProductionTerm):
         self.c_sin = jnp.array(cs, dtype=jnp.float64)
         self.t_ref = float(t_ref)
 
-        is_traced = isinstance(p, jax.core.Tracer)
-        if fit_periods or is_traced:
+        # Ask the input, not ``p``: inside jax.jit, ``p`` is traced even for plain numbers.
+        static = _concrete(periods)
+        if fit_periods or static is None:
             self.fit_periods = True
             self.periods_array = jnp.array(p, dtype=jnp.float64)
             self._periods_static = ()
         else:
             self.fit_periods = False
             self.periods_array = None
-            self._periods_static = tuple(float(x) for x in p.reshape(-1).tolist())
+            self._periods_static = tuple(float(x) for x in static.reshape(-1))
 
     @property
     def periods(self) -> jax.Array:

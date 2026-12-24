@@ -877,7 +877,7 @@ class TestZodiaxPyTreeAndJitCaching:
             None,
             spike=prod.spike,
             marginal_config=cfg_a,
-            prior_sd=0.3,
+            prior=tt.FisherPrior(cbm_sd=0.3),
         )
         assert jnp.all(jnp.isfinite(spec_fisher.eigenvalues))
 

@@ -21,7 +21,13 @@ import ticktack.sampling as tts
 from ticktack.cbm import BalancedCBM, SubspaceCBM
 from ticktack.data import Dataset, TreeRingSeries
 from ticktack.fields import GaussianField, LogGaussianField, MaternSpectrum
-from ticktack.fisher import cbm_gp_fisher_spectrum, expected_fisher, regularized_inverse
+from ticktack.fisher import (
+    FisherPrior,
+    FisherSettings,
+    cbm_gp_fisher_spectrum,
+    expected_fisher,
+    regularized_inverse,
+)
 from ticktack.likelihood import (
     LinearMarginalConfig,
     ParameterSpace,
@@ -523,7 +529,12 @@ def test_closed_form_gaussian_oracle_for_likelihood_map_smc_and_reml_fisher() ->
     )
     cfg_reml = LinearMarginalConfig(offset_mode="per_series", global_prior_sd=math.inf)
     spec = cbm_gp_fisher_spectrum(
-        cbm, ds, gf, marginal_config=cfg_reml, prior_sd=0.25, include_covariance_fisher=True
+        cbm,
+        ds,
+        gf,
+        marginal_config=cfg_reml,
+        prior=FisherPrior(cbm_sd=0.25),
+        settings=FisherSettings(include_covariance_fisher=True),
     )
 
     def _mu_and_cov_np(log_rates: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -585,7 +596,12 @@ def test_rule10_docstrings_reml_fisher_and_function_shapes(
     )
     cfg_reml = LinearMarginalConfig(offset_mode="shared", global_prior_sd=math.inf)
     spec = cbm_gp_fisher_spectrum(
-        cbm, ds, gf, marginal_config=cfg_reml, prior_sd=0.25, include_covariance_fisher=True
+        cbm,
+        ds,
+        gf,
+        marginal_config=cfg_reml,
+        prior=FisherPrior(cbm_sd=0.25),
+        settings=FisherSettings(include_covariance_fisher=True),
     )
     assert np.all(np.isfinite(np.asarray(spec.eigenvalues)))
     assert float(spec.d_eff) >= 0.0
