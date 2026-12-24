@@ -440,7 +440,7 @@ def test_is_subspace_cbm_and_entry_rejection(
         fit_map_calls += 1
         raise AssertionError("fit_map must not run before CBM entry validation")
 
-    monkeypatch.setattr(tts, "fit_map", _forbid_fit_map)
+    monkeypatch.setattr(tts, "_fit_map_quietly", _forbid_fit_map)
     for rejected in (cbm, bad_stub):
         rej_model = RadiocarbonModel(rejected, SteadyProduction() + gf)
         with pytest.raises(TypeError, match="to_subspace"):
