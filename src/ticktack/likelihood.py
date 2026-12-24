@@ -1254,6 +1254,18 @@ def _noise_varies(model: RadiocarbonModel, parameter_space: ParameterSpace) -> b
     )
 
 
+def _marginal_terms(model: RadiocarbonModel, cfg: LinearMarginalConfig) -> tuple:
+    """`_partition_terms_for_cfg`, refusing terms whose columns would ignore ``matrix_A_fn``."""
+    terms = _partition_terms_for_cfg(model.production, cfg)
+    _, solar_terms, _, gp_terms, field_terms = terms
+    if solar_terms or gp_terms or field_terms:  # offset and trend columns use the solver
+        _require_fixed_matrix(
+            model.solver, "Marginalizing a solar, GP or field term",
+            "Set marginalize_solar, marginalize_gp or marginalize_field to False and give the "
+            "term explicit values, or use a solver without matrix_A_fn.")
+    return terms
+
+
 def _build_marginal_design_with_projections(
     model: RadiocarbonModel,
     dataset: Dataset,
@@ -1310,14 +1322,7 @@ def _build_marginal_design_with_projections(
         pmean_parts.append(mu_off)
         psd_parts.append(sd_off)
 
-    _, solar_terms, trend_terms, gp_terms, field_terms = _partition_terms_for_cfg(
-        model.production, cfg
-    )
-    if solar_terms or gp_terms or field_terms:  # offset and trend columns use the solver
-        _require_fixed_matrix(
-            model.solver, "Marginalizing a solar, GP or field term",
-            "Set marginalize_solar, marginalize_gp or marginalize_field to False and give the "
-            "term explicit values, or use a solver without matrix_A_fn.")
+    _, solar_terms, trend_terms, gp_terms, field_terms = _marginal_terms(model, cfg)
 
     if (solar_terms or trend_terms or gp_terms) and n_tot > 0:
         all_ts, all_te, all_w = dataset.padded_subwindows()

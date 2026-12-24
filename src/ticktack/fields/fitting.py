@@ -212,6 +212,14 @@ def _eval_extra_terms_d14c(
     return total_exc
 
 
+def _field_solver(solver: object) -> ExactLinearSolver:
+    """The solver `predict_field_d14c` uses, refusing one whose matrix it would ignore."""
+    _require_fixed_matrix(
+        solver, "predict_field_d14c",
+        "Use model.predict_d14c or predict_fine, which solve with your solver.")
+    return solver if isinstance(solver, ExactLinearSolver) else ExactLinearSolver()
+
+
 def predict_field_d14c(
     model_or_result: RadiocarbonModel | IFTFieldFitResult,
     dataset_or_series: Dataset | TreeRingSeries | None = None,
@@ -242,11 +250,8 @@ def predict_field_d14c(
         raise TypeError(
             f"Expected RadiocarbonModel or IFTFieldFitResult, got {type(model_or_result)!r}."
         )
-    _require_fixed_matrix(
-        model.solver, "predict_field_d14c",
-        "Use model.predict_d14c or predict_fine, which solve with your solver.")
 
-    solver = model.solver if isinstance(model.solver, ExactLinearSolver) else ExactLinearSolver()
+    solver = _field_solver(model.solver)
     field, _, extras = _extract_field_and_extras(model.production)
 
     if t_fine is not None:
