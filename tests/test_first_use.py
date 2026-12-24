@@ -108,7 +108,7 @@ def test_southern_errors_ask_how_the_rings_are_labelled(tmp_path):
     path.write_text("year,d14c,sig_d14c\n774,-14,1\n", encoding="utf-8")
     with pytest.raises(ValueError, match="(?s)growing season.*which year.*year_convention"):
         tt.TreeRingSeries.from_csv(path, hemisphere="south")
-    with pytest.raises(ValueError, match="(?s)growing season.*which year.*year_convention"):
+    with pytest.raises(ValueError, match="(?s)growth season.*which year.*year_convention"):
         tt.data.parse_growth_season_bounds("october-march")
 
 

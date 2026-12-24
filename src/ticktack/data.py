@@ -210,8 +210,8 @@ def parse_growth_season_bounds(
     # end_year (dated to completion year).
     if year_convention is None:
         raise ValueError(
-            f"The growing season {season!r} crosses New Year (Southern Hemisphere trees), "
-            "so which year labels each ring? Pass year_convention='schulman_start' if a "
+            f"Cross-New-Year growth season {season!r} (Southern Hemisphere trees): "
+            "which year labels each ring? Pass year_convention='schulman_start' if a "
             "ring is named for the year its growth began (e.g. Büntgen18 SH), or "
             "year_convention='end_year' if it is named for the year its growth finished "
             "(e.g. Guttler15_Kauri)."

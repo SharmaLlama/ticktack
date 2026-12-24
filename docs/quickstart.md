@@ -17,10 +17,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import ticktack as tt
 
-# 1. Your measurements, one line per tree ring: calendar year (CE), Delta14C and its
-#    1-sigma error (both in permil). Skip this step if you already have a CSV file.
-#    These are from an Austrian tree (Büntgen et al. 2018) around the 774 CE event.
-Path("my_tree.csv").write_text(
+# 1. Example measurements, one line per tree ring: calendar year (CE), Delta14C and its
+#    1-sigma error (both in permil). They are from an Austrian tree (Büntgen et al. 2018)
+#    around the 774 CE event. To use your own file, delete this step and change the file
+#    name in step 2.
+Path("example_tree.csv").write_text(
     """year,d14c,sig_d14c
 770,-18.8,2.2
 771,-15.2,2.2
@@ -38,7 +39,7 @@ Path("my_tree.csv").write_text(
 
 # 2. Load it, saying where the tree grew and in which months it laid down wood.
 series = tt.TreeRingSeries.from_csv(
-    "my_tree.csv", hemisphere="north", growth_season="april-september"
+    "example_tree.csv", hemisphere="north", growth_season="april-september"
 )
 dataset = tt.Dataset([series])
 
@@ -72,6 +73,16 @@ tt.plot_d14c_fit(dataset, t_fine=years, d14c_pred=result.linear_post.d14c_fine_m
 plt.show()
 ```
 
+Check your own file before trusting a fit, because `ticktack` cannot tell what the numbers
+mean:
+
+- The first line must name the columns (`year,d14c,sig_d14c`), with nothing above it.
+- `year` is a CE calendar year. For years BP, pass `calendar="cal_bp"` to `from_csv`.
+- `d14c` is Δ¹⁴C in permil, not F¹⁴C or a radiocarbon age.
+- The fit only searches near your guess for the event (`t_start=774.5`), and can report
+  `converged: True` for a wrong date. Try guesses a year either side and keep the fit with
+  the highest `result.log_posterior`.
+
 What you get:
 
 - `converged` should be `True`. If it is `False`, `fit_map` also warns and says what to try.
@@ -82,9 +93,12 @@ What you get:
   Multiply by 3.16 × 10⁷ (seconds in a year) for atoms cm⁻².
 - The ranges are a quick (Laplace) approximation about the best fit.
 
-For a tree from the Southern Hemisphere, use `hemisphere="south"` (in both calls),
-`growth_season="october-march"`, and say how its rings are labelled with `year_convention`;
-see [Physical & Calendar Conventions](conventions.md).
+For a tree from the Southern Hemisphere, use `hemisphere="south"` (in both calls) and
+`growth_season="october-march"`, and pass `year_convention="schulman_start"` to `from_csv`
+if each ring is named for the year its growth began, or `"end_year"` if for the year it
+finished; see [Physical & Calendar Conventions](conventions.md). `Guttler15` has a single
+atmosphere, so it does not model the north–south difference; the two-hemisphere `Brehm21`
+model does, and needs more memory and time.
 
 ---
 
@@ -125,7 +139,7 @@ print(f"775CE compilation: {dataset.n_series} series, {dataset.n_obs} rings")
 print("Sample catalogue keys:", list(tt.BUNDLED_DATASET_CATALOGUE)[:3])
 ```
 
-When loading your own CSV files with `TreeRingSeries.from_csv` or `Dataset.from_csvs`, `hemisphere` (`"north"` or `"south"`) is mandatory, and cross-New-Year Southern Hemisphere growth seasons (`growth_season="october-march"`) require an explicit `year_convention` (`"schulman_start"` or `"end_year"`) alongside `calendar` (`"astronomical_ce"`, `"cal_bp"`, or `"historical_bce"`) so hemispheric ring-dating shifts can never enter silently; see [Physical & Calendar Conventions](conventions.md).
+When loading your own CSV files with `TreeRingSeries.from_csv` or `Dataset.from_csvs`, `hemisphere` (`"north"` or `"south"`) is mandatory, and cross-New-Year Southern Hemisphere growth seasons (`growth_season="october-march"`) require an explicit `year_convention` (`"schulman_start"` or `"end_year"`); `calendar` (`"astronomical_ce"`, `"cal_bp"`, or `"historical_bce"`) defaults to astronomical CE. Stating the convention means hemispheric ring-dating shifts cannot enter silently; see [Physical & Calendar Conventions](conventions.md).
 
 ---
 
