@@ -1,9 +1,10 @@
-"""Production reconstruction: ``ReconstructionSetup`` and ``production_log_likelihood``.
+"""Production reconstruction: the setup, the log likelihood and the reconstruction.
 
 The reference is a dense Gaussian calculation written here with NumPy and SciPy. It
 takes only the box model's matrices and predictions from ticktack. The covariance of
 the window averages comes from carrying one running average per measurement through
-time, and the likelihood from the full covariance matrix of the data.
+time, and the likelihood and the posterior from the full covariance matrix of the data.
+Values at single times are copied out of the state as it passes them.
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ LABS = ("ETH", "ETH", "Nagoya")
 
 def _series(years, hemisphere, name, seed, **windows):
     rng = np.random.default_rng(seed)
+    if "t_starts" in windows:  # read only under this convention
+        windows["year_convention"] = "explicit_bounds"
     return tt.TreeRingSeries(
         years=years,
         d14c=rng.normal(-15.0, 4.0, len(years)),
@@ -119,8 +122,12 @@ def _boxes(model, dataset):
     return box, 1000.0 / (y_trop * mass[box]), y_ss[box] / y_trop / mass[box]
 
 
-def _gp_covariance(model, dataset, pars):
-    """Covariance of the window averages of box Delta14C that the GP causes (permil^2)."""
+def _gp_covariance(model, dataset, pars, nodes=(), boxes=()):
+    """Covariance that the GP causes, of the window averages of box Delta14C (permil^2).
+
+    After those come, for each time in ``nodes`` (steps from the first season), the
+    production and the Delta14C of ``boxes``.
+    """
     a_mat = np.asarray(model.cbm.matrix_A())
     b = model.alpha_unit * np.asarray(model.cbm.production_vector())
     n_box, n_obs = a_mat.shape[0], dataset.n_obs
@@ -144,12 +151,34 @@ def _gp_covariance(model, dataset, pars):
             windows.append(
                 [(round(a / STEP), round(z / STEP), v / (z - a)) for a, z, v in zip(s, e, w) if v]
             )
-    edges = sorted({k for win in windows for first, last, _ in win for k in (first, last)})
+    start = min(first for win in windows for first, _, _ in win)
+    nodes = [start + k for k in nodes]
+    edges = sorted({k for win in windows for first, last, _ in win for k in (first, last)}
+                   | set(nodes))
 
-    cov = np.zeros((n + n_obs, n + n_obs))
+    # What is copied out of the state at each node: production, then the boxes.
+    pick = np.zeros((1 + len(boxes), n))
+    pick[0, n_box:] = h_gp
+    y_ss = np.asarray(model.cbm.steady_state_c14(q_std=model.q_std, alpha_unit=model.alpha_unit))
+    mass = np.asarray(model.cbm.relative_reservoir_masses())
+    y_trop = y_ss[np.asarray(model.cbm.topology.trop_box_indices)].sum()
+    for row, b_i in enumerate(boxes, start=1):
+        pick[row, b_i] = 1000.0 / (y_trop * mass[b_i])
+
+    size = n + n_obs + len(nodes) * len(pick)
+    cov = np.zeros((size, size))
     cov[:n, :n] = stationary
+    def copy_out(k):
+        if k in nodes:
+            at = n + n_obs + nodes.index(k) * len(pick)
+            cross = pick @ cov[:n]
+            cross[:, at : at + len(pick)] = cross[:, :n] @ pick.T
+            cov[at : at + len(pick)] = cross
+            cov[:, at : at + len(pick)] = cross.T
+
+    copy_out(edges[0])
     for first, last in zip(edges[:-1], edges[1:]):
-        f_aug = np.zeros_like(cov)
+        f_aug = np.zeros((n + n_obs, n + n_obs))
         f_aug[:n, :n] = drift
         for i, win in enumerate(windows):
             for a, z, rate in win:
@@ -157,7 +186,11 @@ def _gp_covariance(model, dataset, pars):
                     f_aug[n + i, box[i]] += rate * scale[i]
         q_aug = sla.block_diag(diffusion, np.zeros((n_obs, n_obs)))
         phi, q = _repeat(*_discretize(f_aug, q_aug, STEP), last - first)
-        cov = phi @ cov @ phi.T + q
+        live = n + n_obs
+        cov[:live] = phi @ cov[:live]
+        cov[:, :live] = cov[:, :live] @ phi.T
+        cov[:live, :live] += q
+        copy_out(last)
     return cov[n:, n:]
 
 
@@ -176,28 +209,35 @@ def _noise_variance(dataset, errors, stored_d14c=None):
     return var if errors.kappa is None else var / np.asarray(errors.kappa)
 
 
-def _dense(model, dataset, gp_cov, extra=None, d14c=None, used=None):
-    """Log density of the data under the full covariance matrix."""
+def _design(model, dataset, extra=None):
+    """Offset columns times their widths, the widths, and the predicted measurements."""
     errors = model.error_model
     series = np.asarray(dataset.series_indices)
     _, _, ratio = _boxes(model, dataset)
     columns, widths = [ratio], [200.0]
     series_sd = 1.5
+    if errors is not None and errors.series_sd is not None:
+        series_sd = float(errors.series_sd)
+    for j in range(dataset.n_series):
+        columns.append((series == j).astype(float))
+        widths.append(series_sd)
     if errors is not None:
-        series_sd = 1.5 if errors.series_sd is None else float(errors.series_sd)
         lab = errors.lab_of_series[series]
         for j in range(errors.n_labs):
             columns.append((lab == j).astype(float))
             widths.append(float(errors.lab_sd))
-    for j in range(dataset.n_series):
-        columns.append((series == j).astype(float))
-        widths.append(series_sd)
     x = np.stack(columns, axis=1) * np.array(widths)
     mean = np.asarray(model.predict_d14c(dataset, concat=True))
     if extra is not None:
         x = np.concatenate([x, np.asarray(extra.design @ extra.prior_root)], axis=1)
         mean = mean + np.asarray(extra.design @ extra.prior_mean)
-    cov = gp_cov + x @ x.T + np.diag(_noise_variance(dataset, errors))
+    return x, np.array(widths), mean
+
+
+def _dense(model, dataset, gp_cov, extra=None, d14c=None, used=None):
+    """Log density of the data under the full covariance matrix."""
+    x, _, mean = _design(model, dataset, extra)
+    cov = gp_cov + x @ x.T + np.diag(_noise_variance(dataset, model.error_model))
     resid = np.asarray(dataset.d14c_flat if d14c is None else d14c) - mean
     if used is not None:
         cov, resid = cov[np.ix_(used, used)], resid[used]
@@ -409,7 +449,7 @@ def test_docstring_example():
 @pytest.mark.parametrize("crowded", [0, 1000])
 def test_memory_over_the_holocene_stays_within_budget(cbm, crowded):
     """14,400 yr at 0.25 yr steps, with ``crowded`` of the measurements within 50 yr."""
-    years = np.r_[np.linspace(-12400, 2000, 14608 - crowded), np.linspace(-5000, -4950, crowded)]
+    years = np.r_[np.linspace(-12400, 2000, 15000 - crowded), np.linspace(-5000, -4950, crowded)]
     edges = np.array_split(np.sort(years.round()), 250)
     series = [
         tt.TreeRingSeries(
@@ -514,3 +554,202 @@ def test_splitting_chunks_does_not_change_the_likelihood(cbm, monkeypatch):
         lambda rows: (np.arange(rows.size), max((rows.size + 255) // 256, 1)),
     )
     np.testing.assert_allclose(split, both(), rtol=1e-11)
+
+
+# ---------------------------------------------------------------------------
+# Reconstruction
+# ---------------------------------------------------------------------------
+
+NODES = [0, 7, 3000, 9600, 9840, 9843, 9900, 9942]
+# Northern and southern troposphere and one other reservoir.
+REPORTED = (12, 1, 0)
+
+
+def _short_dataset() -> tt.Dataset:
+    """Like ``_dataset``, with a gap of 800 yr instead of 5800."""
+    early = _series([-50.0, -40.0], "north", "c", 3, seasonal_weights="april-september")
+    parts = _dataset().series
+    return tt.Dataset([parts[0], parts[1], early, parts[3]])
+
+
+def _dense_posterior(model, dataset, pars, extra, used):
+    """Means and covariances of the reported values, by the textbook Gaussian formulae."""
+    n_obs, n_rep = dataset.n_obs, 1 + len(REPORTED)
+    boxes = list(REPORTED)
+    joint = _gp_covariance(model, dataset, pars, NODES, boxes)
+    x, widths, mean = _design(model, dataset, extra)
+    y_ss = np.asarray(model.cbm.steady_state_c14(q_std=model.q_std, alpha_unit=model.alpha_unit))
+    mass = np.asarray(model.cbm.relative_reservoir_masses())
+    y_trop = y_ss[np.asarray(model.cbm.topology.trop_box_indices)].sum()
+    ratio = y_ss[boxes] / y_trop / mass[boxes]
+
+    b_node = np.zeros((n_rep, x.shape[1]))
+    b_node[:, 0] = widths[0] * np.r_[float(model.q_std) / 1000.0, ratio]
+    b_offsets = sla.block_diag(np.diag(widths), np.asarray(extra.prior_root))
+    n_off = b_offsets.shape[0]
+    b = np.concatenate([np.tile(b_node, (len(NODES), 1)), x, b_offsets])
+    prior = np.r_[
+        np.tile(np.r_[float(model.q_std), 1000.0 * (ratio - 1.0)], len(NODES)),
+        mean,
+        np.zeros(widths.size),
+        np.asarray(extra.prior_mean),
+    ]
+    # Order the GP covariance as: values at nodes, values of measurements, offsets.
+    order = np.r_[np.arange(n_obs, joint.shape[0]), np.arange(n_obs)]
+    k_xx = sla.block_diag(joint[np.ix_(order, order)], np.zeros((n_off, n_off)))
+    k_xd = np.concatenate([joint[order, :n_obs], np.zeros((n_off, n_obs))])
+
+    c = joint[:n_obs, :n_obs] + x @ x.T + np.diag(_noise_variance(dataset, model.error_model))
+    a = k_xd + b @ x.T
+    resid = np.asarray(dataset.d14c_flat) - mean
+    gain = np.linalg.solve(c[np.ix_(used, used)], a[:, used].T).T
+    var = np.diag(k_xx + b @ b.T - gain @ a[:, used].T)
+    return prior + gain @ resid[used], var, np.sqrt(np.diag(k_xx + b @ b.T)), b_offsets
+
+
+def _reported(result):
+    """The same values, in the same order, from a ``ProductionReconstruction``."""
+    nodes = np.array(NODES)
+    at_nodes = [
+        np.column_stack([getattr(result, "production_" + kind), getattr(result, "d14c_" + kind)])
+        for kind in ("mean", "sd")
+    ]
+    mean = np.r_[at_nodes[0][nodes].ravel(), result.fitted_mean, result.offset_mean]
+    sd = np.r_[at_nodes[1][nodes].ravel(), result.fitted_sd, np.sqrt(np.diag(result.offset_cov))]
+    return mean, sd**2
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_reconstruction_matches_dense(cbm, masked):
+    dataset, model = _short_dataset(), _model(cbm, _errors())
+    design = np.zeros((dataset.n_obs, 1))
+    design[2:5] = [[1.0], [2.0], [3.0]]
+    extra = tt.LinearMarginal(design, prior_mean=1.0, prior_sd=4.0)
+    setup = tt.ReconstructionSetup(
+        dataset, step_years=STEP, extra_terms=extra, report_boxes=REPORTED
+    )
+    used = np.ones(dataset.n_obs, dtype=bool)
+    if masked:
+        used[[1, 4, 5, 9]] = False
+        setup = setup.with_used(used)
+    result = tt.reconstruct_production(model, _kernel(TWO_TERMS), setup)
+    mean, var, prior_sd, _ = _dense_posterior(model, dataset, TWO_TERMS, extra, used)
+    got_mean, got_var = _reported(result)
+
+    assert np.all(np.abs(got_mean - mean) <= 1e-8 * prior_sd)
+    assert np.all(np.abs(got_var - var) <= 1e-8 * prior_sd**2)
+    assert np.all(np.abs(got_var - var) <= 1e-7 * var)
+    _close(result.log_likelihood, _dense(model, dataset, _gp_covariance(
+        model, dataset, TWO_TERMS), extra, used=used))
+    np.testing.assert_allclose(np.asarray(result.year)[[0, -1]], [-49.75, 783.0], atol=0.3)
+    assert result.offset_names == (
+        "level", "series:a", "series:b", "series:c", "series:d",
+        "laboratory:ETH", "laboratory:Nagoya", "extra:0",
+    )
+
+
+def test_splitting_the_steps_does_not_change_the_reconstruction(cbm, monkeypatch):
+    dataset, model = _short_dataset(), _model(cbm, _errors())
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP)
+    results = []
+    # One stretch holding every step, the usual size, and many short ones.
+    for size in (2**14, 256, 37):
+        monkeypatch.setattr(tt.kalman, "_KALMAN_CHUNK_SIZE", size)
+        results.append(tt.reconstruct_production(model, _kernel(TWO_TERMS), setup))
+    for other in results[1:]:
+        for one, two in zip(jax.tree.leaves(results[0]), jax.tree.leaves(other)):
+            np.testing.assert_allclose(one, two, rtol=1e-10, atol=1e-10)
+
+
+def test_noise_free_level_is_recovered_without_the_gp(cbm):
+    dataset = _short_dataset()
+    faster = tt.RadiocarbonModel(cbm, tt.SteadyProduction(1.1 * 1.76))
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP).with_d14c(
+        faster.predict_d14c(dataset, concat=True)
+    )
+    result = tt.reconstruct_production(_model(cbm), _kernel([(0.0, 5.0)]), setup)
+    np.testing.assert_allclose(result.production_mean, 1.1 * 1.76, atol=1e-4)
+
+
+def test_level_is_counted_from_the_model_steady_rate(cbm):
+    dataset = _short_dataset()
+    model = tt.RadiocarbonModel(cbm, tt.SteadyProduction(1.95))
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP).with_d14c(
+        model.predict_d14c(dataset, concat=True)
+    )
+    result = tt.reconstruct_production(model, _kernel([(0.3, 5.0)]), setup)
+    np.testing.assert_allclose(result.production_mean, 1.95, atol=1e-8)
+    np.testing.assert_allclose(result.model_production, 0.0)
+    assert result.box_names == ("Troposphere (south)", "Troposphere (north)")
+
+
+def test_report_boxes_takes_pairs_and_refuses_the_rest(cbm):
+    dataset = _short_dataset()
+    setup = tt.ReconstructionSetup(
+        dataset, step_years=STEP, report_boxes=[("Troposphere", "north"), 0]
+    )
+    result = tt.reconstruct_production(_model(cbm), _kernel(ONE_TERM), setup)
+    assert result.box_names == ("Troposphere (north)", "Stratosphere (south)")
+    for wrong in ("Troposphere", [1.0], [True], [("Troposphere",)]):
+        with pytest.raises(TypeError, match="report_boxes"):
+            tt.ReconstructionSetup(dataset, step_years=STEP, report_boxes=wrong)
+    missing = tt.ReconstructionSetup(dataset, step_years=STEP, report_boxes=["Attic"])
+    with pytest.raises(ValueError, match="report_boxes"):
+        tt.reconstruct_production(_model(cbm), _kernel(ONE_TERM), missing)
+
+
+def test_reconstruction_under_jit_and_known_production(cbm):
+    dataset = tt.Dataset([*_dataset().series[:2], _dataset().series[3]])  # 13 yr
+    spike = tt.MiyakeSpike(fluence=6.5, duration=0.25, t_start=774.5)
+    model = tt.RadiocarbonModel(cbm, tt.ProductionSum(steady=tt.SteadyProduction(), spike=spike))
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP, level_prior_sd=1e-9)
+    result = jax.jit(tt.reconstruct_production)(model, _kernel([(0.0, 5.0)]), setup)
+    # The reservoirs hold the model's own spike; the reported production does not.
+    np.testing.assert_allclose(result.production_mean, 1.76, atol=1e-8)
+    np.testing.assert_allclose(result.model_production, spike.delta_q(result.year), atol=1e-12)
+    np.testing.assert_allclose(
+        result.d14c_mean[:, 1], model.predict_fine(result.year, hemisphere="north"), atol=1e-6
+    )
+    with pytest.raises(ValueError, match="report_boxes"):
+        tt.reconstruct_production(
+            model,
+            _kernel(ONE_TERM),
+            tt.ReconstructionSetup(dataset, step_years=STEP, report_boxes=[22]),
+        )
+
+
+def test_reconstruction_docstring_example():
+    finder = doctest.DocTestFinder()
+    runner = doctest.DocTestRunner(optionflags=doctest.ELLIPSIS)
+    for test in finder.find(tt.reconstruct_production, globs={}):
+        runner.run(test)
+    assert runner.tries > 0 and runner.failures == 0
+
+
+def test_reconstruction_memory_over_the_holocene(cbm):
+    """14,400 yr at 0.25 yr steps, the default report."""
+    years = np.array_split(np.linspace(-12400, 2000, 15000).round(), 250)
+    series = [
+        tt.TreeRingSeries(
+            years=part,
+            d14c=np.zeros(part.size),
+            sigma_d14c=np.ones(part.size),
+            hemisphere="north",
+            seasonal_weights="april-september",
+            name=str(i),
+        )
+        for i, part in enumerate(years)
+    ]
+    setup = tt.ReconstructionSetup(tt.Dataset(series), step_years=0.25)
+    spike = tt.MiyakeSpike(t_start=774.5)
+    spiked = tt.RadiocarbonModel(cbm, tt.ProductionSum(steady=tt.SteadyProduction(), spike=spike))
+
+    for model in (_model(cbm), spiked):
+
+        def reconstruct(scale, model=model):
+            return tt.reconstruct_production(model, _kernel([(0.3, scale)]), setup)
+
+        memory = jax.jit(reconstruct).lower(100.0).compile().memory_analysis()
+        peak = memory.temp_size_in_bytes + memory.argument_size_in_bytes
+        print(f"peak {peak / 1e9:.3f} GB")
+        assert peak < 2e9

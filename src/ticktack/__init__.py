@@ -167,7 +167,12 @@ from .likelihood import (  # noqa: E402
 )
 
 # Production reconstruction
-from .reconstruction import ReconstructionSetup, production_log_likelihood  # noqa: E402
+from .reconstruction import (  # noqa: E402
+    ProductionReconstruction,
+    ReconstructionSetup,
+    production_log_likelihood,
+    reconstruct_production,
+)
 
 # MAP fitting
 from .fitting import MAPResult, fit_map  # noqa: E402
@@ -334,6 +339,8 @@ __all__ = [
     # reconstruction
     "ReconstructionSetup",
     "production_log_likelihood",
+    "ProductionReconstruction",
+    "reconstruct_production",
     # fitting
     "MAPResult",
     "fit_map",
