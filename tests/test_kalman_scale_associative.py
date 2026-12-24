@@ -613,6 +613,104 @@ def test_kalman_gp_dataset_loglike_cbm_grad_keeps_channel_compression() -> None:
     np.testing.assert_allclose(dir_ad, dir_fd, rtol=1e-7, atol=1e-8)
 
 
+@pytest.mark.parametrize("function", [kalman_gp_dataset_loglike, tt_kalman.kalman_gp_dataset])
+def test_dataset_functions_keep_channel_compression_under_jit(function, monkeypatch) -> None:
+    """``jax.jit`` uses the eager number of readout channels, with the same values and gradients."""
+    cbm = tt.load_preset("Brehm21", chart="balanced")
+    model = tt.RadiocarbonModel(cbm, tt.SteadyProduction(1.76))
+    ds = tt.Dataset([
+        tt.TreeRingSeries(
+            years=[770.0, 771.0, 772.0], d14c=[-14.0, -13.5, -1.2], sigma_d14c=[1.0, 1.1, 0.9],
+            hemisphere=hemisphere, seasonal_weights=season,
+        )
+        for hemisphere, season in (("north", "may-september"), ("south", "november-march"))
+    ])
+    rng = np.random.default_rng(20261223)
+    direction = rng.standard_normal(cbm.log_rates_free.shape)
+    direction = jnp.asarray(direction / np.linalg.norm(direction))
+
+    def loglike(x: jax.Array) -> jax.Array:
+        """``x`` is (kernel sigma, kernel scale, step along ``direction`` in the box rates)."""
+        rates = cbm.log_rates_free + x[2] * direction
+        varied = eqx.tree_at(lambda m: m.cbm.log_rates_free, model, rates)
+        out = function(varied, ds, tgq.Matern32(sigma=x[0], scale=x[1]), dt=1.0 / 12.0)
+        return out if function is kalman_gp_dataset_loglike else out.loglike
+
+    channels = []
+    compress = tt_kalman._compress_obs_channels
+
+    def spy(*args, **kwargs):
+        out = compress(*args, **kwargs)
+        channels.append(out.c_chan.shape[0])
+        return out
+
+    monkeypatch.setattr(tt_kalman, "_compress_obs_channels", spy)
+    x0 = jnp.asarray([0.5, 4.0, 0.0])
+    eager_value = loglike(x0)
+    jit_value, jit_grad = jax.jit(jax.value_and_grad(loglike))(x0)
+
+    assert channels == [2, 2]  # one per hemisphere, eagerly and under jit
+    np.testing.assert_allclose(jit_value, eager_value, rtol=1e-11)
+    fd = _fourth_order_central_fd(lambda x: float(jax.jit(loglike)(jnp.asarray(x))), np.asarray(x0))
+    assert np.all(np.abs(fd) > 1e-3)
+    np.testing.assert_allclose(jit_grad, fd, rtol=1e-7, atol=1e-8)
+
+
+@pytest.mark.parametrize(
+    ("function", "readout"),
+    [
+        (kalman_gp_loglike, "obs_matrix"),
+        (kalman_gp_associative_loglike, "obs_matrix"),
+        (kalman_gp_marginal, "obs_matrix"),
+        (kalman_gp_marginal, "box_indices"),
+    ],
+)
+def test_array_functions_keep_channel_compression_under_jit(function, readout, monkeypatch) -> None:
+    """A concrete readout stays compressed under ``jax.jit``; a traced ``obs_matrix`` does not."""
+    a_mat = np.array([[-0.3, 0.2], [0.3, -0.2001]])
+    b_rate = np.array([0.7, 0.3])
+    times = np.arange(1.0, 7.0)
+    resid = np.array([0.4, -0.2, 0.1, 0.5, -0.3, 0.2])
+    matrix = np.tile([0.0, 2.0], (times.size, 1))
+    fixed = {"obs_matrix": matrix} if readout == "obs_matrix" else {"box_indices": [1] * 6}
+
+    def loglike(x: jax.Array, **kwargs) -> jax.Array:
+        kernel = tgq.Matern32(sigma=x[0], scale=x[1])
+        out = function(a_mat, b_rate, kernel, resid, 0.5, times, dt=0.5, **kwargs)
+        return out.loglike if function is kalman_gp_marginal else out
+
+    channels = []
+    compress = tt_kalman._compress_obs_channels
+
+    def spy(*args, **kwargs):
+        out = compress(*args, **kwargs)
+        channels.append(out.c_chan.shape[0])
+        return out
+
+    monkeypatch.setattr(tt_kalman, "_compress_obs_channels", spy)
+    x0 = jnp.asarray([0.5, 4.0])
+    jitted = jax.jit(jax.value_and_grad(lambda x: loglike(x, **fixed)))
+    eager_value = loglike(x0, **fixed)
+    jit_value, jit_grad = jitted(x0)
+
+    assert channels == [1, 1]  # identical rows, eagerly and under jit
+    np.testing.assert_allclose(jit_value, eager_value, rtol=1e-11)
+    fd = _fourth_order_central_fd(lambda x: float(jitted(jnp.asarray(x))[0]), np.asarray(x0))
+    assert np.all(np.abs(fd) > 1e-3)
+    np.testing.assert_allclose(jit_grad, fd, rtol=1e-7, atol=1e-8)
+
+    if readout == "box_indices":
+        return
+    channels.clear()
+    scaled = jax.jit(jax.value_and_grad(lambda g: loglike(x0, obs_matrix=g * jnp.asarray(matrix))))
+    value, grad = scaled(1.0)
+    assert channels == [times.size]  # traced values cannot be compared, so no compression
+    np.testing.assert_allclose(value, eager_value, rtol=1e-11)
+    fd_gain = _fourth_order_central_fd(lambda g: float(scaled(g[0])[0]), np.ones(1))
+    assert abs(fd_gain[0]) > 1e-3
+    np.testing.assert_allclose(grad, fd_gain[0], rtol=1e-7, atol=1e-8)
+
+
 # =============================================================================
 # 3. Associative Scan Edge Cases, 55,000-yr Gap, Scale Invariance, & FD4 Grad
 # =============================================================================

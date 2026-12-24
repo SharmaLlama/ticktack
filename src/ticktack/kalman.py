@@ -1011,14 +1011,15 @@ def _compress_obs_channels(
         n_obs, n_boxes, box_indices=box_indices, obs_scale=obs_scale, obs_matrix=obs_matrix
     )
     if obs_matrix is None:
-        c_idx = _concrete(jnp.broadcast_to(jnp.asarray(box_indices, dtype=jnp.int32), (n_obs,)))
+        # NumPy, not jnp: under jax.jit a jnp operation on concrete indices returns a tracer.
+        c_idx = _concrete(box_indices)
         if c_idx is not None:
-            uniq_b, inv_b = np.unique(c_idx, return_inverse=True)
+            uniq_b, inv_b = np.unique(np.broadcast_to(c_idx, (n_obs,)), return_inverse=True)
             c_chan = jax.nn.one_hot(jnp.asarray(uniq_b, dtype=jnp.int32), n_boxes, dtype=jnp.float64)
             c_scales = jnp.broadcast_to(jnp.asarray(obs_scale, dtype=jnp.float64), (n_obs,))
             return _ObsChannels(c_chan, c_scales, inv_b.astype(np.int32), c_obs)
         return _ObsChannels(c_obs, jnp.ones((n_obs,), jnp.float64), None, c_obs)
-    c_np = _concrete(c_obs)
+    c_np = _concrete(obs_matrix)  # not c_obs, a tracer under jax.jit
     if c_np is None:
         return _ObsChannels(c_obs, jnp.ones((n_obs,), jnp.float64), None, c_obs)
     return _dedup_concrete_obs_directions(np.asarray(c_np, dtype=np.float64), c_obs)
@@ -2507,6 +2508,11 @@ def _prepare_dataset_kalman_inputs(
     """Validate and extract autonomous CBM operators, concrete windows, and nuisance spec."""
     if not isinstance(model, _model.RadiocarbonModel) or not isinstance(dataset, _data.Dataset):
         raise TypeError("kalman_gp_dataset requires (model: RadiocarbonModel, dataset: Dataset).")
+    if model.error_model is not None and model.error_model.student_t_dof is not None:
+        raise ValueError(
+            "The Kalman likelihoods do not support Student-t errors, with or without kappa. "
+            "Use marginal_log_likelihood with ErrorModel(kappa=...) instead."
+        )
     has_var_mass = bool(getattr(model.solver, "has_time_varying_masses", False))
     if _solvers._cbm_has_nonautonomous_masses(model.cbm) or has_var_mass:
         raise ValueError("State-space Kalman GP requires an autonomous CarbonBoxModel and solver.")
@@ -2528,8 +2534,8 @@ def _prepare_dataset_kalman_inputs(
     m_rel = model.cbm.relative_reservoir_masses()
     y_ss = model.cbm.steady_state_c14(q_std=model.q_std, alpha_unit=model.alpha_unit)
     y_trop = jnp.sum(y_ss[jnp.asarray(model.cbm.topology.trop_box_indices, dtype=jnp.int32)])
-    box_idx = jnp.array(
-        [model._box_index_for_series(s) for s in dataset.series for _ in range(s.n_obs)], jnp.int32
+    box_idx = np.array(
+        [model._box_index_for_series(s) for s in dataset.series for _ in range(s.n_obs)], np.int32
     )
     obs_scale = 1000.0 / (y_trop * m_rel[box_idx])
     channels = _compress_obs_channels(
@@ -2573,6 +2579,10 @@ def kalman_gp_dataset_loglike(
     ``Σ_∞``. Agrees with [`kalman_gp_dataset`][ticktack.kalman.kalman_gp_dataset]
     and the dense SciPy double-integral MVN oracle to ``rtol=1e-11`` (verified in
     ``test_kalman_intcal_scale.py``).
+
+    Of ``model.error_model`` this reads only ``student_t_dof``, to refuse Student-t
+    errors. It ignores the extra scatter ``tau`` and the offset widths: the errors are
+    the quoted ones and the offset widths are the arguments below.
 
     Parameters
     ----------
@@ -2647,6 +2657,10 @@ def kalman_gp_dataset(
     2. ``model.predict_d14c(dataset, concat=True)`` subtracts all components in
        ``model.production`` deterministically at their current parameter values
        rather than analytically marginalizing ``HarmonicSolar`` or ``LinearTrend``.
+
+    Of ``model.error_model`` this reads only ``student_t_dof``, to refuse Student-t
+    errors. It ignores the extra scatter ``tau`` and the offset widths: the errors are
+    the quoted ones and the offset widths are the arguments below.
 
     Parameters
     ----------

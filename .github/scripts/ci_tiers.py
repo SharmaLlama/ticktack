@@ -78,13 +78,16 @@ def needs_notebooks(changed: list[str]) -> bool:
     return any(p.startswith(NOTEBOOK_TRIGGERS) or p in NOTEBOOK_FILES for p in changed)
 
 
-def _relative_imports(path: Path) -> list[tuple[str, str]]:
-    """``(submodule, name)`` for every ``from .submodule import name`` in ``path``."""
+def _relative_imports(path: Path, level: int = 1) -> list[tuple[str, str]]:
+    """``(submodule, name)`` for every ``from .submodule import name`` in ``path``.
+
+    ``level=2`` gives the ``from ..submodule`` imports of a module inside a subpackage.
+    """
     tree = ast.parse(path.read_text(encoding="utf-8"))
     return [
         (node.module.split(".")[0], alias.asname or alias.name)
         for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module
+        if isinstance(node, ast.ImportFrom) and node.level == level and node.module
         for alias in node.names
     ]
 
@@ -101,6 +104,13 @@ class PackageMap:
             for m in self.modules
             if (package / f"{m}.py").exists()
         }
+        for init in package.glob("*/__init__.py"):
+            self.modules.add(init.parent.name)
+            self.reexports[init.parent.name] = {
+                name: origin
+                for path in init.parent.glob("*.py")
+                for origin, name in _relative_imports(path, level=2)
+            }
         self.public = {name: m for m, name in _relative_imports(package / "__init__.py")}
 
     def origins(self, module: str, name: str) -> set[str]:
@@ -209,7 +219,7 @@ def _tests_for_path(path: str, index: TestIndex) -> set[str] | None:
     name = Path(path).name
     if path in SHARED_PATHS or name == "conftest.py" or path.startswith(".github/"):
         return None
-    module = re.fullmatch(r"src/ticktack/(\w+)\.py", path)
+    module = re.fullmatch(r"src/ticktack/(\w+)(?:/\w+)?\.py", path)
     if module:
         stem = module.group(1)
         hits = {p for p, refs in index.refs.items() if stem in refs}
