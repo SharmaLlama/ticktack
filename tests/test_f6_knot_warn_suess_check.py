@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import pytest
 
 import ticktack.fields as F
-from ticktack import DiffraxSolver, ModaxSolver
+from ticktack import DiffraxSolver, ModaxSolver, TreeRingSeries
 from ticktack.production import SteadyProduction
 from test_core_solvers import make_guttler15_fixed
 
@@ -186,3 +186,16 @@ def test_modax_checks_even_with_backend_fn():
     solver = ModaxSolver("Tsit5", masses_fn=masses_at, backend_fn=lambda *a, **k: 0.0)
     with pytest.raises(ValueError, match="not consistent"):
         _solve(solver, g15)
+
+
+def test_warning_from_inside_the_fields_package_points_at_the_caller():
+    # evidence_grid builds the field from another module of ticktack.fields than the one
+    # that warns; the warning must still name the user's line.
+    g15 = make_guttler15_fixed()
+    years = jnp.arange(1900.0, 1910.0)
+    series = TreeRingSeries(years, jnp.zeros(10), jnp.ones(10), hemisphere="north")
+    with pytest.warns(UserWarning, match="shorter than one year") as rec:
+        F.evidence_grid(
+            g15, series, sigmas=[0.2], lengths_yr=[0.4], field_kind="log_gaussian", n_grid=16
+        )
+    assert {r.filename for r in rec if "shorter than one year" in str(r.message)} == {__file__}

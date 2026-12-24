@@ -35,7 +35,7 @@ Tolerance-change-reason:
 - [ ] **Gate 2 (CI):** `ruff`, complexity & line-budget ratchets, public-surface snapshot, golden and v1.1.0 comparisons, affected tests, fast notebooks, and overlapping-PR trial merge are green (`pr-gate`). Add the `full-ci` label to run the whole suite with the coverage floor before merge.
 - [ ] **Gate 3 (Evidence):** Every claim above has a row in the Evidence Table.
 - [ ] **Gate 4 (Independent Carbon review):** Reviewed by an independent Carbon instance given only the diff and a 5-line intent.
-- [ ] **Gate 5 (Claude review, if applicable):** Required if this PR touches `cbm.py`, `fields.py`, `fisher.py`, `likelihood.py`, `linear.py`, or `solvers.py`, or changes $> 200$ `src/` code lines. Add the `needs-claude-review` label and stop for Ben to start the Claude review.
+- [ ] **Gate 5 (Claude review, if applicable):** Required if this PR touches `cbm.py`, `fields/`, `fisher.py`, `kalman.py`, `likelihood.py`, `linear.py`, or `solvers.py`, or changes $> 200$ `src/` code lines. Add the `needs-claude-review` label and stop for Ben to start the Claude review.
 - [ ] **Gate 6 (Merge):** Ben merges (agents never merge).
 
 ---

@@ -746,8 +746,8 @@ def test_log_gaussian_w_grid_whitening_matches_dense_oracle() -> None:
 
 
 def test_fields_rule10_docstring_hygiene() -> None:
-    fields_path = Path(__file__).resolve().parent.parent / "src" / "ticktack" / "fields.py"
-    text = fields_path.read_text(encoding="utf-8")
+    fields_dir = Path(__file__).resolve().parent.parent / "src" / "ticktack" / "fields"
+    text = "".join(p.read_text(encoding="utf-8") for p in sorted(fields_dir.glob("*.py")))
     assert re.search(r"virgil", text, re.IGNORECASE) is None
     assert "in milliseconds" not in text
     assert "well under ``1 s``" not in text
