@@ -855,7 +855,7 @@ def test_block_averages_match_dense(cbm, masked):
     dataset, model = _short_dataset(), _model(cbm, _errors())
     used = np.ones(dataset.n_obs, dtype=bool)
     # Blocks early, across a long gap with several chunks of time steps, and late.
-    nodes = [0, 7, 30, 3000, 9600, 9840, 9942]
+    nodes = [-24, 7, 30, 3000, 9600, 9840, 10032]  # both ends lie outside the measurements
     start = min(float(np.min(s.quadrature_windows()[0])) for s in dataset.series)
     edges = start + STEP * np.array(nodes)
     setup = tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=edges)
@@ -863,6 +863,7 @@ def test_block_averages_match_dense(cbm, masked):
         used[[1, 4, 5, 9]] = False
         setup = setup.with_used(used)
     got = tt.reconstruct_production(model, _kernel(TWO_TERMS), setup)
+    assert float(got.year[0]) == edges[0] and float(got.year[-1]) == pytest.approx(edges[-1])
 
     n_obs, n_block = dataset.n_obs, len(nodes) - 1
     joint = _gp_covariance(
@@ -907,6 +908,8 @@ def test_blocks_leave_the_rest_alone_and_average_exactly(cbm, dataset):
 
 
 def test_report_edges_are_checked(cbm, dataset):
-    for wrong in ([771.0], [773.0, 772.0], [772.0, 772.01], [-6000.0, 772.0], [772.0, 900.0]):
+    for wrong in ([771.0], [773.0, 772.0]):
         with pytest.raises(ValueError, match="report_edges"):
             tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=wrong)
+    with pytest.raises(ValueError, match="largest step that fits"):
+        tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=[772.0, 772.125])

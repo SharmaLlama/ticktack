@@ -67,23 +67,22 @@ def _box_choices(boxes) -> tuple | None:
 
 
 def _check_edges(dataset: Dataset, step_years: float, edges) -> tuple[float, ...] | None:
-    """``report_edges`` as increasing years that fall on time steps within the record."""
+    """``report_edges`` as increasing years that fall on time steps."""
     if edges is None:
         return None
     known = _concrete(edges)
     if known is None or known.ndim != 1 or known.size < 2 or not np.all(np.diff(known) > 0.0):
         raise ValueError("report_edges must be at least two years, in increasing order.")
     windows = _kalman._dataset_ragged_windows(dataset)
-    first, last = windows.starts_flat.min(), windows.ends_flat.max()
-    steps = (known - first) / step_years
+    steps = (known - windows.starts_flat.min()) / step_years
     if np.any(np.abs(steps - np.round(steps)) > _kalman._AUTO_DT_GRID_RTOL):
-        raise ValueError(
-            f"report_edges must fall on time steps: {first} plus a whole number of "
-            f"{step_years} yr."
+        every = np.concatenate([windows.starts_flat, windows.ends_flat, known])
+        best = _kalman._resolve_auto_step_dt(
+            _kalman._RaggedWindows(every, every, np.ones_like(every), np.array([every.size]))
         )
-    if np.round(steps[0]) < 0 or np.round(steps[-1]) > np.round((last - first) / step_years):
         raise ValueError(
-            f"report_edges must lie within the growing seasons, from {first} to {last}."
+            f"report_edges fall between two steps of {step_years} yr. The largest step "
+            f"that fits the measurements and report_edges is {best} yr."
         )
     return tuple(map(float, known))
 
@@ -125,15 +124,16 @@ class ReconstructionSetup(zdx.Base):
     report_edges : array, optional
         Years that bound consecutive blocks, such as ``[760.0, 780.0, 800.0]``:
         :func:`reconstruct_production` then also returns the average production
-        of each block and their covariance. Each year must fall on a time step
-        within the growing seasons.
+        of each block and their covariance. Each year must fall on a time step.
+        The blocks may reach beyond the measurements, and the reconstruction then
+        covers them too.
 
     Raises
     ------
     ValueError
         If a season starts or ends between two steps (the message names the
         largest step that fits), ``extra_terms`` has the wrong number of rows, or
-        ``report_edges`` are not increasing years on time steps of the record.
+        ``report_edges`` are not increasing years on time steps.
     TypeError
         If ``report_boxes`` is a single string or holds anything but the above.
     """
@@ -241,7 +241,11 @@ def _box_labels(dataset: Dataset) -> list[tuple[str, str]]:
 
 
 def _build_schedule(
-    dataset: Dataset, step_years: float, rows: np.ndarray, dense: bool = False
+    dataset: Dataset,
+    step_years: float,
+    rows: np.ndarray,
+    dense: bool = False,
+    cover: tuple[float, ...] = (),
 ) -> _kalman._CompressedKalmanSchedule:
     """Time steps of the measurements ``rows``, with one readout channel per box label.
 
@@ -273,7 +277,7 @@ def _build_schedule(
         jnp.zeros((len(labels), 1)), zeros, channel, jnp.zeros((rows.size, 1))
     )
     return _kalman._build_compressed_kalman_schedule(
-        windows, channels, zeros, step_years, "production_log_likelihood", dense
+        windows, channels, zeros, step_years, "production_log_likelihood", dense, cover
     )
 
 
@@ -411,9 +415,15 @@ class _Problem(NamedTuple):
     block_ends: tuple[jax.Array, int] | None  # where the blocks of report_edges end
 
 
-def _block_nodes(setup: ReconstructionSetup) -> np.ndarray:
-    """The time step, counted from the first growing season, of each of ``report_edges``."""
+def _first_year(setup: ReconstructionSetup) -> float:
+    """The start of the reconstruction: of the first season, or an earlier report edge."""
     first = _kalman._dataset_ragged_windows(setup.dataset).starts_flat.min()
+    return min((float(first), *(setup.report_edges or ())[:1]))
+
+
+def _block_nodes(setup: ReconstructionSetup) -> np.ndarray:
+    """The time step, counted from the start of the reconstruction, of each report edge."""
+    first = _first_year(setup)
     return np.round((np.asarray(setup.report_edges) - first) / setup.step_years).astype(int)
 
 
@@ -579,7 +589,8 @@ class ProductionReconstruction(zdx.Base):
     """The production history behind a set of tree rings, with its uncertainties.
 
     ``T`` is one more than the number of time steps from the start of the first
-    growing season to the end of the last, and each ``_sd`` is one standard deviation.
+    growing season to the end of the last (further if ``report_edges`` reach
+    beyond them), and each ``_sd`` is one standard deviation.
 
     Attributes
     ----------
@@ -679,9 +690,10 @@ def _smoothing_problem(
     """Every time step and measurement for the smoother, and which measurements it takes in."""
     _check_problem(model, setup, caller)
     every = np.arange(setup.dataset.n_obs)
-    schedule = _build_schedule(setup.dataset, setup.step_years, every, dense=True)
-    schedule = schedule._replace(caller=caller)
     blocks = caller == "reconstruct_production"  # the only result with block averages
+    cover = (setup.report_edges or ()) if blocks else ()
+    schedule = _build_schedule(setup.dataset, setup.step_years, every, dense=True, cover=cover)
+    schedule = schedule._replace(caller=caller)
     problem = _prepare(model, kernel, setup, schedule, jnp.asarray(every), blocks)
     return problem, jnp.zeros((every.size,), dtype=bool).at[setup.rows].set(True)
 
@@ -844,7 +856,7 @@ def reconstruct_production(
     ('level', 'series:series')
     """
     problem, used = _smoothing_problem(model, kernel, setup, "reconstruct_production")
-    dataset, offsets, schedule = setup.dataset, problem.offsets, problem.schedule
+    offsets, schedule = problem.offsets, problem.schedule
 
     cbm = model.cbm
     boxes = _report_boxes(model, setup)
@@ -870,8 +882,7 @@ def reconstruct_production(
         schedule, problem.dynamics, problem.sigma_xi_inf, problem.nuis, used, (rows_h, rows_b),
         blocks=problem.block_ends,
     )
-    first = _kalman._dataset_ragged_windows(dataset).starts_flat.min()
-    year = jnp.asarray(first + setup.step_years * np.arange(schedule.n_steps + 1))
+    year = jnp.asarray(_first_year(setup) + setup.step_years * np.arange(schedule.n_steps + 1))
     known = model.solver.solve_trajectory(
         cbm, model.production, year, q_std=model.q_std, alpha_unit=model.alpha_unit
     )

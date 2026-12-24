@@ -2026,11 +2026,12 @@ def _build_compressed_kalman_schedule(
     win_np: tuple[np.ndarray, np.ndarray, np.ndarray] | _RaggedWindows,
     c_obs: jax.Array | _ObsChannels,
     r_vars: jax.Array, step_dt: float, caller: str = "kalman_gp_loglike", dense: bool = False,
+    cover: tuple[float, ...] = (),
 ) -> _CompressedKalmanSchedule:
     """Map active clusters onto compressed steps, Smith-squaring gaps, and measurement rows.
 
     ``dense=True`` keeps every step from the first window to the last, gaps included,
-    for a smoother that reports each of them.
+    for a smoother that reports each of them; the times in ``cover`` widen that range.
     """
     ragged = win_np if isinstance(win_np, _RaggedWindows) else _dense_to_ragged_windows(*win_np)
     if isinstance(c_obs, _ObsChannels):
@@ -2038,7 +2039,8 @@ def _build_compressed_kalman_schedule(
     else:
         c_arr = jnp.asarray(c_obs, dtype=jnp.float64)
         ch = _compress_obs_channels(c_arr.shape[0], c_arr.shape[1], obs_matrix=c_arr)
-    t0, t_max = float(np.min(ragged.starts_flat)), float(np.max(ragged.ends_flat))
+    t0 = float(np.min([np.min(ragged.starts_flat), *cover]))
+    t_max = float(np.max([np.max(ragged.ends_flat), *cover]))
     n_grid_span = max(round((t_max - t0) / step_dt), 1) + 1
     tracks = _assign_tracks_from_ragged((t0, n_grid_span), ragged, step_dt, ch.obs_chan)
     cl_s, cl_e, cl_off, obs_shifts, n_steps = _cluster_active_windows(tracks)
