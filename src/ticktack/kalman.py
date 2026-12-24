@@ -1397,7 +1397,8 @@ def _van_loan_kalman_step_dynamics(
     if c_ch is None:
         c_int = jnp.eye(n_boxes, d_xi, dtype=jnp.float64)
     else:
-        c_int = jnp.concatenate([c_ch, jnp.zeros((r_ch, d_gp), dtype=jnp.float64)], axis=1)
+        # A readout with ``n_boxes + d_gp`` columns may integrate the GP state too.
+        c_int = jnp.pad(c_ch, ((0, 0), (0, d_xi - c_ch.shape[1])))
     f_aug = jnp.block([[z_rr, c_int], [jnp.zeros((d_xi, r_ch), dtype=jnp.float64), f_joint]])
     phi_g, sig_g = _van_loan_smith_propagators(f_aug, jsl.block_diag(z_rr, q_joint), split)
     phi_aug, sig_aug = phi_g[0], sig_g[0]
@@ -2167,6 +2168,7 @@ class _SmootherResult(NamedTuple):
     node_var: jax.Array
     obs_mean: jax.Array
     obs_var: jax.Array
+    block_cov: jax.Array
 
 
 class _SmootherModel(NamedTuple):
@@ -2218,6 +2220,29 @@ def _smoother_posterior(adj, state, h: jax.Array, b: jax.Array, offsets):
     return value, var + jnp.sum(jnp.square(sens @ root), axis=1)
 
 
+def _smoother_block(adj, blocks, state, mark, model: _SmootherModel):
+    """At a node where block ``mark`` ends, record its covariances with later blocks.
+
+    The average over the block is then the last accumulator track. ``adj`` carries,
+    in the columns after the offsets, one vector per block that already ended
+    further on; a vector's product with an earlier filtered covariance is the
+    posterior covariance of the two. ``blocks`` holds the covariance ``(K, K)``,
+    filled on and above the diagonal, and the offset sensitivities ``(K, p)``.
+    """
+    (lam, cap, lam_x), (cov_blocks, sens_blocks) = adj, blocks
+    _, cov, m_extra = state
+    n_blocks, z = cov_blocks.shape[0], model.comp.n_tracks - 1
+    p = lam_x.shape[1] - n_blocks
+    j, here = jnp.maximum(mark, 0), mark >= 0
+    new = (-cap @ cov[:, z]).at[z].add(1.0)
+    lam_x = lam_x.at[:, p + j].set(jnp.where(here, new, lam_x[:, p + j]))
+    row = cov[z] @ lam_x[:, p:]
+    sens = model.rows_b[-1] - m_extra[z] - cov[z] @ lam_x[:, :p]
+    cov_blocks = cov_blocks.at[j].set(jnp.where(here, row, cov_blocks[j]))
+    sens_blocks = sens_blocks.at[j].set(jnp.where(here, sens, sens_blocks[j]))
+    return (lam, cap, lam_x), (cov_blocks, sens_blocks)
+
+
 def _smoother_node(adj, node, model: _SmootherModel, offsets):
     """Report one node, then carry the backward adjoints past its measurements."""
     mean, cov, m_extra, k_gain, inv_sqrt_s, rows, meas_row = node
@@ -2227,17 +2252,19 @@ def _smoother_node(adj, node, model: _SmootherModel, offsets):
     h_obs = jax.vmap(lambda tr, i: _slot_h_vector(tr, i, comp, z_gp))(track, idx)
     h = jnp.concatenate([model.rows_h, h_obs])
     b = jnp.concatenate([model.rows_b, model.nuis.nuis_u_raw[idx]])
-    out = _smoother_posterior(adj, (mean, cov, m_extra), h, b, offsets)
+    p = offsets[1].shape[0]  # columns after these belong to blocks
+    out = _smoother_posterior((*adj[:2], adj[2][:, :p]), (mean, cov, m_extra), h, b, offsets)
 
     def _fold(carry, slot):
         lam, cap, lam_x = carry
         h_i, k_g, scale, row = slot
         h_std = h_i * scale
+        row_x = jnp.pad(row[1:], (0, lam_x.shape[1] - row.shape[0] + 1))
         cap_1 = cap - jnp.outer(h_i, cap @ k_g)
         cap_new = jnp.outer(h_std, h_std) + cap_1 - jnp.outer(cap_1 @ k_g, h_i)
         innov = row[0] if offsets[0].ndim == 2 else row[0] - row[1:] @ offsets[0]
         lam_new = h_std * innov + lam - h_i * jnp.dot(k_g, lam)
-        lam_x_new = jnp.outer(h_std, row[1:]) + lam_x - jnp.outer(h_i, k_g @ lam_x)
+        lam_x_new = jnp.outer(h_std, row_x) + lam_x - jnp.outer(h_i, k_g @ lam_x)
         used = scale > 0.0
         return (
             jnp.where(used, lam_new, lam),
@@ -2295,9 +2322,11 @@ def _smoother_compact(per_step: jax.Array, take: jax.Array, pad: jax.Array) -> j
     return jnp.concatenate([flat, jnp.broadcast_to(pad, (1, *flat.shape[1:])).astype(flat.dtype)])[take]
 
 
-def _smoother_back_chunk(adj, carry, chunk, model: _SmootherModel, offsets, slot_obs):
+def _smoother_back_chunk(adj, carry, chunk, marks, model: _SmootherModel, offsets, slot_obs):
     """Filter one chunk again from its starting state ``carry``, then smooth it backwards.
 
+    ``adj`` is the pair of adjoints and block records, and ``marks`` numbers the
+    block that ends after each step (-1 for none).
     Returns the adjoints at its start and ``(node_mean, node_var, obs, obs_mean,
     obs_var)``, where ``obs`` numbers the measurements the last two belong to.
     """
@@ -2306,8 +2335,11 @@ def _smoother_back_chunk(adj, carry, chunk, model: _SmootherModel, offsets, slot
         lambda c, s: _smoother_filter_step(c, s, model), carry, _smoother_steps(chunk)
     )
 
-    def _step(adj_next, xs):
-        node, (gap_code, keep_mask, track_rate, track_chan) = xs
+    def _step(carried, xs):
+        node, (gap_code, keep_mask, track_rate, track_chan), mark = xs
+        adj_next, blocks = carried
+        if blocks[0].shape[0]:
+            adj_next, blocks = _smoother_block(adj_next, blocks, node[:3], mark, model)
         adj_node, out = _smoother_node(adj_next, node, model, offsets)
 
         def _pull(a):
@@ -2315,9 +2347,10 @@ def _smoother_back_chunk(adj, carry, chunk, model: _SmootherModel, offsets, slot
             w_ch = track_rate[:, None] * channels
             return _block_adjoint_pullback(a, keep_mask, w_ch, model.dynamics)
 
-        return jax.lax.cond(gap_code == _STEP_PAD, lambda _: adj_next, _pull, adj_node), out
+        adj_prev = jax.lax.cond(gap_code == _STEP_PAD, lambda _: adj_next, _pull, adj_node)
+        return (adj_prev, blocks), out
 
-    xs = ((*kept, chunk.meas_row), _smoother_steps(chunk)[:4])
+    xs = ((*kept, chunk.meas_row), _smoother_steps(chunk)[:4], marks)
     adj, (value, var) = jax.lax.scan(_step, adj, xs, reverse=True)
     n_rows, take = model.rows_h.shape[0], chunk.row_take
     none = slot_obs[-1, :1]  # the last row is all empty
@@ -2329,7 +2362,7 @@ def _smoother_back_chunk(adj, carry, chunk, model: _SmootherModel, offsets, slot
 def _run_compressed_smoother(
     comp: _CompressedKalmanSchedule, dynamics: _KalmanStepDynamics, sigma_xi_inf: jax.Array,
     nuis: _KalmanNuisanceSpec, used: jax.Array, rows_h: jax.Array, rows_b: jax.Array,
-    n_columns: int = 0,
+    n_columns: int = 0, blocks: tuple[jax.Array, int] | None = None,
 ) -> _SmootherResult:
     """Smooth a dense schedule one chunk at a time, so memory does not grow with its length.
 
@@ -2342,6 +2375,11 @@ def _run_compressed_smoother(
     ``v`` instead of offsets, and ``resid_shifted`` is zero. Each gets its own
     posterior mean from the one set of covariances; ``obs_mean`` is then that
     mean minus ``v``, shape ``(n_obs, n_columns)``.
+
+    ``blocks`` is ``(marks, K)``: ``marks``, shaped like ``comp.chunks.gap_code``,
+    numbers which of the ``K`` blocks ends after each step (-1 for none). The last
+    accumulator track must then hold the block average and the last row of
+    ``rows_h`` read it; ``block_cov`` is the posterior covariance of those averages.
     """
     n_obs, p_nuis = used.shape[0], nuis.p_nuis
     slots, slot_obs, node0, chunks = _smoother_slots(comp, used)
@@ -2373,11 +2411,18 @@ def _run_compressed_smoother(
             jnp.zeros((p_nuis, p_off)).at[:p_off].set(offsets[1]),
         )
 
-    zero = (jnp.zeros(n_state), jnp.zeros((n_state, n_state)), jnp.zeros((n_state, p_nuis)))
-    adj, (value, var, obs, obs_value, obs_var) = jax.lax.scan(
-        lambda a, x: _smoother_back_chunk(a, *x, model, offsets, slot_obs),
-        zero, (starts, chunks), reverse=True,
+    marks, n_blocks = (jnp.full(chunks.gap_code.shape, -1), 0) if blocks is None else blocks
+    zero = (
+        (jnp.zeros(n_state), jnp.zeros((n_state, n_state)), jnp.zeros((n_state, p_nuis + n_blocks))),
+        (jnp.zeros((n_blocks, n_blocks)), jnp.zeros((n_blocks, p_off))),
     )
+    (adj, blocks), (value, var, obs, obs_value, obs_var) = jax.lax.scan(
+        lambda a, x: _smoother_back_chunk(a, *x, model, offsets, slot_obs),
+        zero, (starts, chunks, marks), reverse=True,
+    )
+    cov_blocks = jnp.triu(blocks[0]) + jnp.triu(blocks[0], 1).T
+    spread = blocks[1] @ offsets[1][:p_off]
+
     _, (value0, var0) = _smoother_node(adj, (*at0, jnp.int32(node0)), model, offsets)
     n_rows = rows_h.shape[0]
     node_mean, node_var = _assemble_smoother(
@@ -2393,6 +2438,7 @@ def _run_compressed_smoother(
     return _SmootherResult(
         loglike=end[3] - 0.5 * post.quad - post.half_logdet,
         offset_mean=post.mean, offset_cov=post.cov, node_mean=node_mean,
+        block_cov=cov_blocks + spread @ spread.T,
         node_var=jnp.maximum(node_var, 0.0), obs_mean=obs_mean, obs_var=jnp.maximum(obs_var, 0.0),
     )
 
