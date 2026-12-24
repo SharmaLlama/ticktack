@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import scipy.linalg as sla
+import tinygp
 from tinygp.kernels import quasisep
 
 import ticktack as tt
@@ -753,3 +754,86 @@ def test_reconstruction_memory_over_the_holocene(cbm):
         peak = memory.temp_size_in_bytes + memory.argument_size_in_bytes
         print(f"peak {peak / 1e9:.3f} GB")
         assert peak < 2e9
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_background_weights_match_the_dense_inverse(cbm, masked):
+    dataset = _dataset()
+    model = _model(cbm)
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP)
+    used = np.ones(dataset.n_obs, dtype=bool)
+    if masked:
+        used[1::3] = False
+        setup = setup.with_used(used)
+    columns = np.random.default_rng(3).normal(size=(dataset.n_obs, 3))
+    pars = TWO_TERMS
+    got = tt.background_weights(model, _kernel(pars), setup, columns)
+    # C from the dense calculation, then the measurements left out are dropped.
+    x = _design(model, dataset)[0]
+    cov = _gp_covariance(model, dataset, pars)[: dataset.n_obs, : dataset.n_obs]
+    cov = cov + x @ x.T + np.diag(_noise_variance(dataset, model.error_model))
+    inverse = np.linalg.inv(cov[np.ix_(used, used)])
+    weights = np.zeros_like(columns)
+    weights[used] = inverse @ columns[used]
+    diagonal = np.zeros(dataset.n_obs)
+    diagonal[used] = np.diag(inverse)
+    np.testing.assert_allclose(got.weights, weights, rtol=0, atol=1e-8 * np.abs(weights).max(axis=0).min())
+    np.testing.assert_allclose(got.diagonal, diagonal, rtol=1e-8)
+
+
+def test_background_weights_under_jit_and_clear_errors(cbm, dataset):
+    model, kernel = _model(cbm), _kernel(ONE_TERM)
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP)
+    columns = np.eye(dataset.n_obs)[:, :2]
+    plain = tt.background_weights(model, kernel, setup, columns)
+    jitted = jax.jit(tt.background_weights)(model, kernel, setup, columns)
+    np.testing.assert_allclose(jitted.weights, plain.weights, rtol=1e-10, atol=1e-12)
+    # A unit column of C⁻¹ holds its own diagonal element.
+    np.testing.assert_allclose(np.diag(np.asarray(plain.weights)[:2]), plain.diagonal[:2], rtol=1e-8)
+    for wrong in (columns[:, 0], columns[1:], np.full_like(columns, np.nan)):
+        with pytest.raises(ValueError, match="columns"):
+            tt.background_weights(model, kernel, setup, wrong)
+
+
+def test_review_messages_and_numbered_series(cbm, dataset):
+    model, kernel = _model(cbm), _kernel(ONE_TERM)
+    with pytest.raises(TypeError, match=r"\[12\]"):
+        tt.ReconstructionSetup(dataset, step_years=STEP, report_boxes=12)
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP, report_boxes=["Troposphere"])
+    with pytest.raises(ValueError, match=r'\("Troposphere", "north"\)'):
+        tt.reconstruct_production(model, kernel, setup)
+    with pytest.raises(ValueError, match="reconstruct_production requires"):
+        setup = tt.ReconstructionSetup(dataset, step_years=STEP)
+        tt.reconstruct_production(model, tinygp.kernels.ExpSquared(1.0), setup)
+    twice = tt.Dataset(
+        [
+            _series([772.0, 773.0], "north", name, i, seasonal_weights="may-september")
+            for i, name in enumerate(["series", "oak", "series"])
+        ]
+    )
+    setup = tt.ReconstructionSetup(twice, step_years=STEP)
+    names = tt.reconstruct_production(model, kernel, setup).offset_names
+    assert names == ("level", "series:series 1", "series:oak", "series:series 2")
+
+
+def test_old_names_warn(cbm):
+    model, kernel = _model(cbm), _kernel(ONE_TERM)
+    short = tt.Dataset([_series([772.0, 773.0], "north", "a", 1, seasonal_weights="may-september")])
+    with pytest.warns(DeprecationWarning, match="production_log_likelihood"):
+        kalman_gp_dataset_loglike(model, short, kernel, dt=STEP)
+    with pytest.warns(DeprecationWarning, match="reconstruct_production"):
+        tt.kalman.kalman_gp_dataset(model, short, kernel, dt=STEP)
+
+
+def test_background_weights_when_the_signal_dwarfs_the_noise(cbm, dataset):
+    model, pars = _model(cbm), [(30.0, 5.0)]
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP)
+    signal = _gp_covariance(model, dataset, pars)[: dataset.n_obs, : dataset.n_obs]
+    noise = _noise_variance(dataset, model.error_model)
+    assert np.max(np.diag(signal) / noise) > 1e4
+    x = _design(model, dataset)[0]
+    inverse = np.linalg.inv(signal + x @ x.T + np.diag(noise))
+    got = tt.background_weights(model, _kernel(pars), setup, np.eye(dataset.n_obs))
+    scale = np.sqrt(np.outer(np.diag(inverse), np.diag(inverse)))
+    np.testing.assert_allclose(got.weights / scale, inverse / scale, rtol=0, atol=1e-7)
+    np.testing.assert_allclose(got.diagonal, np.diag(inverse), rtol=1e-7)

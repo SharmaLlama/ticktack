@@ -517,6 +517,12 @@ class LinearTrend(ProductionTerm):
       ill-conditioned ``(-A)^{-2}`` subtraction).
     * ``switched_on=True``: causal ramp ``slope * max(t - t_ref, 0)`` starting from
       rest at ``t = t_ref``, integrated exactly via Van Loan ``psi_2`` / ``psi_3``.
+
+    With ``switched_on=False`` the Delta14C does not follow from the production
+    returned by ``delta_q``: the model takes the drift as a slow change on top of
+    steady state. So in :func:`~ticktack.reconstruction.reconstruct_production`,
+    ``production_mean + model_production`` does not reproduce ``d14c_mean`` for
+    such a term. Use ``switched_on=True`` where the two must agree.
     """
 
     slope: jax.Array

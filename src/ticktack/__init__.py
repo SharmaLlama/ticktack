@@ -167,9 +167,11 @@ from .likelihood import (  # noqa: E402
 )
 
 # Production reconstruction
-from .reconstruction import (  # noqa: E402
+from .reconstruction import (
+    BackgroundWeights,
     ProductionReconstruction,
     ReconstructionSetup,
+    background_weights,
     production_log_likelihood,
     reconstruct_production,
 )
@@ -338,6 +340,8 @@ __all__ = [
     "marginal_log_posterior",
     # reconstruction
     "ReconstructionSetup",
+    "BackgroundWeights",
+    "background_weights",
     "production_log_likelihood",
     "ProductionReconstruction",
     "reconstruct_production",

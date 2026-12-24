@@ -38,6 +38,19 @@ model makes of each sample, and the fitted offsets.
 Every growing season must start and end on a time step. April to September fits
 steps of 0.25 yr; May to September needs `1 / 12`.
 
+`background_weights` weighs a pattern of ¹⁴C, such as the step a single event
+would leave, against everything else that moves the measurements. Continuing the
+example above:
+
+```python
+import numpy as np
+
+step = np.where(np.arange(5) >= 3, 10.0, 0.0)[:, None]  # permil, one column
+w = tt.background_weights(model, kernel, setup, step)
+residual = rings.d14c - model.predict_d14c(setup.dataset, concat=True)
+score = w.weights.T @ residual / np.sqrt(np.sum(step * w.weights, axis=0))
+```
+
 ::: ticktack.reconstruction
     options:
       show_root_heading: false

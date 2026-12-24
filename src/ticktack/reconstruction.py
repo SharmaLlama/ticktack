@@ -34,6 +34,8 @@ from .production import GPProduction, SteadyProduction
 from .solvers import _unpack_terms
 
 __all__ = [
+    "BackgroundWeights",
+    "background_weights",
     "ProductionReconstruction",
     "ReconstructionSetup",
     "production_log_likelihood",
@@ -50,6 +52,8 @@ def _box_choices(boxes) -> tuple | None:
         return None
     if isinstance(boxes, str):
         raise TypeError(f"report_boxes must be a list; got the string {boxes!r}.")
+    if not np.iterable(boxes):
+        raise TypeError(f"report_boxes must be a list, such as [{boxes!r}]; got {boxes!r}.")
     chosen = []
     for box in boxes:
         pair = isinstance(box, (tuple, list)) and [type(part) for part in box] == [str, str]
@@ -304,7 +308,13 @@ def _offsets_and_terms(
     )
     # The same rule as hierarchical_offset_design: a width known to be zero has no offsets.
     names = ["level"]
-    blocks = [("series", [one.name for one in dataset.series], widths["lab_prior_sd"])]
+    series = [one.name for one in dataset.series]
+    # Series sharing a name (the default is "series") are numbered in order.
+    series = [
+        f"{n} {series[: i + 1].count(n)}" if series.count(n) > 1 else n
+        for i, n in enumerate(series)
+    ]
+    blocks = [("series", series, widths["lab_prior_sd"])]
     if errors is not None:
         blocks.append(("laboratory", errors.lab_names, errors.lab_sd))
     for kind, members, width in blocks:
@@ -435,8 +445,9 @@ def production_log_likelihood(
         known production (a steady level, a spike).
     kernel : tinygp.kernels.Kernel
         A ``tinygp.kernels.quasisep`` kernel, or a sum of them, for the unknown
-        production in atoms cm^-2 s^-1, with time in years. Keep length scales
-        well above 0.01 yr, below which the result is not a number.
+        production in atoms cm^-2 s^-1, with time in years. Keep length scales at
+        least 0.02 yr for ``Matern32`` and 0.2 yr for ``Matern52``; much shorter
+        ones give a result that is not a number.
     setup : ReconstructionSetup
         The measurements and time step.
 
@@ -481,8 +492,8 @@ def production_log_likelihood(
 class ProductionReconstruction(zdx.Base):
     """The production history behind a set of tree rings, with its uncertainties.
 
-    ``T`` is the number of time steps from the first growing season to the last,
-    and each ``_sd`` is one standard deviation.
+    ``T`` is one more than the number of time steps from the start of the first
+    growing season to the end of the last, and each ``_sd`` is one standard deviation.
 
     Attributes
     ----------
@@ -499,6 +510,8 @@ class ProductionReconstruction(zdx.Base):
         That other production of the model at the same years, shape ``(T,)``.
         ``production_mean + model_production`` is what drives ``d14c_mean``. A
         pulse shorter than a step can fall between the years and not show here.
+        The exception is a ``LinearTrend`` with ``switched_on=False``: its
+        Delta14C does not follow from its production (see ``LinearTrend``).
     d14c_mean, d14c_sd : jax.Array
         Delta14C of the reported reservoirs (permil), baseline included, shape
         ``(T, boxes)``.
@@ -543,8 +556,11 @@ def _report_boxes(model: RadiocarbonModel, setup: ReconstructionSetup) -> np.nda
             else model.cbm.box_index(*b) if isinstance(b, tuple) else int(b)
             for b in chosen
         ]
-    except KeyError as missing:
-        raise ValueError(f"report_boxes: {missing.args[0]}") from None
+    except (KeyError, ValueError) as bad:
+        raise ValueError(
+            f'report_boxes: {bad.args[0]} A box in both hemispheres is given as a pair, '
+            'such as ("Troposphere", "north").'
+        ) from None
     n_boxes = model.cbm.production_vector().shape[0]
     if not boxes or not all(0 <= b < n_boxes for b in boxes):
         raise ValueError(f"report_boxes must be box names or numbers below {n_boxes}; got {chosen}.")
@@ -560,6 +576,121 @@ def _model_rates(model: RadiocarbonModel, year: jax.Array) -> tuple[jax.Array, j
         else:
             other = other + term.delta_q(year, q_std=model.q_std)
     return steady, other
+
+
+def _smoothing_problem(
+    model: RadiocarbonModel, kernel: tgk.Kernel, setup: ReconstructionSetup, caller: str
+) -> tuple[_Problem, jax.Array]:
+    """Every time step and measurement for the smoother, and which measurements it takes in."""
+    _check_problem(model, setup, caller)
+    every = np.arange(setup.dataset.n_obs)
+    schedule = _build_schedule(setup.dataset, setup.step_years, every, dense=True)
+    schedule = schedule._replace(caller=caller)
+    problem = _prepare(model, kernel, setup, schedule, jnp.asarray(every))
+    return problem, jnp.zeros((every.size,), dtype=bool).at[setup.rows].set(True)
+
+
+class BackgroundWeights(zdx.Base):
+    """The inverse covariance of the measurements, applied to some columns.
+
+    Attributes
+    ----------
+    weights : jax.Array
+        ``C⁻¹ × columns`` (permil^-2 times the units of ``columns``), shape
+        ``(n_obs, k)``.
+    diagonal : jax.Array
+        The diagonal of ``C⁻¹`` (permil^-2), shape ``(n_obs,)``.
+    """
+
+    weights: jax.Array
+    diagonal: jax.Array
+
+
+def background_weights(
+    model: RadiocarbonModel, kernel: tgk.Kernel, setup: ReconstructionSetup, columns: ArrayLike
+) -> BackgroundWeights:
+    """Weigh patterns of Delta14C against everything else that moves the measurements.
+
+    ``C`` is the covariance of the measurements (permil^2) from the unknown
+    production drawn from ``kernel``, the common baseline, the series and
+    laboratory offsets, any extra terms and the errors. The function returns
+    ``C⁻¹ × columns`` without ever forming ``C``. To search for an event, give
+    one column per date holding the Delta14C it would add to each sample; the
+    score of data ``d`` (with the model's own prediction taken away) against a
+    column ``h`` is then ``w @ d / sqrt(h @ w)`` with ``w`` the matching weights.
+
+    Measurements left out with ``with_used`` get zero weight and zero diagonal.
+
+    Parameters
+    ----------
+    model : RadiocarbonModel
+        As for :func:`production_log_likelihood`.
+    kernel : tinygp.kernels.Kernel
+        As for :func:`production_log_likelihood`.
+    setup : ReconstructionSetup
+        The measurements and time step. Its measured values are not used.
+    columns : array
+        One row per measurement of ``setup.dataset``, shape ``(n_obs, k)``.
+
+    Returns
+    -------
+    BackgroundWeights
+        The weights and the diagonal of ``C⁻¹``.
+
+    Raises
+    ------
+    ValueError, TypeError
+        As :func:`production_log_likelihood`, or if ``columns`` does not have
+        one row per measurement or is not finite.
+
+    Examples
+    --------
+    >>> import ticktack as tt
+    >>> import numpy as np
+    >>> from tinygp.kernels import quasisep
+    >>> rings = tt.TreeRingSeries(
+    ...     years=[773.0, 774.0, 775.0], d14c=[-15.0, -14.2, -2.9],
+    ...     sigma_d14c=[1.6, 1.5, 1.7], hemisphere="north",
+    ...     seasonal_weights="april-september",
+    ... )
+    >>> setup = tt.ReconstructionSetup(tt.Dataset([rings]), step_years=0.25)
+    >>> model = tt.RadiocarbonModel(tt.load_preset("Brehm21"), tt.SteadyProduction())
+    >>> kernel = quasisep.Matern32(scale=5.0, sigma=0.3)
+    >>> jump = np.array([[0.0], [0.0], [10.0]])
+    >>> w = tt.background_weights(model, kernel, setup, jump)
+    >>> w.weights.shape, w.diagonal.shape
+    ((3, 1), (3,))
+    """
+    problem, used = _smoothing_problem(model, kernel, setup, "background_weights")
+    values = jnp.asarray(columns, dtype=jnp.float64)
+    n_obs = used.shape[0]
+    if values.ndim != 2 or values.shape[0] != n_obs or values.shape[1] == 0:
+        raise ValueError(f"columns must have shape ({n_obs}, k); got {values.shape}.")
+    known = _concrete(values)
+    if known is not None and not np.all(np.isfinite(known)):
+        raise ValueError("columns must all be finite.")
+    nuis, schedule = problem.nuis, problem.schedule
+    k = values.shape[1]
+    nuis = nuis._replace(
+        p_nuis=nuis.p_nuis + k,
+        resid_shifted=jnp.zeros((n_obs,)),
+        nuis_u_raw=jnp.concatenate([nuis.nuis_u_raw, values], axis=1),
+        prior_mean=jnp.zeros((nuis.p_nuis + k,)),
+        prior_root=jnp.eye(nuis.p_nuis + k),
+    )
+    # No reported rows are wanted, only the values at the measurements.
+    width = schedule.n_tracks + problem.sigma_xi_inf.shape[0]
+    result = _kalman._run_compressed_smoother(
+        schedule, problem.dynamics, problem.sigma_xi_inf, nuis, used,
+        jnp.zeros((1, width)), jnp.zeros((1, nuis.p_nuis)), n_columns=k,
+    )
+    # With data v and noise variance D: C⁻¹v = (v − E[signal | v]) / D, and the
+    # diagonal of C⁻¹ is (D − Var[signal | v]) / D².
+    noise = schedule.r_vars
+    return BackgroundWeights(
+        weights=jnp.where(used[:, None], -result.obs_mean / noise[:, None], 0.0),
+        diagonal=jnp.where(used, (noise - result.obs_var) / noise**2, 0.0),
+    )
 
 
 def reconstruct_production(
@@ -583,7 +714,8 @@ def reconstruct_production(
         known production (a steady level, a spike).
     kernel : tinygp.kernels.Kernel
         A ``tinygp.kernels.quasisep`` kernel, or a sum of them, for the unknown
-        production in atoms cm^-2 s^-1, with time in years.
+        production in atoms cm^-2 s^-1, with time in years. The same limits on
+        length scales apply as for :func:`production_log_likelihood`.
     setup : ReconstructionSetup
         The measurements, time step and reservoirs to report.
 
@@ -615,11 +747,8 @@ def reconstruct_production(
     >>> history.offset_names
     ('level', 'series:series')
     """
-    _check_problem(model, setup, "reconstruct_production")
-    dataset, every = setup.dataset, np.arange(setup.dataset.n_obs)
-    schedule = _build_schedule(dataset, setup.step_years, every, dense=True)
-    problem = _prepare(model, kernel, setup, schedule, jnp.asarray(every))
-    offsets, schedule = problem.offsets, problem.schedule
+    problem, used = _smoothing_problem(model, kernel, setup, "reconstruct_production")
+    dataset, offsets, schedule = setup.dataset, problem.offsets, problem.schedule
 
     cbm = model.cbm
     boxes = _report_boxes(model, setup)
@@ -636,7 +765,6 @@ def reconstruct_production(
     level = jnp.concatenate([model.q_std.reshape(1) / 1000.0, ratio]) * setup.level_prior_sd
     rows_b = jnp.zeros((1 + boxes.size, offsets.columns.shape[1])).at[:, 0].set(level)
 
-    used = jnp.zeros((dataset.n_obs,), dtype=bool).at[setup.rows].set(True)
     result = _kalman._run_compressed_smoother(
         schedule, problem.dynamics, problem.sigma_xi_inf, problem.nuis, used, rows_h, rows_b
     )
