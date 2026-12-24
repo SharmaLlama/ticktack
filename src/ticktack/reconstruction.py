@@ -66,23 +66,56 @@ def _box_choices(boxes) -> tuple | None:
     return tuple(chosen)
 
 
+def _length_scales(kernel) -> list[str]:
+    """Each part of a kernel that has a length scale, such as ``"Matern32 5.0 yr"``."""
+    parts = [getattr(kernel, a) for a in ("kernel1", "kernel2", "kernel") if hasattr(kernel, a)]
+    if parts:
+        return [found for part in parts for found in _length_scales(part)]
+    scale = _concrete(getattr(kernel, "scale", None))
+    if scale is None or scale.dtype.kind not in "iuf":
+        return []
+    return [f"{type(kernel).__name__} {scale} yr"]
+
+
+def _check_finite(kernel: tgk.Kernel, caller: str, *results: jax.Array) -> None:
+    """Refuse a result that is not finite. Under ``jax.jit`` it cannot be looked at."""
+    known = [_concrete(result) for result in results]
+    if any(value is not None and not np.all(np.isfinite(value)) for value in known):
+        raise ValueError(
+            f"{caller} gave a result that is not finite. The kernel's length scales are "
+            f"{', '.join(_length_scales(kernel)) or 'unknown'}; very short ones cause this "
+            "(below about 0.13 yr for Matern52 and 0.013 yr for Matern32). Otherwise look "
+            "for non-finite values in the model and error parameters."
+        )
+
+
 def _check_edges(dataset: Dataset, step_years: float, edges) -> tuple[float, ...] | None:
     """``report_edges`` as increasing years that fall on time steps."""
     if edges is None:
         return None
     known = _concrete(edges)
+    if known is not None and (known.dtype.kind not in "iuf" or not np.all(np.isfinite(known))):
+        raise ValueError(f"report_edges must be finite numbers of years; got {edges!r}.")
     if known is None or known.ndim != 1 or known.size < 2 or not np.all(np.diff(known) > 0.0):
         raise ValueError("report_edges must be at least two years, in increasing order.")
     windows = _kalman._dataset_ragged_windows(dataset)
-    steps = (known - windows.starts_flat.min()) / step_years
-    if np.any(np.abs(steps - np.round(steps)) > _kalman._AUTO_DT_GRID_RTOL):
+    first = windows.starts_flat.min()
+    steps = (known - first) / step_years
+    off = np.abs(steps - np.round(steps)) > _kalman._AUTO_DT_GRID_RTOL
+    if np.any(off):
         every = np.concatenate([windows.starts_flat, windows.ends_flat, known])
-        best = _kalman._resolve_auto_step_dt(
-            _kalman._RaggedWindows(every, every, np.ones_like(every), np.array([every.size]))
-        )
+        try:
+            best = _kalman._resolve_auto_step_dt(
+                _kalman._RaggedWindows(every, every, np.ones_like(every), np.array([every.size]))
+            )
+            advice = f" The largest step that fits the measurements and report_edges is {best} yr."
+        except ValueError:
+            advice = ""
+        nearest = round(float(first + step_years * np.round(steps[off][0])), 4)
         raise ValueError(
-            f"report_edges fall between two steps of {step_years} yr. The largest step "
-            f"that fits the measurements and report_edges is {best} yr."
+            f"Each of report_edges must be {first} plus a whole number of steps of "
+            f"{step_years} yr; {known[off][0]} is not (the nearest year that is: {nearest})."
+            + advice
         )
     return tuple(map(float, known))
 
@@ -541,9 +574,9 @@ def production_log_likelihood(
         known production (a steady level, a spike).
     kernel : tinygp.kernels.Kernel
         A ``tinygp.kernels.quasisep`` kernel, or a sum of them, for the unknown
-        production in atoms cm^-2 s^-1, with time in years. Keep length scales at
-        least 0.02 yr for ``Matern32`` and 0.2 yr for ``Matern52``; much shorter
-        ones give a result that is not a number.
+        production in atoms cm^-2 s^-1, with time in years. Below about 0.013 yr
+        for ``Matern32`` and 0.13 yr for ``Matern52`` the calculation breaks
+        down: it raises ``ValueError``, or gives NaN under ``jax.jit``.
     setup : ReconstructionSetup
         The measurements and time step.
 
@@ -560,6 +593,8 @@ def production_log_likelihood(
         averaged over here), if the reservoirs change in time, if ``kernel`` is
         not quasiseparable, or if ``model.production`` holds a ``GPProduction``
         without ``coefficients`` (give its kernel as ``kernel`` instead).
+        Also if the result is not finite, as with a very short length scale;
+        under ``jax.jit`` it is NaN instead.
     TypeError
         If ``setup`` is not a ``ReconstructionSetup``.
 
@@ -580,9 +615,11 @@ def production_log_likelihood(
     """
     _check_problem(model, setup, "production_log_likelihood")
     problem = _prepare(model, kernel, setup, setup.fixed.schedule, setup.rows)
-    return _kalman._run_compressed_kalman_loglike(
+    value = _kalman._run_compressed_kalman_loglike(
         problem.schedule, problem.dynamics, problem.sigma_xi_inf, problem.nuis
     )
+    _check_finite(kernel, "production_log_likelihood", value)
+    return value
 
 
 class ProductionReconstruction(zdx.Base):
@@ -722,10 +759,16 @@ def background_weights(
     ``C`` is the covariance of the measurements (permil^2) from the unknown
     production drawn from ``kernel``, the common baseline, the series and
     laboratory offsets, any extra terms and the errors. The function returns
-    ``C⁻¹ × columns`` without ever forming ``C``. To search for an event, give
-    one column per date holding the Delta14C it would add to each sample; the
-    score of data ``d`` (with the model's own prediction taken away) against a
-    column ``h`` is then ``w @ d / sqrt(h @ w)`` with ``w`` the matching weights.
+    ``C⁻¹ × columns`` without ever forming ``C``.
+
+    To search for an event, give one column ``h`` per trial date: the Delta14C
+    that the event would add to each sample, which is ``model.predict_d14c``
+    with the event minus without it. Let ``d`` be the measured values minus
+    ``model.predict_d14c``, and also minus
+    ``extra_terms.design @ extra_terms.prior_mean`` if the setup has extra
+    terms. With ``w`` the weights of the column, ``w @ d / sqrt(h @ w)`` is the
+    score in standard deviations, and ``w @ d / (h @ w)`` is the best size of the
+    event, in multiples of the one used to make ``h``.
 
     Measurements left out with ``with_used`` get zero weight and zero diagonal.
 
@@ -764,10 +807,16 @@ def background_weights(
     >>> setup = tt.ReconstructionSetup(tt.Dataset([rings]), step_years=0.25)
     >>> model = tt.RadiocarbonModel(tt.load_preset("Brehm21"), tt.SteadyProduction())
     >>> kernel = quasisep.Matern32(scale=5.0, sigma=0.3)
-    >>> jump = np.array([[0.0], [0.0], [10.0]])
-    >>> w = tt.background_weights(model, kernel, setup, jump)
-    >>> w.weights.shape, w.diagonal.shape
-    ((3, 1), (3,))
+    >>> event = tt.ProductionSum(steady=tt.SteadyProduction(), spike=tt.MiyakeSpike(775.0))
+    >>> with_event = tt.RadiocarbonModel(model.cbm, event)
+    >>> quiet = model.predict_d14c(setup.dataset, concat=True)
+    >>> h = with_event.predict_d14c(setup.dataset, concat=True) - quiet
+    >>> w = tt.background_weights(model, kernel, setup, h[:, None]).weights[:, 0]
+    >>> d = setup.dataset.d14c_flat - quiet
+    >>> score = w @ d / np.sqrt(h @ w)  # standard deviations
+    >>> size = w @ d / (h @ w)  # 1.0 would be exactly this spike
+    >>> bool(np.isfinite(score) and np.isfinite(size))
+    True
     """
     problem, used = _smoothing_problem(model, kernel, setup, "background_weights")
     values = jnp.asarray(columns, dtype=jnp.float64)
@@ -795,10 +844,10 @@ def background_weights(
     # With data v and noise variance D: C⁻¹v = (v − E[signal | v]) / D, and the
     # diagonal of C⁻¹ is (D − Var[signal | v]) / D².
     noise = schedule.r_vars
-    return BackgroundWeights(
-        weights=jnp.where(used[:, None], -result.obs_mean / noise[:, None], 0.0),
-        diagonal=jnp.where(used, (noise - result.obs_var) / noise**2, 0.0),
-    )
+    weights = jnp.where(used[:, None], -result.obs_mean / noise[:, None], 0.0)
+    diagonal = jnp.where(used, (noise - result.obs_var) / noise**2, 0.0)
+    _check_finite(kernel, "background_weights", weights, diagonal)
+    return BackgroundWeights(weights=weights, diagonal=diagonal)
 
 
 def reconstruct_production(
@@ -881,6 +930,9 @@ def reconstruct_production(
     result = _kalman._run_compressed_smoother(
         schedule, problem.dynamics, problem.sigma_xi_inf, problem.nuis, used, (rows_h, rows_b),
         blocks=problem.block_ends,
+    )
+    _check_finite(
+        kernel, "reconstruct_production", result.loglike, result.node_mean, result.node_var
     )
     year = jnp.asarray(_first_year(setup) + setup.step_years * np.arange(schedule.n_steps + 1))
     known = model.solver.solve_trajectory(

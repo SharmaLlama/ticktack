@@ -440,10 +440,11 @@ def test_out_of_range_box_indices_fail_under_jit(cbm):
         jax.jit(loglike)(0.3)
 
 
-def test_docstring_example():
+@pytest.mark.parametrize("function", [tt.production_log_likelihood, tt.background_weights])
+def test_docstring_example(function):
     finder = doctest.DocTestFinder()
     runner = doctest.DocTestRunner(optionflags=doctest.ELLIPSIS)
-    for test in finder.find(tt.production_log_likelihood, globs={}):
+    for test in finder.find(function, globs={}):
         runner.run(test)
     assert runner.tries > 0 and runner.failures == 0
 
@@ -913,3 +914,44 @@ def test_report_edges_are_checked(cbm, dataset):
             tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=wrong)
     with pytest.raises(ValueError, match="largest step that fits"):
         tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=[772.0, 772.125])
+    with pytest.raises(ValueError, match=r"775\.14159 is not \(the nearest year that is: 775\.1667\)"):
+        tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=[772.0, 775.14159])
+    for wrong in ([772.0, np.inf], [np.nan, 775.0], ["772", "775"]):
+        with pytest.raises(ValueError, match="finite numbers of years"):
+            tt.ReconstructionSetup(dataset, step_years=STEP, report_edges=wrong)
+
+
+def test_documented_score_allows_for_extra_terms(cbm, dataset):
+    """The recipe in ``background_weights``, with an extra term of non-zero prior mean."""
+    model = _model(cbm, _errors())
+    design = np.linspace(0.0, 1.0, dataset.n_obs)[:, None]
+    extra = tt.LinearMarginal(design, prior_mean=jnp.array([5.0]), prior_sd=jnp.array([2.0]))
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP, extra_terms=extra)
+    h = np.where(np.arange(dataset.n_obs) % 2, 3.0, 1.0)
+    w = np.asarray(tt.background_weights(model, _kernel(TWO_TERMS), setup, h[:, None]).weights[:, 0])
+    quiet = np.asarray(model.predict_d14c(dataset, concat=True))
+    d = np.asarray(dataset.d14c_flat) - quiet - np.asarray(extra.design @ extra.prior_mean)
+
+    x, _, mean = _design(model, dataset, extra)
+    cov = _gp_covariance(model, dataset, TWO_TERMS) + x @ x.T
+    cov += np.diag(_noise_variance(dataset, model.error_model))
+    solved = np.linalg.solve(cov, h)
+    expected = solved @ (np.asarray(dataset.d14c_flat) - mean) / np.sqrt(h @ solved)
+    np.testing.assert_allclose(w @ d / np.sqrt(h @ w), expected, rtol=1e-8)
+
+
+@pytest.mark.parametrize(("family", "scale"), [("Matern52", 0.1), ("Matern32", 0.01)])
+def test_too_short_a_length_scale_is_named(cbm, dataset, family, scale):
+    model, setup = _model(cbm), tt.ReconstructionSetup(dataset, step_years=STEP)
+    kernel = quasisep.Matern32(scale=5.0, sigma=0.3) + getattr(quasisep, family)(
+        scale=scale, sigma=0.3
+    )
+    column = np.ones((dataset.n_obs, 1))
+    for call in (
+        lambda: tt.production_log_likelihood(model, kernel, setup),
+        lambda: tt.reconstruct_production(model, kernel, setup),
+        lambda: tt.background_weights(model, kernel, setup, column),
+    ):
+        with pytest.raises(ValueError, match=f"{family} {scale} yr"):
+            call()
+    assert np.isnan(jax.jit(lambda: tt.production_log_likelihood(model, kernel, setup))())
