@@ -519,7 +519,7 @@ def _build_obs_matrix(
     if idx_raw.ndim == 1 and idx_raw.shape[0] != n_obs:
         raise ValueError(f"box_indices must have length {n_obs}; got shape {idx_raw.shape}.")
     idx = jnp.broadcast_to(idx_raw.astype(jnp.int32), (n_obs,))
-    c_idx = _concrete(idx)
+    c_idx = _concrete(box_indices)  # not idx, a tracer under jax.jit
     if c_idx is not None and onp.any((c_idx < 0) | (c_idx >= n_boxes)):
         raise ValueError(f"box_indices entries must lie in [0, {n_boxes}); got {c_idx}.")
     scale_arr = jnp.asarray(obs_scale, dtype=jnp.float64)

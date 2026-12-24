@@ -161,6 +161,9 @@ from .likelihood import (  # noqa: E402
     marginal_log_posterior,
 )
 
+# Production reconstruction
+from .reconstruction import ReconstructionSetup, production_log_likelihood  # noqa: E402
+
 # MAP fitting
 from .fitting import MAPResult, fit_map  # noqa: E402
 
@@ -319,6 +322,9 @@ __all__ = [
     "linear_posterior",
     "marginal_log_likelihood",
     "marginal_log_posterior",
+    # reconstruction
+    "ReconstructionSetup",
+    "production_log_likelihood",
     # fitting
     "MAPResult",
     "fit_map",

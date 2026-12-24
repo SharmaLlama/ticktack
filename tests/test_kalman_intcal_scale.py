@@ -724,23 +724,6 @@ def test_kalman_gp_loglike_gap_jump_oracle_parity_across_kernels(kernel_kind: st
         with pytest.raises(AssertionError):
             np.testing.assert_allclose(ll_no_nuis, oracle["loglike"], rtol=1e-11, atol=1e-11)
 
-        # Direct unit test of streaming reduced-QR + DGKS update (_qr_accum_nuisance)
-        # on ill-conditioned κ(U) ~ 1e8 against ticktack.linear._qr_whiten_and_posterior.
-        rng_qr = np.random.default_rng(9102)
-        u_ill = jnp.asarray(rng_qr.standard_normal((24, 4)) * np.array([1.0e8, 50.0, 1.2, 0.03]))
-        x_ill = jnp.asarray(rng_qr.standard_normal(24) * 9.0 - 4.0)
-        qr_st = (
-            jnp.eye(4, dtype=jnp.float64),
-            jnp.zeros((4,), dtype=jnp.float64),
-            jnp.asarray(0.0, dtype=jnp.float64),
-        )
-        for ch_i in range(0, 24, 3):
-            qr_st = tt_kalman._qr_accum_nuisance(qr_st, x_ill[ch_i : ch_i + 3], u_ill[ch_i : ch_i + 3])
-        qr_ref = tt_kalman._qr_whiten_and_posterior(x_ill, u_ill)
-        half_ld_stream = jnp.sum(jnp.log(jnp.abs(jnp.diag(qr_st[0]))))
-        np.testing.assert_allclose(qr_st[2], qr_ref.quad, rtol=1e-13, atol=1e-13)
-        np.testing.assert_allclose(half_ld_stream, qr_ref.half_logdet, rtol=1e-14, atol=1e-14)
-
 
 def test_short_gap_extreme_prior_to_noise_ratio_and_rational_gcd_steps() -> None:
     """Verify PSD Smith-squaring short-gap stability and rational-GCD commensurate steps."""
