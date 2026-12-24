@@ -63,6 +63,7 @@ dev = [
     "ruff",
     "nbclient",
     "ipykernel",
+    "mpmath",
 ]
 cuda = [
     "modax-solvers",
