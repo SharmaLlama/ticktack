@@ -562,6 +562,80 @@ def _resolve_psi_prior_prec(
     return 0.5 * (prec + prec.T)
 
 
+def _span_basis(a: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """SVD of ``a`` keeping only its independent directions (dropped ones are zeroed).
+
+    Returns ``(q, inv_s, vt)``: an orthonormal basis of the span of ``a``, and what
+    completes its pseudo-inverse ``vt.T @ diag(inv_s) @ q.T``.
+    """
+    u, s, vt = jnp.linalg.svd(a, full_matrices=False)
+    keep = s > 1e-13 * jnp.maximum(jnp.max(s), 1.0)
+    inv_s = jnp.where(keep, 1.0 / jnp.where(keep, s, 1.0), 0.0)
+    return u * keep, inv_s, vt
+
+
+def _remove_span(q: jax.Array, b: jax.Array) -> jax.Array:
+    """``b`` minus its projection on ``q``, applied twice to limit rounding."""
+    b = b - q @ (q.T @ b)
+    return b - q @ (q.T @ b)
+
+
+# The derivative rules below are those of Golub & Pereyra (1973) for constant rank.
+# Differentiating the SVD itself gives NaN when two singular values are equal (for
+# example both zero), so the rules only ever differentiate each other.
+@jax.custom_jvp
+def _pinv(a: jax.Array) -> jax.Array:
+    """Pseudo-inverse of ``a``, which may have zero or repeated columns."""
+    q, inv_s, vt = _span_basis(a)
+    return (vt.T * inv_s) @ q.T
+
+
+@_pinv.defjvp
+def _pinv_jvp(primals, tangents):
+    (a,), (da,) = primals, tangents
+    p = _pinv(a)
+    tangent = (
+        -p @ (da @ p)
+        + p @ (p.T @ (da.T - (da.T @ a) @ p))
+        + (da.T - p @ (a @ da.T)) @ (p.T @ p)
+    )
+    return p, tangent
+
+
+@jax.custom_jvp
+def _project_off(a: jax.Array, b: jax.Array) -> jax.Array:
+    """The part of ``b`` that no combination of the columns of ``a`` can explain.
+
+    ``a`` may contain columns that are zero or repeat one another. An unpivoted
+    QR gets these wrong, because it gives each such column an arbitrary direction
+    which later columns then lean on.
+    """
+    return _remove_span(_span_basis(a)[0], b)
+
+
+@_project_off.defjvp
+def _project_off_jvp(primals, tangents):
+    (a, b), (da, db) = primals, tangents
+    p = _pinv(a)
+
+    def off(v: jax.Array) -> jax.Array:
+        v = v - a @ (p @ v)
+        return v - a @ (p @ v)
+
+    perp = off(b)
+    return perp, off(db - da @ (p @ b)) - p.T @ (da.T @ perp)
+
+
+def _unit_columns(a: jax.Array) -> jax.Array:
+    """``a`` with each column scaled to unit length, which leaves its span unchanged.
+
+    This stops one very large column (such as a tightly constrained nuisance) from
+    making the others look negligible. Columns that are zero are left alone.
+    """
+    square = jax.lax.stop_gradient(jnp.sum(a**2, axis=0))
+    return a / jnp.sqrt(jnp.where(square > 1e-26, square, 1.0))
+
+
 def cbm_fisher_spectrum(
     forward_fn: Callable[..., Any],
     theta_cbm: Any,
@@ -597,7 +671,8 @@ def cbm_fisher_spectrum(
         1D Gaussian standard deviations ``sigma`` or 2D precision matrix ``Σ_d⁻¹``.
     psi_nuisance : pytree or 1D array, optional
         Nuisance production and baseline-offset parameters ``ψ`` to marginalize
-        via stabilized QR Schur complement.
+        via a Schur complement. Nuisances with no effect, or repeating
+        one another, are allowed.
     prior_cbm_cov, prior_cbm_prec, prior_cbm_root, prior_cbm_sd : array-like, optional
         Gaussian prior specification on ``θ_CBM`` (specify at most one; defaults
         to standard normal ``I`` on active coordinates). Infinite variances or
@@ -692,7 +767,7 @@ def cbm_fisher_spectrum(
     active_idx = jnp.asarray(onp.flatnonzero(c_mask), dtype=jnp.int32)
     p_act = active_idx.shape[0]
 
-    # Stabilized QR Schur-complement marginalization over nuisance ψ:
+    # Schur-complement marginalization over nuisance ψ by orthogonal projection:
     # Project A_θ = [W_θ; 0] orthogonally off col(A_ψ), A_ψ = [W_ψ; L_{Π_ψ}ᵀ],
     # so J_{θ,⊥}ᵀ J_{θ,⊥} = F_θθ - F_θψ (F_ψψ + Π_ψ)⁻¹ F_ψθ without normal-equation
     # condition-number squaring or cancellation.
@@ -710,14 +785,7 @@ def cbm_fisher_spectrum(
         a_theta_full = jnp.concatenate(
             [w_theta, jnp.zeros((p_psi, p_full), dtype=jnp.float64)], axis=0
         )
-        q_psi, r_psi = jnp.linalg.qr(a_psi, mode="reduced")
-        r_diag = jnp.abs(jnp.diag(r_psi))
-        r_scale = jnp.maximum(jnp.max(r_diag), 1.0)
-        col_ok = (r_diag > 1e-13 * r_scale).astype(jnp.float64)
-        q_psi = q_psi * col_ok[None, :]
-        # Two-pass DGKS orthogonal projection guarantees ||Q_ψᵀ J_⊥|| < eps_mach:
-        j_full_perp = a_theta_full - q_psi @ (q_psi.T @ a_theta_full)
-        j_full_perp = j_full_perp - q_psi @ (q_psi.T @ j_full_perp)
+        j_full_perp = _project_off(_unit_columns(a_psi), a_theta_full)
     else:
         j_full_perp = w_theta
 
@@ -1419,13 +1487,25 @@ def _resolve_gp_fisher_model_and_cfg(
                 )
     if cfg.offset_mode not in ("hierarchical", "per_series", "shared", "none"):
         raise ValueError(f"Unsupported offset_mode {cfg.offset_mode!r}.")
+    needs = None
+    if isinstance(gp_or_field, GPProduction) and not cfg.marginalize_gp:
+        needs = "marginalize_gp"
+    elif isinstance(gp_or_field, (SpectralKernel, GaussianField)) and not cfg.marginalize_field:
+        needs = "marginalize_field"
+    if needs:
+        raise ValueError(
+            f"gp_or_field is always integrated out; set {needs}=True in "
+            "marginal_config, or pass gp_or_field=None."
+        )
     cfg_cov = LinearMarginalConfig(
         offset_mode=cfg.offset_mode,
         global_prior_mean=cfg.global_prior_mean,
         global_prior_sd=eff_g_sd,
         lab_prior_sd=cfg.lab_prior_sd,
-        marginalize_solar=False,
-        marginalize_trend=False,
+        solar_prior_sd=cfg.solar_prior_sd,
+        trend_prior_sd=cfg.trend_prior_sd,
+        marginalize_solar=cfg.marginalize_solar,
+        marginalize_trend=cfg.marginalize_trend,
         marginalize_gp=isinstance(gp_or_field, GPProduction),
         marginalize_field=isinstance(gp_or_field, (SpectralKernel, GaussianField)),
         n_gp_modes=cfg.n_gp_modes,
@@ -1435,6 +1515,59 @@ def _resolve_gp_fisher_model_and_cfg(
         dct_operator=cfg.dct_operator,
     )
     return stoch_prod, cfg_cov
+
+
+def _split_marginalized_terms(
+    spike: ProductionTerm | None,
+    cfg: LinearMarginalConfig,
+    spike_prior_precision: ArrayLike | None,
+) -> tuple[list[ProductionTerm], ProductionTerm | None, jax.Array | None]:
+    """Split ``spike`` into solar/trend terms to integrate out and the fitted rest.
+
+    Returns ``(linear_terms, fitted, prior_precision)``. ``linear_terms`` join the
+    data covariance with the widths in ``cfg``; ``fitted`` is profiled out with
+    ``prior_precision`` (both ``None`` when nothing is left to fit).
+    """
+    from .likelihood import _partition_terms_for_cfg
+    from .production import MiyakeSpike, ProductionSum, ProductionTerm
+
+    if spike is not None and not isinstance(spike, ProductionTerm):
+        raise TypeError(
+            f"spike must be a MiyakeSpike / ProductionTerm or None; got {type(spike).__name__}."
+        )
+    linear: list[ProductionTerm] = []
+    fitted = spike
+    if spike is not None:
+        _, solar, trend, _, _ = _partition_terms_for_cfg(spike, cfg)
+        if any(term.fit_periods for term in solar):
+            raise ValueError(
+                "A HarmonicSolar with fitted periods cannot be integrated out; build it "
+                "with fit_periods=False, or set marginalize_solar=False in marginal_config."
+            )
+        linear = [*solar, *trend]
+    if linear:
+        parts = spike.parts if isinstance(spike, ProductionSum) else [spike]
+        fitted = None
+        for term in parts:
+            if all(term is not used for used in linear):
+                fitted = term if fitted is None else fitted + term
+    if fitted is None:
+        if spike_prior_precision is not None:
+            raise ValueError(
+                "spike_prior_precision was given but no spike parameter is left to fit "
+                "(solar and trend widths come from marginal_config); remove it."
+            )
+        return linear, None, None
+    if not isinstance(fitted, MiyakeSpike):
+        warnings.warn(
+            f"spike is {type(fitted).__name__} rather than MiyakeSpike; projecting all "
+            "floating-point leaves of spike as nuisance parameters.",
+            UserWarning,
+            stacklevel=3,
+        )
+    flat, _ = _partition_inexact(fitted)
+    precision = _resolve_spike_prior_precision(int(flat.shape[0]), spike_prior_precision)
+    return linear, fitted, precision
 
 
 def _compute_reml_factors(
@@ -1459,9 +1592,8 @@ def _compute_reml_factors(
     if inf_idx.size > 0:
         v_uninf = jsl.solve_triangular(chol_eff, x_0[:, inf_idx], lower=True)
         u_u, s_u, _ = jnp.linalg.svd(v_uninf, full_matrices=False)
-        s_np = onp.asarray(s_u, dtype=onp.float64)
-        tol_u = 1e-12 * max(float(onp.max(s_np)) if s_np.size else 0.0, 1.0)
-        q_uninf = u_u[:, jnp.asarray(onp.flatnonzero(s_np > tol_u), dtype=jnp.int32)]
+        # Zero, rather than drop, dependent columns so that this works under jax.jit.
+        q_uninf = u_u * (s_u > 1e-12 * jnp.maximum(jnp.max(s_u, initial=0.0), 1.0))
     else:
         q_uninf = jnp.zeros((ds.n_obs, 0), dtype=jnp.float64)
     return h_cov_0, chol_eff, q_uninf
@@ -1489,7 +1621,10 @@ def _build_reml_whitening_and_sb(
         )
         return _build_marginal_design(mod_v, ds, cfg_cov)
 
-    x_0, pm_0, ps_0 = _design_for(cbm)
+    # Column widths and means are set by the configuration, not by the CBM, so
+    # keep them concrete (usable as indices) under jax.jit.
+    with jax.ensure_compile_time_eval():
+        x_0, pm_0, ps_0 = _design_for(cbm)
     ps_np = onp.asarray(ps_0, dtype=onp.float64)
     pm_np = onp.asarray(pm_0, dtype=onp.float64)
     fin_idx = jnp.asarray(
@@ -1569,7 +1704,11 @@ def cbm_gp_fisher_spectrum(
 ) -> FisherSpectrumResult:
     r"""Compute the GP- and offset-marginalized CBM Fisher eigenspectrum.
 
-    Evaluates the exact expected Fisher information matrix of the Gaussian
+    In plain words: how much could this data set tell us about the box model's
+    exchange rates, when the event, the production background and the
+    measurement offsets are all unknown too?
+
+    Evaluates the expected Fisher information matrix of the Gaussian
     marginalized likelihood :func:`~ticktack.likelihood.marginal_log_likelihood`
     with mean :math:`\mu(\theta, \psi)` (including any finite-prior global offset
     prior mean ``cfg.global_prior_mean * r_ss_ratio(cbm)``) and parameter-dependent
@@ -1600,11 +1739,29 @@ def cbm_gp_fisher_spectrum(
     of ``L_eff^{-1} H_cov(cbm0)`` without squaring condition numbers or forming
     ``O(N^2)`` tensors, then nonlinear :class:`~ticktack.production.MiyakeSpike` tangents
     (and any uninformative infinite-variance offset columns) are projected out via the
-    stabilized QR Schur complement inside :func:`cbm_fisher_spectrum`. Setting
+    Schur complement inside :func:`cbm_fisher_spectrum`. Setting
     ``include_covariance_fisher=False`` selects the mean-only Gauss--Newton
     approximation with ``Sigma_eff`` frozen at the reference ``cbm``. The returned
     :class:`FisherSpectrumResult` can be passed directly to
     :meth:`~ticktack.cbm.SubspaceCBM.from_fisher`.
+
+    The covariance part counts every way the box model enters the scatter: through
+    the background, and also through the offset columns and any solar or trend
+    columns that are integrated out.
+
+    **Known limit.** ``jax.grad`` of the result with respect to ``cbm`` is ``nan``
+    for a kernel background with ``include_covariance_fisher=True``: the
+    background's columns are not all independent, and the derivative of their QR
+    factorisation does not exist. Use finite differences there; the mean-only
+    gradient is not affected.
+
+    **Mean and covariance information.** A second call with
+    ``include_covariance_fisher=False`` gives the information from the shape of the
+    predicted curve alone (mainly the response to the event). The default call's
+    ``marginal_fisher`` minus that one is the information from how the box model
+    damps and delays the background scatter. The two matrices add because the
+    fitted event parameters change only the predicted curve. Summaries of them
+    (``eigenvalues``, ``d_eff``, ``info_bits``) do **not** add.
 
     Parameters
     ----------
@@ -1616,13 +1773,22 @@ def cbm_gp_fisher_spectrum(
         Stochastic cosmic-ray production background specification. Accepts a
         :class:`~ticktack.fields.SpectralKernel`, :class:`~ticktack.fields.GaussianField`,
         :class:`~ticktack.production.GPProduction`, or ``None`` (white noise + offsets only).
-    spike : MiyakeSpike, optional
+    spike : MiyakeSpike or ProductionTerm, optional
         Parametric event pulse whose active parameters ``(t_start, duration, fluence)``
         (and ``skewness`` for skew-Gaussian profiles) are projected out via the Schur
-        complement alongside ``SteadyProduction() + spike``.
+        complement alongside ``SteadyProduction() + spike``. It may be a sum that also
+        holds :class:`~ticktack.production.HarmonicSolar` and
+        :class:`~ticktack.production.LinearTrend` terms. While
+        ``marginalize_solar`` / ``marginalize_trend`` are ``True`` (default), their
+        amplitudes are integrated out with zero-mean Gaussian priors of width
+        ``solar_prior_sd`` / ``trend_prior_sd``, as in
+        :func:`~ticktack.likelihood.marginal_log_likelihood`; the amplitudes stored
+        in the term are then not used. With the switch off, they are fitted like the
+        event parameters, about their stored values.
     spike_prior_precision : ArrayLike, optional
-        Optional Gaussian prior precision on the active spike parameters (scalar, 1D,
-        or 2D matrix); defaults to zero precision (uninformative).
+        Optional Gaussian prior precision on the fitted parameters of ``spike`` (scalar,
+        1D, or 2D matrix), not counting solar or trend terms that are integrated out;
+        defaults to zero precision (uninformative).
     marginal_config : LinearMarginalConfig, optional
         Linear marginalization configuration; defaults to ``LinearMarginalConfig()``
         (``offset_mode="hierarchical"`` with ``global_prior_sd=200.0`` and
@@ -1659,7 +1825,6 @@ def cbm_gp_fisher_spectrum(
     """
     from .data import Dataset, TreeRingSeries
     from .likelihood import LinearMarginalConfig
-    from .production import MiyakeSpike, ProductionTerm
 
     if prior_sd is None:
         raise ValueError(
@@ -1683,42 +1848,22 @@ def cbm_gp_fisher_spectrum(
             f"got {type(cfg).__name__}."
         )
 
-    if spike is not None and not isinstance(spike, ProductionTerm):
-        raise TypeError(
-            f"spike must be a MiyakeSpike / ProductionTerm or None; got {type(spike).__name__}."
-        )
-    if spike is not None and not isinstance(spike, MiyakeSpike):
-        warnings.warn(
-            f"spike is {type(spike).__name__} rather than MiyakeSpike; projecting all "
-            "floating-point leaves of spike as nuisance parameters.",
-            UserWarning,
-            stacklevel=2,
-        )
-
     q_std_f = float(q_std)
     alpha_unit_f = float(alpha_unit)
     stoch_prod, cfg_cov = _resolve_gp_fisher_model_and_cfg(
         ds, gp_or_field, cfg, per_series_prior_sd, n_grid, pad_years, q_std_f
     )
+    linear_terms, fitted, prior_psi_prec = _split_marginalized_terms(
+        spike, cfg, spike_prior_precision
+    )
+    for term in linear_terms:
+        stoch_prod = stoch_prod + term
     eval_whitened = _build_reml_whitening_and_sb(
         cbm, ds, stoch_prod, cfg_cov, q_std_f, alpha_unit_f, include_covariance_fisher
     )
 
-    if spike is not None:
-        flat_sp, _ = _partition_inexact(spike)
-        prior_psi_prec: jax.Array | None = _resolve_spike_prior_precision(
-            int(flat_sp.shape[0]), spike_prior_precision
-        )
-        psi_nuisance: ProductionTerm | None = spike
-
-        def _fwd(cbm_v: CarbonBoxModel, sp_v: ProductionTerm) -> jax.Array:
-            return eval_whitened(cbm_v, sp_v)
-    else:
-        prior_psi_prec = None
-        psi_nuisance = None
-
-        def _fwd(cbm_v: CarbonBoxModel) -> jax.Array:
-            return eval_whitened(cbm_v, None)
+    def _fwd(cbm_v: CarbonBoxModel, sp_v: ProductionTerm | None = None) -> jax.Array:
+        return eval_whitened(cbm_v, sp_v)
 
     eff_mass_fn = (
         mass_fn
@@ -1734,7 +1879,7 @@ def cbm_gp_fisher_spectrum(
         _fwd,
         cbm,
         1.0,
-        psi_nuisance=psi_nuisance,
+        psi_nuisance=fitted,
         prior_cbm_sd=prior_sd,
         prior_psi_prec=prior_psi_prec,
         mass_fn=eff_mass_fn,
