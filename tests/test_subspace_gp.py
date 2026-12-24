@@ -85,10 +85,8 @@ def synthetic_m3_bundle() -> dict:
         kp_true,
         spike=spike_true,
         marginal_config=tt.LinearMarginalConfig(offset_mode="per_series"),
-        per_series_prior_sd=None,
-        prior_sd=0.35,
-        n_grid=n_grid,
-        pad_years=15.0,
+        prior=tt.FisherPrior(per_series_sd=None, cbm_sd=0.35),
+        settings=tt.FisherSettings(n_grid=n_grid, pad_years=15.0),
     )
     spec_gp_nh_per = tt.cbm_gp_fisher_spectrum(
         cbm0,
@@ -96,10 +94,8 @@ def synthetic_m3_bundle() -> dict:
         kp_true,
         spike=spike_true,
         marginal_config=tt.LinearMarginalConfig(offset_mode="per_series"),
-        per_series_prior_sd=None,
-        prior_sd=0.35,
-        n_grid=n_grid,
-        pad_years=15.0,
+        prior=tt.FisherPrior(per_series_sd=None, cbm_sd=0.35),
+        settings=tt.FisherSettings(n_grid=n_grid, pad_years=15.0),
     )
 
     # Inject m=3 SubspaceCBM truth + stationary GP + MiyakeSpike + hierarchical offsets
@@ -247,7 +243,7 @@ def test_cbm_gp_fisher_matches_marginal_loglike_hessian(synthetic_m3_bundle: dic
             gf_zero,
             spike=None,
             marginal_config=cfg,
-            prior_sd=0.35,
+            prior=tt.FisherPrior(cbm_sd=0.35),
         )
         mod0 = tt.RadiocarbonModel(cbm0, tt.SteadyProduction() + gf_zero)
         mu0, cov0 = _gaussian_moments(mod0, cfg)
@@ -313,7 +309,7 @@ def test_cbm_gp_fisher_matches_marginal_loglike_hessian(synthetic_m3_bundle: dic
         gf_zero,
         spike=spike_true,
         marginal_config=cfg_sp,
-        prior_sd=0.35,
+        prior=tt.FisherPrior(cbm_sd=0.35),
     )
     mod0_sp = tt.RadiocarbonModel(cbm0, tt.SteadyProduction() + spike_true + gf_zero)
     mu0_sp, cov0_sp = _gaussian_moments(mod0_sp, cfg_sp)
@@ -365,9 +361,8 @@ def test_cbm_gp_fisher_matches_marginal_loglike_hessian(synthetic_m3_bundle: dic
         gf_zero,
         spike=None,
         marginal_config=tt.LinearMarginalConfig(offset_mode="per_series"),
-        per_series_prior_sd=None,
-        prior_sd=0.35,
-        include_covariance_fisher=True,
+        prior=tt.FisherPrior(per_series_sd=None, cbm_sd=0.35),
+        settings=tt.FisherSettings(include_covariance_fisher=True),
     )
     spec_1h_mean = tt.cbm_gp_fisher_spectrum(
         cbm0,
@@ -375,9 +370,8 @@ def test_cbm_gp_fisher_matches_marginal_loglike_hessian(synthetic_m3_bundle: dic
         gf_zero,
         spike=None,
         marginal_config=tt.LinearMarginalConfig(offset_mode="per_series"),
-        per_series_prior_sd=None,
-        prior_sd=0.35,
-        include_covariance_fisher=False,
+        prior=tt.FisherPrior(per_series_sd=None, cbm_sd=0.35),
+        settings=tt.FisherSettings(include_covariance_fisher=False),
     )
     assert float(spec_1h_sb.d_eff) > 0.05
     assert float(spec_1h_mean.d_eff) == pytest.approx(0.0, abs=1e-12)
@@ -400,20 +394,16 @@ def test_cbm_gp_fisher_nh_collapse_vs_nhsh_rescue_and_inputs(synthetic_m3_bundle
         kp_true,
         spike=spike_true,
         marginal_config=tt.LinearMarginalConfig(offset_mode="per_series"),
-        per_series_prior_sd=None,
-        prior_sd=0.35,
-        n_grid=n_grid,
-        pad_years=15.0,
-        include_covariance_fisher=False,
+        prior=tt.FisherPrior(per_series_sd=None, cbm_sd=0.35),
+        settings=tt.FisherSettings(n_grid=n_grid, pad_years=15.0, include_covariance_fisher=False),
     )
     spec_nhsh_hier = tt.cbm_gp_fisher_spectrum(
         cbm0,
         ds_tmpl,
         kp_true,
         spike=spike_true,
-        prior_sd=0.35,
-        n_grid=n_grid,
-        pad_years=15.0,
+        prior=tt.FisherPrior(cbm_sd=0.35),
+        settings=tt.FisherSettings(n_grid=n_grid, pad_years=15.0),
     )
 
     assert isinstance(spec_nh, tt.FisherSpectrumResult)
@@ -437,7 +427,7 @@ def test_cbm_gp_fisher_nh_collapse_vs_nhsh_rescue_and_inputs(synthetic_m3_bundle
         ds_tmpl,
         gp_prod,
         spike=spike_true,
-        prior_sd=0.35,
+        prior=tt.FisherPrior(cbm_sd=0.35),
     )
     assert isinstance(spec_gp_prod, tt.FisherSpectrumResult)
     assert bool(jnp.all(jnp.isfinite(spec_gp_prod.eigenvalues)))
@@ -1237,10 +1227,21 @@ def test_item2_prehistory_covariance_in_fisher_and_optimize_cbm() -> None:
     np.testing.assert_allclose(float(tt.marginal_log_likelihood(mod0, ds, cfg)), ll_dense, rtol=1e-12)
 
     # Check both GaussianField and SpectralKernel inputs match full p_free x p_free dense SB Fisher
-    spec_gf = tt.cbm_gp_fisher_spectrum(cbm_bal, ds, gf, marginal_config=cfg, prior_sd=0.35)
+    spec_gf = tt.cbm_gp_fisher_spectrum(
+        cbm_bal,
+        ds,
+        gf,
+        marginal_config=cfg,
+        prior=tt.FisherPrior(cbm_sd=0.35),
+    )
     pad_yr = float(ds.time_span[0] - gf.t_start)
     spec_kern = tt.cbm_gp_fisher_spectrum(
-        cbm_bal, ds, gf.effective_kernel, marginal_config=cfg, prior_sd=0.35, n_grid=gf.n_grid, pad_years=pad_yr
+        cbm_bal,
+        ds,
+        gf.effective_kernel,
+        marginal_config=cfg,
+        prior=tt.FisherPrior(cbm_sd=0.35),
+        settings=tt.FisherSettings(n_grid=gf.n_grid, pad_years=pad_yr),
     )
     f_got_gf = np.asarray(spec_gf.marginal_fisher[:p_free, :p_free], dtype=np.float64)
     f_got_kern = np.asarray(spec_kern.marginal_fisher[:p_free, :p_free], dtype=np.float64)
@@ -1398,16 +1399,32 @@ def test_item3_uninformative_offset_reml_projected_precision() -> None:
             offset_mode="per_series", include_field_initial_cov=inc_init
         )
         sp_none = tt.cbm_gp_fisher_spectrum(
-            cbm_bal, ds, gf, marginal_config=cfg_ps, per_series_prior_sd=None, prior_sd=0.35
+            cbm_bal,
+            ds,
+            gf,
+            marginal_config=cfg_ps,
+            prior=tt.FisherPrior(per_series_sd=None, cbm_sd=0.35),
         )
         sp_1e4 = tt.cbm_gp_fisher_spectrum(
-            cbm_bal, ds, gf, marginal_config=cfg_ps, per_series_prior_sd=1e4, prior_sd=0.35
+            cbm_bal,
+            ds,
+            gf,
+            marginal_config=cfg_ps,
+            prior=tt.FisherPrior(per_series_sd=1e4, cbm_sd=0.35),
         )
         sp_1e5 = tt.cbm_gp_fisher_spectrum(
-            cbm_bal, ds, gf, marginal_config=cfg_ps, per_series_prior_sd=1e5, prior_sd=0.35
+            cbm_bal,
+            ds,
+            gf,
+            marginal_config=cfg_ps,
+            prior=tt.FisherPrior(per_series_sd=1e5, cbm_sd=0.35),
         )
         sp_1e6 = tt.cbm_gp_fisher_spectrum(
-            cbm_bal, ds, gf, marginal_config=cfg_ps, per_series_prior_sd=1e6, prior_sd=0.35
+            cbm_bal,
+            ds,
+            gf,
+            marginal_config=cfg_ps,
+            prior=tt.FisherPrior(per_series_sd=1e6, cbm_sd=0.35),
         )
         np.testing.assert_allclose(float(sp_none.d_eff), float(sp_1e4.d_eff), rtol=1e-6, atol=1e-6)
         np.testing.assert_allclose(float(sp_none.d_eff), float(sp_1e5.d_eff), rtol=1e-8, atol=1e-8)
@@ -1426,10 +1443,34 @@ def test_item3_uninformative_offset_reml_projected_precision() -> None:
     cfg_sh_1e4 = tt.LinearMarginalConfig(offset_mode="shared", global_prior_sd=1e4)
     cfg_sh_1e5 = tt.LinearMarginalConfig(offset_mode="shared", global_prior_sd=1e5)
     cfg_sh_1e6 = tt.LinearMarginalConfig(offset_mode="shared", global_prior_sd=1e6)
-    g_none = tt.cbm_gp_fisher_spectrum(cbm_bal, ds_nh, gf, marginal_config=cfg_sh_none, prior_sd=0.35)
-    g_1e4 = tt.cbm_gp_fisher_spectrum(cbm_bal, ds_nh, gf, marginal_config=cfg_sh_1e4, prior_sd=0.35)
-    g_1e5 = tt.cbm_gp_fisher_spectrum(cbm_bal, ds_nh, gf, marginal_config=cfg_sh_1e5, prior_sd=0.35)
-    g_1e6 = tt.cbm_gp_fisher_spectrum(cbm_bal, ds_nh, gf, marginal_config=cfg_sh_1e6, prior_sd=0.35)
+    g_none = tt.cbm_gp_fisher_spectrum(
+        cbm_bal,
+        ds_nh,
+        gf,
+        marginal_config=cfg_sh_none,
+        prior=tt.FisherPrior(cbm_sd=0.35),
+    )
+    g_1e4 = tt.cbm_gp_fisher_spectrum(
+        cbm_bal,
+        ds_nh,
+        gf,
+        marginal_config=cfg_sh_1e4,
+        prior=tt.FisherPrior(cbm_sd=0.35),
+    )
+    g_1e5 = tt.cbm_gp_fisher_spectrum(
+        cbm_bal,
+        ds_nh,
+        gf,
+        marginal_config=cfg_sh_1e5,
+        prior=tt.FisherPrior(cbm_sd=0.35),
+    )
+    g_1e6 = tt.cbm_gp_fisher_spectrum(
+        cbm_bal,
+        ds_nh,
+        gf,
+        marginal_config=cfg_sh_1e6,
+        prior=tt.FisherPrior(cbm_sd=0.35),
+    )
     np.testing.assert_allclose(float(g_none.d_eff), float(g_1e4.d_eff), rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(float(g_none.d_eff), float(g_1e5.d_eff), rtol=1e-8, atol=1e-8)
     np.testing.assert_allclose(float(g_none.d_eff), float(g_1e6.d_eff), rtol=1e-9, atol=1e-9)
@@ -1440,21 +1481,45 @@ def test_item3_uninformative_offset_reml_projected_precision() -> None:
     cfg_h_1e4 = tt.LinearMarginalConfig(
         offset_mode="hierarchical", global_prior_sd=1e4, lab_prior_sd=1.5
     )
-    h_none = tt.cbm_gp_fisher_spectrum(cbm_bal, ds_nh, gf, marginal_config=cfg_h_none, prior_sd=0.35)
-    h_1e4 = tt.cbm_gp_fisher_spectrum(cbm_bal, ds_nh, gf, marginal_config=cfg_h_1e4, prior_sd=0.35)
+    h_none = tt.cbm_gp_fisher_spectrum(
+        cbm_bal,
+        ds_nh,
+        gf,
+        marginal_config=cfg_h_none,
+        prior=tt.FisherPrior(cbm_sd=0.35),
+    )
+    h_1e4 = tt.cbm_gp_fisher_spectrum(
+        cbm_bal,
+        ds_nh,
+        gf,
+        marginal_config=cfg_h_1e4,
+        prior=tt.FisherPrior(cbm_sd=0.35),
+    )
     np.testing.assert_allclose(float(h_none.d_eff), float(h_1e4.d_eff), rtol=1e-6, atol=1e-6)
 
     # 3. Two-hemisphere Brehm21 NH+SH: CBM-independent X_0 (per_series=None & lab_prior_sd=None)
     cbm_b21 = tt.load_preset("Brehm21", kind="balanced")
     cfg_b_ps = tt.LinearMarginalConfig(offset_mode="per_series")
     b_ps_none = tt.cbm_gp_fisher_spectrum(
-        cbm_b21, ds, gf, marginal_config=cfg_b_ps, per_series_prior_sd=None, prior_sd=0.35
+        cbm_b21,
+        ds,
+        gf,
+        marginal_config=cfg_b_ps,
+        prior=tt.FisherPrior(per_series_sd=None, cbm_sd=0.35),
     )
     b_ps_1e4 = tt.cbm_gp_fisher_spectrum(
-        cbm_b21, ds, gf, marginal_config=cfg_b_ps, per_series_prior_sd=1e4, prior_sd=0.35
+        cbm_b21,
+        ds,
+        gf,
+        marginal_config=cfg_b_ps,
+        prior=tt.FisherPrior(per_series_sd=1e4, cbm_sd=0.35),
     )
     b_ps_1e6 = tt.cbm_gp_fisher_spectrum(
-        cbm_b21, ds, gf, marginal_config=cfg_b_ps, per_series_prior_sd=1e6, prior_sd=0.35
+        cbm_b21,
+        ds,
+        gf,
+        marginal_config=cfg_b_ps,
+        prior=tt.FisherPrior(per_series_sd=1e6, cbm_sd=0.35),
     )
     np.testing.assert_allclose(float(b_ps_none.d_eff), float(b_ps_1e4.d_eff), rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(float(b_ps_none.d_eff), float(b_ps_1e6.d_eff), rtol=1e-9, atol=1e-9)
@@ -1464,14 +1529,14 @@ def test_item3_uninformative_offset_reml_projected_precision() -> None:
         ds,
         gf,
         marginal_config=tt.LinearMarginalConfig(offset_mode="hierarchical", lab_prior_sd=None),
-        prior_sd=0.35,
+        prior=tt.FisherPrior(cbm_sd=0.35),
     )
     b_hl_1e6 = tt.cbm_gp_fisher_spectrum(
         cbm_b21,
         ds,
         gf,
         marginal_config=tt.LinearMarginalConfig(offset_mode="hierarchical", lab_prior_sd=1e6),
-        prior_sd=0.35,
+        prior=tt.FisherPrior(cbm_sd=0.35),
     )
     np.testing.assert_allclose(float(b_hl_none.d_eff), float(b_hl_1e6.d_eff), rtol=1e-9, atol=1e-9)
 
