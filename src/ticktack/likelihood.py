@@ -83,7 +83,13 @@ from .production import (
     ProductionTerm,
     SteadyProduction,
 )
-from .solvers import ExactLinearSolver, ModaxSolver, _modal_decomposition, wrap_jvp_only_scalar_fn
+from .solvers import (
+    ExactLinearSolver,
+    ModaxSolver,
+    _modal_decomposition,
+    _require_fixed_matrix,
+    wrap_jvp_only_scalar_fn,
+)
 
 __all__ = [
     "ParamSpec",
@@ -1248,6 +1254,18 @@ def _noise_varies(model: RadiocarbonModel, parameter_space: ParameterSpace) -> b
     )
 
 
+def _marginal_terms(model: RadiocarbonModel, cfg: LinearMarginalConfig) -> tuple:
+    """`_partition_terms_for_cfg`, refusing terms whose columns would ignore ``matrix_A_fn``."""
+    terms = _partition_terms_for_cfg(model.production, cfg)
+    _, solar_terms, _, gp_terms, field_terms = terms
+    if solar_terms or gp_terms or field_terms:  # offset and trend columns use the solver
+        _require_fixed_matrix(
+            model.solver, "Marginalizing a solar, GP or field term",
+            "Set marginalize_solar, marginalize_gp or marginalize_field to False and give the "
+            "term explicit values, or use a solver without matrix_A_fn.")
+    return terms
+
+
 def _build_marginal_design_with_projections(
     model: RadiocarbonModel,
     dataset: Dataset,
@@ -1304,9 +1322,7 @@ def _build_marginal_design_with_projections(
         pmean_parts.append(mu_off)
         psd_parts.append(sd_off)
 
-    _, solar_terms, trend_terms, gp_terms, field_terms = _partition_terms_for_cfg(
-        model.production, cfg
-    )
+    _, solar_terms, trend_terms, gp_terms, field_terms = _marginal_terms(model, cfg)
 
     if (solar_terms or trend_terms or gp_terms) and n_tot > 0:
         all_ts, all_te, all_w = dataset.padded_subwindows()
@@ -1856,6 +1872,10 @@ def _laplace_marginal_log_likelihood_lgf(
     """Laplace-marginalized log-likelihood over ``LogGaussianField`` latent ``z ~ N(0, I)``."""
     if dataset.n_obs == 0:
         return jnp.asarray(0.0, dtype=jnp.float64)
+    _require_fixed_matrix(
+        model.solver, "Marginalizing a LogGaussianField",
+        "Set marginalize_field to False and give the field explicit values, or use a solver "
+        "without matrix_A_fn.")
     cfg_no_field = LinearMarginalConfig(
         offset_mode=cfg.offset_mode,
         global_prior_mean=cfg.global_prior_mean,
