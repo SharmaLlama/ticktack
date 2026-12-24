@@ -112,19 +112,23 @@ def test_fisher_requires_explicit_prior_widths_and_supports_active_1d_prior() ->
     with pytest.raises(ValueError, match="prior_cbm_sd"):
         tt.cbm_mode_impulse_responses(cbm, t_lag, None)
 
-    with pytest.raises(ValueError, match="prior_sd"):
+    with pytest.raises(TypeError, match="prior"):
         tt.cbm_gp_fisher_spectrum(cbm, ds, gf)  # type: ignore[call-arg]
 
-    with pytest.raises(ValueError, match="prior_sd"):
-        tt.cbm_gp_fisher_spectrum(cbm, ds, gf, prior_sd=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cbm_sd"):
+        tt.FisherPrior()
 
     with pytest.raises(TypeError, match="parameterisation"):
-        tt.cbm_gp_fisher_spectrum(  # type: ignore[call-arg]
-            cbm, ds, gf, prior_sd=0.35, parameterisation="log_rates"
+        tt.cbm_gp_fisher_spectrum(
+            cbm,
+            ds,
+            gf,
+            parameterisation="log_rates",
+            prior=tt.FisherPrior(cbm_sd=0.35),
         )
 
     # When spectrum is supplied, cbm_mode_impulse_responses needs no prior_cbm_sd:
-    spec = tt.cbm_gp_fisher_spectrum(cbm, ds, gf, prior_sd=0.41)
+    spec = tt.cbm_gp_fisher_spectrum(cbm, ds, gf, prior=tt.FisherPrior(cbm_sd=0.41))
     imp = tt.cbm_mode_impulse_responses(cbm, t_lag, spec, modes=(0, 1))
     assert imp.source == "fisher"
     assert imp.mode_contributions["north"].shape == (2, 11)
@@ -133,8 +137,13 @@ def test_fisher_requires_explicit_prior_widths_and_supports_active_1d_prior() ->
     n_free = int(cbm.log_rates_free.size)
     sd_active = jnp.linspace(0.18, 0.54, n_free, dtype=jnp.float64)
     sd_full_inf = jnp.concatenate([sd_active, jnp.array([jnp.inf], dtype=jnp.float64)])
-    spec_act_1d = tt.cbm_gp_fisher_spectrum(cbm, ds, gf, prior_sd=sd_active)
-    spec_full_1d = tt.cbm_gp_fisher_spectrum(cbm, ds, gf, prior_sd=sd_full_inf)
+    spec_act_1d = tt.cbm_gp_fisher_spectrum(cbm, ds, gf, prior=tt.FisherPrior(cbm_sd=sd_active))
+    spec_full_1d = tt.cbm_gp_fisher_spectrum(
+        cbm,
+        ds,
+        gf,
+        prior=tt.FisherPrior(cbm_sd=sd_full_inf),
+    )
     assert spec_act_1d.eigenvalues.shape == (n_free,)
     np.testing.assert_array_equal(
         np.asarray(spec_act_1d.active_mask),

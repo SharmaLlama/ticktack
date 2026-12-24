@@ -28,6 +28,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from fractions import Fraction
 import math
+import warnings
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
@@ -1396,7 +1397,8 @@ def _van_loan_kalman_step_dynamics(
     if c_ch is None:
         c_int = jnp.eye(n_boxes, d_xi, dtype=jnp.float64)
     else:
-        c_int = jnp.concatenate([c_ch, jnp.zeros((r_ch, d_gp), dtype=jnp.float64)], axis=1)
+        # A readout with ``n_boxes + d_gp`` columns may integrate the GP state too.
+        c_int = jnp.pad(c_ch, ((0, 0), (0, d_xi - c_ch.shape[1])))
     f_aug = jnp.block([[z_rr, c_int], [jnp.zeros((d_xi, r_ch), dtype=jnp.float64), f_joint]])
     phi_g, sig_g = _van_loan_smith_propagators(f_aug, jsl.block_diag(z_rr, q_joint), split)
     phi_aug, sig_aug = phi_g[0], sig_g[0]
@@ -1735,6 +1737,15 @@ def _assemble_kalman_result(
     )
 
 
+def _warn_replaced(old: str, new: str) -> None:
+    """Say that the public function ``old`` is going, and what to call instead."""
+    warnings.warn(
+        f"{old} will be removed before ticktack 2.0.0; use {new} with a ReconstructionSetup.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+
+
 def _extract_markov_sde(kernel: tgk.Kernel, caller: str) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Extract ``(f_gp, q_sde, h_gp)`` or raise ``ValueError`` for non-Markov kernels."""
     sde = _try_extract_sde(kernel)
@@ -1754,6 +1765,8 @@ def kalman_gp_marginal(
     dtau0: float = 1.0 / 16.0, n_squarings: int = 24,
 ) -> KalmanGPResult:
     """Compute state-space GP marginal log-likelihood and smoothed posterior.
+
+    Deprecated: use :func:`~ticktack.reconstruction.reconstruct_production`.
 
     Propagates the continuous-time joint ``(CBM + quasisep GP)`` stochastic
     differential equation initialized at its Smith-doubled stationary covariance
@@ -1842,6 +1855,7 @@ def kalman_gp_marginal(
         ``t_grid`` are traced or misaligned, ``sigma`` is non-positive, or
         nuisance shapes/priors are invalid.
     """
+    _warn_replaced("kalman_gp_marginal", "reconstruct_production")
     f_gp, q_sde, h_gp = _extract_markov_sde(kernel, "kalman_gp_marginal")
     a_mat, b_eff, n_boxes = _validate_cbm_system(A, b, alpha_unit)
     c_starts, c_ends, c_weights = _normalize_concrete_windows(t_starts, t_ends, sub_weights)
@@ -1894,6 +1908,7 @@ class _CompressedScanChunks(NamedTuple):
     track_rate: jax.Array
     track_chan: jax.Array
     meas_row: jax.Array
+    row_take: jax.Array
 
 
 class _CompressedKalmanSchedule(NamedTuple):
@@ -1961,18 +1976,6 @@ def _resolve_auto_step_dt(
     raise ValueError(f"Windows from t0={t0} are not commensurate with dt >= {_AUTO_DT_MIN_YR} yr.")
 
 
-def _qr_accum_nuisance(qr_state, sin_s: jax.Array, sex_s: jax.Array):
-    """Update ``O(p_nuis²)`` reduced-QR + DGKS sufficient statistics without squaring ``κ(U)``."""
-    r_mat, z_vec, q_res = qr_state
-    if r_mat.shape[0] == 0:
-        return r_mat, z_vec, q_res + jnp.sum(jnp.square(sin_s))
-    q_red, r_new = jnp.linalg.qr(jnp.concatenate([r_mat, sex_s], axis=0), mode="reduced")
-    v_cat = jnp.concatenate([z_vec, sin_s], axis=0)
-    z_1 = q_red.T @ v_cat
-    v_p = v_cat - q_red @ z_1
-    return r_new, z_1 + q_red.T @ v_p, q_res + jnp.sum(jnp.square(v_p - q_red @ (q_red.T @ v_p)))
-
-
 def _cluster_active_windows(tracks: _TrackAssignment):
     """Partition overlapping active windows into contiguous clusters separated by empty gaps."""
     n_obs = tracks.obs_s_min.shape[0]
@@ -1989,39 +1992,93 @@ def _cluster_active_windows(tracks: _TrackAssignment):
     return cluster_starts, cluster_ends, cluster_step_offsets, obs_step_shifts, n_steps
 
 
+def _chunk_positions(rows_at_step: np.ndarray) -> tuple[np.ndarray, int]:
+    """Where each step goes in the flattened ``(n_chunks, 256)`` scan arrays.
+
+    Every chunk returns as many measurement rows as the busiest one, so memory
+    would grow with how tightly the dates cluster. A crowded chunk is therefore
+    closed early and its remaining places are left as empty steps. Returns the
+    place of each step and the number of chunks.
+    """
+    n_steps = rows_at_step.size
+    total = np.r_[0, np.cumsum(rows_at_step)]
+    n_even = max((n_steps + _KALMAN_CHUNK_SIZE - 1) // _KALMAN_CHUNK_SIZE, 1)
+    # A quarter more than the average, so that evenly spread dates need no extra chunks.
+    cap = max(int(np.max(rows_at_step, initial=0)), math.ceil(1.25 * total[-1] / n_even))
+    place = np.zeros(n_steps, dtype=np.int64)
+    start = n_chunks = 0
+    while start < n_steps:
+        fits = int(np.searchsorted(total, total[start] + cap, side="right")) - 1
+        end = min(start + _KALMAN_CHUNK_SIZE, fits, n_steps)
+        place[start:end] = n_chunks * _KALMAN_CHUNK_SIZE + np.arange(end - start)
+        start, n_chunks = end, n_chunks + 1
+    return place, max(n_chunks, 1)
+
+
+def _spread(values: np.ndarray, place: np.ndarray, n_pad: int, empty: int = 0) -> np.ndarray:
+    """``values`` (one row per step) moved to ``place``, with ``empty`` everywhere else."""
+    out = np.full((n_pad, *values.shape[1:]), empty, dtype=values.dtype)
+    out[place] = values
+    return out
+
+
 def _build_compressed_kalman_schedule(
     win_np: tuple[np.ndarray, np.ndarray, np.ndarray] | _RaggedWindows,
     c_obs: jax.Array | _ObsChannels,
-    r_vars: jax.Array, step_dt: float, caller: str = "kalman_gp_loglike",
+    r_vars: jax.Array, step_dt: float, caller: str = "kalman_gp_loglike", dense: bool = False,
+    cover: tuple[float, ...] = (),
 ) -> _CompressedKalmanSchedule:
-    """Map active clusters onto compressed steps, Smith-squaring gaps, and measurement rows."""
+    """Map active clusters onto compressed steps, Smith-squaring gaps, and measurement rows.
+
+    ``dense=True`` keeps every step from the first window to the last, gaps included,
+    for a smoother that reports each of them; the times in ``cover`` widen that range.
+    """
     ragged = win_np if isinstance(win_np, _RaggedWindows) else _dense_to_ragged_windows(*win_np)
     if isinstance(c_obs, _ObsChannels):
         ch = c_obs
     else:
         c_arr = jnp.asarray(c_obs, dtype=jnp.float64)
         ch = _compress_obs_channels(c_arr.shape[0], c_arr.shape[1], obs_matrix=c_arr)
-    t0, t_max = float(np.min(ragged.starts_flat)), float(np.max(ragged.ends_flat))
+    t0 = float(np.min([np.min(ragged.starts_flat), *cover]))
+    t_max = float(np.max([np.max(ragged.ends_flat), *cover]))
     n_grid_span = max(round((t_max - t0) / step_dt), 1) + 1
     tracks = _assign_tracks_from_ragged((t0, n_grid_span), ragged, step_dt, ch.obs_chan)
     cl_s, cl_e, cl_off, obs_shifts, n_steps = _cluster_active_windows(tracks)
+    if dense:
+        cl_s, cl_e, cl_off = np.array([0]), np.array([n_grid_span - 1]), np.array([0])
+        obs_shifts, n_steps = np.zeros_like(obs_shifts), n_grid_span - 1
     meas_nodes, obs_meas_row = np.unique(tracks.obs_e_max + obs_shifts, return_inverse=True)
     meas_rows, _ = _pack_obs_node_slots(obs_meas_row, meas_nodes.size, tracks.obs_track)
-    n_chunks = max((n_steps + _KALMAN_CHUNK_SIZE - 1) // _KALMAN_CHUNK_SIZE, 1)
-    n_pad = n_chunks * _KALMAN_CHUNK_SIZE
-    gap_code = np.full(n_pad, _STEP_PAD, dtype=np.int32)
-    gap_code[:n_steps] = _STEP_ACTIVE
+    gap_code = np.full(n_steps, _STEP_ACTIVE, dtype=np.int32)
     uniq_gap_steps = np.zeros(1, dtype=np.float64)
     if cl_s.size > 1:
         uniq_gap_steps, gap_code[cl_off[1:] - 1] = np.unique(cl_s[1:] - cl_e[:-1], return_inverse=True)
-    meas_at_step = np.full(n_pad, -1, dtype=np.int32)
+    meas_at_step = np.full(n_steps, -1, dtype=np.int32)
     meas_at_step[meas_nodes[meas_nodes > 0] - 1] = np.flatnonzero(meas_nodes > 0)
-    keep_np, rate_np, tchan_np = _fill_track_step_arrays(tracks, obs_shifts, n_pad, step_dt, ch.obs_chan)
+    per_node = np.bincount(obs_meas_row)
+    place, n_chunks = _chunk_positions(np.where(meas_at_step >= 0, per_node[meas_at_step], 0))
+    n_pad = n_chunks * _KALMAN_CHUNK_SIZE
+    gap_code = _spread(gap_code, place, n_pad, _STEP_PAD)
+    meas_at_step = _spread(meas_at_step, place, n_pad, -1)
+    keep_np, rate_np, tchan_np = (
+        _spread(a, place, n_pad)
+        for a in _fill_track_step_arrays(tracks, obs_shifts, n_steps, step_dt, ch.obs_chan)
+    )
     sh2, sh3 = (n_chunks, _KALMAN_CHUNK_SIZE), (n_chunks, _KALMAN_CHUNK_SIZE, tracks.n_tracks)
+    # Where each chunk's measurement rows sit among its (step, slot) outputs; unused
+    # places point one past the end, at a row of zeros.
+    n_slots = meas_rows[0].shape[1]
+    count_at_step = np.where(meas_at_step >= 0, per_node[meas_at_step], 0)
+    step, slot = np.nonzero(np.arange(n_slots) < count_at_step[:, None])
+    chunk = step // _KALMAN_CHUNK_SIZE
+    per_chunk = np.bincount(chunk, minlength=n_chunks)
+    row_take = np.full((n_chunks, per_chunk.max()), _KALMAN_CHUNK_SIZE * n_slots, dtype=np.int32)
+    first = np.cumsum(per_chunk) - per_chunk
+    row_take[chunk, np.arange(step.size) - first[chunk]] = step % _KALMAN_CHUNK_SIZE * n_slots + slot
     chunks = _CompressedScanChunks(
         gap_code=jnp.asarray(gap_code.reshape(sh2), jnp.int32), keep_mask=jnp.asarray(keep_np.reshape(sh3)),
         track_rate=jnp.asarray(rate_np.reshape(sh3)), track_chan=jnp.asarray(tchan_np.reshape(sh3)),
-        meas_row=jnp.asarray(meas_at_step.reshape(sh2)),
+        meas_row=jnp.asarray(meas_at_step.reshape(sh2)), row_take=jnp.asarray(row_take),
     )
     return _CompressedKalmanSchedule(
         n_tracks=tracks.n_tracks, n_steps=n_steps, step_dt=step_dt,
@@ -2043,20 +2100,22 @@ def _run_compressed_kalman_loglike(
     z_tt = jnp.zeros((n_tr, n_tr), dtype=jnp.float64)
     z_tp = jnp.zeros((n_tr, p_nuis), dtype=jnp.float64)
 
+    n_slots = comp.meas_slots[0].shape[1]
+    no_rows = jnp.zeros((n_slots, 1 + p_nuis), dtype=jnp.float64)
+
     def _meas_row(state_c, r_id):
-        mc, pc, mxc, ll_c, qr_c = state_c
+        mc, pc, mxc, ll_c = state_c
         upd = _node_measurement_updates(
             mc, pc, mxc, r_id, comp, nuis.resid_shifted, comp.r_vars, nuis.nuis_u_raw
         )
-        qr_nx = _qr_accum_nuisance(qr_c, upd.std_innov, upd.std_extra)
-        return upd.mean, upd.cov, upd.m_extra, ll_c + upd.ll_node, qr_nx
+        rows = jnp.concatenate([upd.std_innov[:, None], upd.std_extra], axis=1)
+        return (upd.mean, upd.cov, upd.m_extra, ll_c + upd.ll_node), rows
 
-    qr0 = (jnp.eye(p_nuis, dtype=z_tt.dtype), jnp.zeros(p_nuis, z_tt.dtype), jnp.float64(0.0))
     c0 = (
         jnp.zeros((n_tr + d_xi,), dtype=jnp.float64), jsl.block_diag(z_tt, sigma_xi_inf),
-        jnp.zeros((n_tr + d_xi, p_nuis), dtype=jnp.float64), jnp.asarray(0.0, jnp.float64), qr0,
+        jnp.zeros((n_tr + d_xi, p_nuis), dtype=jnp.float64), jnp.asarray(0.0, jnp.float64),
     )
-    carry = _meas_row(c0, jnp.int32(comp.node0_row)) if comp.node0_row >= 0 else c0
+    carry, rows0 = _meas_row(c0, jnp.int32(comp.node0_row)) if comp.node0_row >= 0 else (c0, no_rows)
 
     def _gap_pred(s, g_idx):
         idx_g = jnp.maximum(g_idx, 0)
@@ -2069,26 +2128,318 @@ def _run_compressed_kalman_loglike(
         w_ch_k = rt_k[:, None] * jax.nn.one_hot(tch_k, r_ch, dtype=jnp.float64)
         return _block_predict(s, kp_k, w_ch_k, dyn)
 
-    def _step(c_in, step: _CompressedScanChunks):
-        mc, pc, mxc, ll_c, qr_c = c_in
+    def _step(c_in, step):
+        gap_code, keep_mask, track_rate, track_chan, meas_row = step
+        mc, pc, mxc, ll_c = c_in
         mp, pp, mxp = jax.lax.cond(
-            step.gap_code >= 0, lambda s: _gap_pred(s, step.gap_code),
-            lambda s: _act_pred(s, step.keep_mask, step.track_rate, step.track_chan), (mc, pc, mxc),
+            gap_code >= 0, lambda s: _gap_pred(s, gap_code),
+            lambda s: _act_pred(s, keep_mask, track_rate, track_chan), (mc, pc, mxc),
         )
-        c_nx = jax.lax.cond(
-            step.meas_row >= 0, lambda pc_i: _meas_row(pc_i, jnp.maximum(step.meas_row, 0)),
-            lambda pc_i: pc_i, (mp, pp, mxp, ll_c, qr_c),
+        c_nx, rows = jax.lax.cond(
+            meas_row >= 0, lambda pc_i: _meas_row(pc_i, jnp.maximum(meas_row, 0)),
+            lambda pc_i: (pc_i, no_rows), (mp, pp, mxp, ll_c),
         )
-        return jax.lax.cond(step.gap_code == _STEP_PAD, lambda _: c_in, lambda _: c_nx, None), None
+        return jax.lax.cond(gap_code == _STEP_PAD, lambda _: c_in, lambda _: c_nx, None), rows
 
     @jax.checkpoint
     def _chunk(c_in, ch_in):
-        return jax.lax.scan(_step, c_in, ch_in)[0], None
+        c_out, rows = jax.lax.scan(_step, c_in, tuple(ch_in[:-1]))
+        rows = jnp.concatenate([rows.reshape(-1, 1 + p_nuis), no_rows[:1]])
+        return c_out, rows[ch_in.row_take]
 
-    fin = jax.lax.scan(_chunk, carry, comp.chunks)[0] if n_steps > 0 else carry
-    _, _, _, log_norm, (r_fin, _, quad_fin) = fin
-    half_ld = jnp.sum(jnp.log(jnp.abs(jnp.diag(r_fin)))) if p_nuis > 0 else 0.0
-    return log_norm - 0.5 * quad_fin - half_ld
+    if n_steps > 0:
+        fin, rows = jax.lax.scan(_chunk, carry, comp.chunks)
+        rows0 = jnp.concatenate([rows0, rows.reshape(-1, 1 + p_nuis)])
+    else:
+        fin = carry
+    offsets = _qr_whiten_and_posterior(rows0[:, 0], rows0[:, 1:])  # one factorization
+    return fin[3] - 0.5 * offsets.quad - offsets.half_logdet
+
+
+class _SmootherResult(NamedTuple):
+    """Log likelihood, offset posterior, and reported values at nodes and measurements.
+
+    Means are what the data add to the prior mean. ``node_*`` have shape
+    ``(n_steps + 1, n_rows)``; ``obs_*`` have shape ``(n_obs,)``.
+    """
+
+    loglike: jax.Array
+    offset_mean: jax.Array
+    offset_cov: jax.Array
+    node_mean: jax.Array
+    node_var: jax.Array
+    obs_mean: jax.Array
+    obs_var: jax.Array
+    block_cov: jax.Array
+
+
+class _SmootherModel(NamedTuple):
+    """Everything the two passes of the smoother share."""
+
+    comp: _CompressedKalmanSchedule
+    dynamics: _KalmanStepDynamics
+    nuis: _KalmanNuisanceSpec
+    rows_h: jax.Array
+    rows_b: jax.Array
+
+
+def _smoother_filter_step(carry, step, model: _SmootherModel):
+    """Predict one step and take in its measurements. Returns the new state and its rows."""
+    gap_code, keep_mask, track_rate, track_chan, meas_row = step
+    comp, nuis = model.comp, model.nuis
+
+    def _predict(state):
+        channels = jax.nn.one_hot(track_chan, comp.c_chan.shape[0], dtype=jnp.float64)
+        return _block_predict(state, keep_mask, track_rate[:, None] * channels, model.dynamics)
+
+    state = jax.lax.cond(gap_code == _STEP_PAD, lambda x: x, _predict, carry[:3])
+    upd = _node_measurement_updates(
+        *state, meas_row, comp, nuis.resid_shifted, comp.r_vars, nuis.nuis_u_raw
+    )
+    new = (upd.mean, upd.cov, upd.m_extra, carry[3] + upd.ll_node)
+    rows = jnp.concatenate([upd.std_innov[:, None], upd.std_extra], axis=1)
+    return new, (*new[:3], upd.k_gain, upd.inv_sqrt_s, rows)
+
+
+def _smoother_posterior(adj, state, h: jax.Array, b: jax.Array, offsets):
+    """Posterior mean and variance of ``h x + b β`` for the state ``x`` of one node.
+
+    ``adj`` holds what later measurements say, ``state`` what earlier ones do, and
+    ``offsets`` the posterior mean and covariance root of the offset weights ``β``.
+    With several data columns ``v`` the mean has one column each, minus ``v``
+    itself where ``b`` carries it (see ``_run_compressed_smoother``).
+    """
+    lam, cap, lam_x = adj
+    mean, cov, m_extra = state
+    omega, root = offsets
+    g = cov @ h.T
+    sens = b - h @ m_extra - g.T @ lam_x
+    # With data columns, ``root`` covers the offsets and the last columns are the data.
+    p_off = root.shape[0]
+    if omega.ndim == 2:
+        value = sens[:, :p_off] @ omega - sens[:, p_off:]
+    else:
+        value = h @ (mean - m_extra @ omega) + g.T @ lam + b @ omega
+    var = jnp.sum(h * g.T, axis=1) - jnp.sum(g * (cap @ g), axis=0)
+    return value, var + jnp.sum(jnp.square(sens[:, :p_off] @ root), axis=1)
+
+
+def _smoother_block(adj, blocks, state, mark, model: _SmootherModel):
+    """At a node where block ``mark`` ends, record its covariances with later blocks.
+
+    The average over the block is then the last accumulator track. ``adj`` carries,
+    in the columns after the offsets, one vector per block that already ended
+    further on; a vector's product with an earlier filtered covariance is the
+    posterior covariance of the two. ``blocks`` holds the covariance ``(K, K)``,
+    filled on and above the diagonal, and the offset sensitivities ``(K, p)``.
+    """
+    (lam, cap, lam_x), (cov_blocks, sens_blocks) = adj, blocks
+    _, cov, m_extra = state
+    n_blocks, z = cov_blocks.shape[0], model.comp.n_tracks - 1
+    p = lam_x.shape[1] - n_blocks
+    j, here = jnp.maximum(mark, 0), mark >= 0
+    new = (-cap @ cov[:, z]).at[z].add(1.0)
+    lam_x = lam_x.at[:, p + j].set(jnp.where(here, new, lam_x[:, p + j]))
+    row = cov[z] @ lam_x[:, p:]
+    sens = model.rows_b[-1] - m_extra[z] - cov[z] @ lam_x[:, :p]
+    cov_blocks = cov_blocks.at[j].set(jnp.where(here, row, cov_blocks[j]))
+    sens_blocks = sens_blocks.at[j].set(jnp.where(here, sens, sens_blocks[j]))
+    return (lam, cap, lam_x), (cov_blocks, sens_blocks)
+
+
+def _smoother_node(adj, node, model: _SmootherModel, offsets):
+    """Report one node, then carry the backward adjoints past its measurements."""
+    mean, cov, m_extra, k_gain, inv_sqrt_s, rows, meas_row = node
+    comp = model.comp
+    idx, _, track = (a[meas_row] for a in comp.meas_slots)
+    z_gp = jnp.zeros(mean.shape[0] - comp.n_tracks - comp.c_obs.shape[1])
+    h_obs = jax.vmap(lambda tr, i: _slot_h_vector(tr, i, comp, z_gp))(track, idx)
+    h = jnp.concatenate([model.rows_h, h_obs])
+    b = jnp.concatenate([model.rows_b, model.nuis.nuis_u_raw[idx]])
+    p = model.nuis.p_nuis  # columns after these belong to blocks
+    out = _smoother_posterior((*adj[:2], adj[2][:, :p]), (mean, cov, m_extra), h, b, offsets)
+
+    def _fold(carry, slot):
+        lam, cap, lam_x = carry
+        h_i, k_g, scale, row = slot
+        h_std = h_i * scale
+        row_x = jnp.pad(row[1:], (0, lam_x.shape[1] - row.shape[0] + 1))
+        cap_1 = cap - jnp.outer(h_i, cap @ k_g)
+        cap_new = jnp.outer(h_std, h_std) + cap_1 - jnp.outer(cap_1 @ k_g, h_i)
+        innov = row[0] if offsets[0].ndim == 2 else row[0] - row[1:] @ offsets[0]
+        lam_new = h_std * innov + lam - h_i * jnp.dot(k_g, lam)
+        lam_x_new = jnp.outer(h_std, row_x) + lam_x - jnp.outer(h_i, k_g @ lam_x)
+        used = scale > 0.0
+        return (
+            jnp.where(used, lam_new, lam),
+            jnp.where(used, 0.5 * (cap_new + cap_new.T), cap),
+            jnp.where(used, lam_x_new, lam_x),
+        ), None
+
+    adj, _ = jax.lax.scan(_fold, adj, (h_obs, k_gain, inv_sqrt_s, rows), reverse=True)
+    return adj, out
+
+
+def _smoother_slots(comp: _CompressedKalmanSchedule, used: jax.Array):
+    """Measurement slots of the smoother, leaving out the measurements not ``used``.
+
+    Returns the slots with a last row of empty ones, for steps without a
+    measurement; which measurement each slot reports (``n_obs`` marks none); the
+    row of the first node; and the chunks with every step given a row.
+    """
+    idx, present, track = comp.meas_slots
+    none, n_slots = idx.shape
+    empty = jnp.full((1, n_slots), -1)
+    slots = (
+        jnp.concatenate([idx, jnp.zeros((1, n_slots), idx.dtype)]),
+        jnp.concatenate([present & used[idx], empty > 0]),
+        jnp.concatenate([track, empty.astype(track.dtype)]),
+    )
+    no_obs = jnp.full((1, n_slots), used.shape[0], idx.dtype)
+    slot_obs = jnp.concatenate([jnp.where(present, idx, used.shape[0]), no_obs])
+    node0 = comp.node0_row if comp.node0_row >= 0 else none
+    meas_row = jnp.where(comp.chunks.meas_row >= 0, comp.chunks.meas_row, none)
+    return slots, slot_obs, node0, comp.chunks._replace(meas_row=meas_row)
+
+
+def _assemble_smoother(heads, bodies, chunks: _CompressedScanChunks, n_steps: int, n_rows: int):
+    """Put the first node before the others, dropping the empty places between chunks.
+
+    ``heads`` are the mean and variance at the first node, ``bodies`` those of the
+    scanned steps. Returns ``node_mean`` and ``node_var`` of the reported rows.
+    """
+    real = jnp.argsort(chunks.gap_code.reshape(-1) == _STEP_PAD, stable=True)[:n_steps]
+    return tuple(
+        jnp.concatenate([head[None, :n_rows], body.reshape(-1, n_rows, *head.shape[1:])[real]])
+        for head, body in zip(heads, bodies)
+    )
+
+
+def _smoother_steps(chunk: _CompressedScanChunks):
+    """The per-step inputs of ``_smoother_filter_step``."""
+    return chunk.gap_code, chunk.keep_mask, chunk.track_rate, chunk.track_chan, chunk.meas_row
+
+
+def _smoother_compact(per_step: jax.Array, take: jax.Array, pad: jax.Array) -> jax.Array:
+    """The ``(step, slot, ...)`` entries that hold a measurement, plus ``pad`` places."""
+    flat = per_step.reshape((-1, *per_step.shape[2:]))
+    return jnp.concatenate([flat, jnp.broadcast_to(pad, (1, *flat.shape[1:])).astype(flat.dtype)])[take]
+
+
+def _smoother_back_chunk(adj, carry, chunk, marks, model: _SmootherModel, offsets, slot_obs):
+    """Filter one chunk again from its starting state ``carry``, then smooth it backwards.
+
+    ``adj`` is the pair of adjoints and block records, and ``marks`` numbers the
+    block that ends after each step (-1 for none).
+    Returns the adjoints at its start and ``(node_mean, node_var, obs, obs_mean,
+    obs_var)``, where ``obs`` numbers the measurements the last two belong to.
+    """
+    comp = model.comp
+    _, kept = jax.lax.scan(
+        lambda c, s: _smoother_filter_step(c, s, model), carry, _smoother_steps(chunk)
+    )
+
+    def _step(carried, xs):
+        node, (gap_code, keep_mask, track_rate, track_chan), mark = xs
+        adj_next, blocks = carried
+        if blocks[0].shape[0]:
+            adj_next, blocks = _smoother_block(adj_next, blocks, node[:3], mark, model)
+        adj_node, out = _smoother_node(adj_next, node, model, offsets)
+
+        def _pull(a):
+            channels = jax.nn.one_hot(track_chan, comp.c_chan.shape[0], dtype=jnp.float64)
+            w_ch = track_rate[:, None] * channels
+            return _block_adjoint_pullback(a, keep_mask, w_ch, model.dynamics)
+
+        adj_prev = jax.lax.cond(gap_code == _STEP_PAD, lambda _: adj_next, _pull, adj_node)
+        return (adj_prev, blocks), out
+
+    xs = ((*kept, chunk.meas_row), _smoother_steps(chunk)[:4], marks)
+    adj, (value, var) = jax.lax.scan(_step, adj, xs, reverse=True)
+    n_rows, take = model.rows_h.shape[0], chunk.row_take
+    none = slot_obs[-1, :1]  # the last row is all empty
+    obs = _smoother_compact(slot_obs[chunk.meas_row], take, none)
+    at_obs = [_smoother_compact(a[:, n_rows:], take, jnp.zeros((1,))) for a in (value, var)]
+    return adj, (value[:, :n_rows], var[:, :n_rows], obs, *at_obs)
+
+
+def _run_compressed_smoother(
+    comp: _CompressedKalmanSchedule, dynamics: _KalmanStepDynamics, sigma_xi_inf: jax.Array,
+    nuis: _KalmanNuisanceSpec, used: jax.Array, rows: tuple[jax.Array, jax.Array],
+    n_columns: int = 0, blocks: tuple[jax.Array, int] | None = None,
+) -> _SmootherResult:
+    """Smooth a dense schedule one chunk at a time, so memory does not grow with its length.
+
+    A first forward pass keeps the filter state at the start of each chunk. The
+    backward pass filters a chunk again from there and smooths it. ``rows`` are
+    ``(rows_h, rows_b)``, which say how the state and the offset weights enter each reported row, and
+    ``used`` which measurements are taken in.
+
+    With ``n_columns``, the last columns of ``nuis.nuis_u_raw`` are data vectors
+    ``v`` instead of offsets, and ``resid_shifted`` is zero. Each gets its own
+    posterior mean from the one set of covariances; ``node_mean`` and ``offset_mean``
+    gain a last axis over them, and ``obs_mean`` is that mean minus ``v``, shape
+    ``(n_obs, n_columns)``.
+
+    ``blocks`` is ``(marks, K)``: ``marks``, shaped like ``comp.chunks.gap_code``,
+    numbers which of the ``K`` blocks ends after each step (-1 for none). The last
+    accumulator track must then hold the block average and the last row of
+    ``rows_h`` read it; ``block_cov`` is the posterior covariance of those averages.
+    """
+    n_obs, p_nuis, (rows_h, rows_b) = used.shape[0], nuis.p_nuis, rows
+    slots, slot_obs, node0, chunks = _smoother_slots(comp, used)
+    dyn = _project_dynamics_channels(dynamics, comp.c_chan)
+    model = _SmootherModel(comp._replace(meas_slots=slots), dyn, nuis, rows_h, rows_b)
+    n_state = comp.n_tracks + sigma_xi_inf.shape[0]
+    cov0 = jsl.block_diag(jnp.zeros((comp.n_tracks, comp.n_tracks)), sigma_xi_inf)
+    start = (jnp.zeros(n_state), cov0, jnp.zeros((n_state, p_nuis)), jnp.asarray(0.0))
+    pre = (jnp.int32(_STEP_PAD), *(a[0, 0] for a in chunks[1:4]), jnp.int32(node0))
+    first, at0 = _smoother_filter_step(start, pre, model)
+    no_row = jnp.zeros((1, 1 + p_nuis))
+
+    @jax.checkpoint
+    def _forward(carry, chunk):
+        end, kept = jax.lax.scan(
+            lambda c, s: _smoother_filter_step(c, s, model), carry, _smoother_steps(chunk)
+        )
+        return end, (carry, _smoother_compact(kept[-1], chunk.row_take, no_row))
+
+    end, (starts, whitened) = jax.lax.scan(_forward, first, chunks)
+    whitened = jnp.concatenate([at0[-1], whitened.reshape(-1, 1 + p_nuis)])
+    p_off = p_nuis - n_columns
+    data = whitened[:, 1 + p_off :] if n_columns else whitened[:, 0]
+    post = _qr_whiten_and_posterior(data, whitened[:, 1 : 1 + p_off])
+    offsets = (post.mean, jnp.linalg.cholesky(post.cov))
+    marks, n_blocks = (jnp.full(chunks.gap_code.shape, -1), 0) if blocks is None else blocks
+    zero = (
+        (jnp.zeros(n_state), jnp.zeros((n_state, n_state)), jnp.zeros((n_state, p_nuis + n_blocks))),
+        (jnp.zeros((n_blocks, n_blocks)), jnp.zeros((n_blocks, p_off))),
+    )
+    (adj, blocks), (value, var, obs, obs_value, obs_var) = jax.lax.scan(
+        lambda a, x: _smoother_back_chunk(a, *x, model, offsets, slot_obs),
+        zero, (starts, chunks, marks), reverse=True,
+    )
+    cov_blocks = jnp.triu(blocks[0]) + jnp.triu(blocks[0], 1).T
+    spread = blocks[1] @ offsets[1]
+
+    _, (value0, var0) = _smoother_node(adj, (*at0, jnp.int32(node0)), model, offsets)
+    n_rows = rows_h.shape[0]
+    node_mean, node_var = _assemble_smoother(
+        (value0, var0), (value, var), chunks, comp.n_steps, n_rows
+    )
+    obs = jnp.concatenate([slot_obs[node0], obs.reshape(-1)])
+    obs_mean, obs_var = (
+        jnp.zeros((n_obs, *head.shape[1:])).at[obs].set(
+            jnp.concatenate([head[n_rows:], body.reshape(-1, *head.shape[1:])]), mode="drop"
+        )
+        for head, body in ((value0, obs_value), (var0, obs_var))
+    )
+    return _SmootherResult(
+        loglike=end[3] - 0.5 * post.quad - post.half_logdet,
+        offset_mean=post.mean, offset_cov=post.cov, node_mean=node_mean,
+        block_cov=cov_blocks + spread @ spread.T,
+        node_var=jnp.maximum(node_var, 0.0), obs_mean=obs_mean, obs_var=jnp.maximum(obs_var, 0.0),
+    )
 
 
 def _assoc_balance_scales(
@@ -2245,11 +2596,14 @@ def _run_compressed_associative_loglike(
     gap_props = _van_loan_smith_propagators(dyn.f_joint, dyn.q_joint, comp.gap_split)
     d_bal_pair = (d_bal, d_bal_inv)
     n_pad = comp.chunks.gap_code.size
-    kp_j = comp.chunks.keep_mask.reshape(n_pad, n_tr)[:n_steps]
-    rt_j = comp.chunks.track_rate.reshape(n_pad, n_tr)[:n_steps]
-    tch_j = comp.chunks.track_chan.reshape(n_pad, n_tr)[:n_steps]
-    gc_j = comp.chunks.gap_code.reshape(n_pad)[:n_steps]
-    mrow_j = comp.chunks.meas_row.reshape(n_pad)[:n_steps]
+    # The real steps, in order: chunks may hold empty ones between them.
+    empty = comp.chunks.gap_code.reshape(n_pad) == _STEP_PAD
+    real = jnp.argsort(empty, stable=True)[:n_steps]
+    kp_j = comp.chunks.keep_mask.reshape(n_pad, n_tr)[real]
+    rt_j = comp.chunks.track_rate.reshape(n_pad, n_tr)[real]
+    tch_j = comp.chunks.track_chan.reshape(n_pad, n_tr)[real]
+    gc_j = comp.chunks.gap_code.reshape(n_pad)[real]
+    mrow_j = comp.chunks.meas_row.reshape(n_pad)[real]
     fq_seq = jax.vmap(
         lambda kp_k, rt_k, tch_k, gc_k: _assoc_bal_step_fq(
             (kp_k, rt_k, tch_k, gc_k), dyn, gap_props, d_bal_pair
@@ -2285,6 +2639,68 @@ def _run_compressed_associative_loglike(
         all_sin, jnp.concatenate([sex0[None], sexs_k], axis=0).reshape(-1, p_nuis)
     )
     return log_norm - 0.5 * qr_fin.quad - qr_fin.half_logdet
+
+
+def _psd_root(cov: jax.Array) -> jax.Array:
+    """A matrix ``R`` with ``R Rᵀ = cov``, for a covariance that may be singular."""
+    scale = jnp.sqrt(jnp.diag(cov))
+    scale = jnp.where(scale > 0.0, scale, 1.0)
+    values, vectors = jnp.linalg.eigh(cov / jnp.outer(scale, scale))
+    return scale[:, None] * vectors * jnp.sqrt(jnp.maximum(values, 0.0))
+
+
+def _simulate_compressed_states(
+    comp: _CompressedKalmanSchedule, dynamics: _KalmanStepDynamics, sigma_xi_inf: jax.Array,
+    key: jax.Array, rows_h: jax.Array, n_obs: int, n_draws: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Draw histories of the state from its prior, on a dense schedule.
+
+    Returns ``rows_h x`` at every node, shape ``(n_steps + 1, n_rows, n_draws)``,
+    and the value each measurement would see without offsets or errors,
+    ``(n_obs, n_draws)``.
+    """
+    slots, slot_obs, node0, chunks = _smoother_slots(comp, jnp.ones(n_obs, dtype=bool))
+    comp = comp._replace(meas_slots=slots)
+    dyn = _project_dynamics_channels(dynamics, comp.c_chan)
+    n_tr, r_ch = comp.n_tracks, comp.c_chan.shape[0]
+    root = _psd_root(jnp.block([[dyn.sig_ss, dyn.sig_s_xi], [dyn.sig_s_xi.T, dyn.sig_xi]]))
+    key_start, key_steps = jax.random.split(key)
+    xi = _psd_root(sigma_xi_inf) @ jax.random.normal(key_start, (sigma_xi_inf.shape[0], n_draws))
+    start = jnp.concatenate([jnp.zeros((n_tr, n_draws)), xi])
+    z_gp = jnp.zeros(start.shape[0] - n_tr - comp.c_obs.shape[1])
+
+    def _observe(x, meas_row):
+        idx, _, track = (a[meas_row] for a in comp.meas_slots)
+        return jax.vmap(lambda tr, i: _slot_h_vector(tr, i, comp, z_gp))(track, idx) @ x
+
+    def _step(x, step):
+        gap_code, keep, rate, chan, meas_row, number = step
+
+        def _predict(x):
+            noise = root @ jax.random.normal(
+                jax.random.fold_in(key_steps, number), (root.shape[0], n_draws)
+            )
+            tracks, xi = x[:n_tr], x[n_tr:]
+            integral = dyn.phi_s_xi @ xi + noise[:r_ch]
+            tracks = keep[:, None] * tracks + rate[:, None] * integral[chan]
+            return jnp.concatenate([tracks, dyn.phi_xi @ xi + noise[r_ch:]])
+
+        x = jax.lax.cond(gap_code == _STEP_PAD, lambda y: y, _predict, x)
+        return x, (rows_h @ x, _observe(x, meas_row))
+
+    def _chunk(x, inputs):
+        chunk, number = inputs
+        x, (rows, seen) = jax.lax.scan(_step, x, (*_smoother_steps(chunk), number))
+        obs = _smoother_compact(slot_obs[chunk.meas_row], chunk.row_take, slot_obs[-1, :1])
+        return x, (rows, obs, _smoother_compact(seen, chunk.row_take, jnp.zeros((1, n_draws))))
+
+    real = chunks.gap_code != _STEP_PAD  # number the steps without the empty places
+    number = jnp.cumsum(real.reshape(-1)).reshape(real.shape)
+    _, (rows, obs, seen) = jax.lax.scan(_chunk, start, (chunks, number))
+    (nodes,) = _assemble_smoother((rows_h @ start,), (rows,), chunks, comp.n_steps, rows_h.shape[0])
+    at = jnp.concatenate([slot_obs[node0], obs.reshape(-1)])
+    values = jnp.concatenate([_observe(start, node0), seen.reshape(-1, n_draws)])
+    return nodes, jnp.zeros((n_obs, n_draws)).at[at].set(values, mode="drop")
 
 
 def _prepare_compressed_dynamics(
@@ -2332,6 +2748,8 @@ def kalman_gp_loglike(
     obs_matrix: ArrayLike | None = None, nuisance: LinearMarginal | None = None,
 ) -> jax.Array:
     """Compute carry-only state-space GP marginal log-likelihood across gapped schedules.
+
+    Deprecated: use :func:`~ticktack.reconstruction.production_log_likelihood`.
 
     Evaluates the Gaussian marginal log-likelihood ``ln p(d | m_0, φ)`` in nats
     via a carry-only Joseph Kalman scan initialized at the 24-squaring
@@ -2391,6 +2809,7 @@ def kalman_gp_loglike(
         JAX-traced, misaligned, or incommensurate, ``sigma`` is non-positive,
         or ``nuisance`` is not a matching :class:`LinearMarginal`.
     """
+    _warn_replaced("kalman_gp_loglike", "production_log_likelihood")
     a_mat, b_eff, n_boxes = _validate_cbm_system(A, b_rate, 1.0)
     comp, nuis = _prepare_kalman_loglike_schedule(
         resid, sigma, windows, n_boxes, "kalman_gp_loglike",
@@ -2407,6 +2826,8 @@ def kalman_gp_associative_loglike(
     obs_matrix: ArrayLike | None = None, nuisance: LinearMarginal | None = None,
 ) -> jax.Array:
     """Compute state-space GP marginal log-likelihood via parallel ``associative_scan``.
+
+    Deprecated: use :func:`~ticktack.reconstruction.production_log_likelihood`.
 
     Evaluates the identical continuous-time Gaussian marginal log-likelihood as
     [`kalman_gp_loglike`][ticktack.kalman.kalman_gp_loglike] in ``O(log N)``
@@ -2460,6 +2881,7 @@ def kalman_gp_associative_loglike(
         JAX-traced, misaligned, or incommensurate, ``sigma`` is non-positive,
         or ``nuisance`` is not a matching :class:`LinearMarginal`.
     """
+    _warn_replaced("kalman_gp_associative_loglike", "production_log_likelihood")
     a_mat, b_eff, n_boxes = _validate_cbm_system(A, b_rate, 1.0)
     comp, nuis = _prepare_kalman_loglike_schedule(
         resid, sigma, windows, n_boxes, "kalman_gp_associative_loglike",
@@ -2501,6 +2923,13 @@ def _concat_concrete_windows(dataset: _data.Dataset) -> tuple[np.ndarray, np.nda
     return np.concatenate(ts_l, axis=0), np.concatenate(te_l, axis=0), np.concatenate(w_l, axis=0)
 
 
+def _require_autonomous(model: _model.RadiocarbonModel) -> None:
+    """Raise unless the reservoirs stay the same in time."""
+    has_var_mass = bool(getattr(model.solver, "has_time_varying_masses", False))
+    if _solvers._cbm_has_nonautonomous_masses(model.cbm) or has_var_mass:
+        raise ValueError("State-space Kalman GP requires an autonomous CarbonBoxModel and solver.")
+
+
 def _prepare_dataset_kalman_inputs(
     model: _model.RadiocarbonModel, dataset: _data.Dataset,
     dt: float | None, offset_mode: str, global_sd: float, lab_sd: float,
@@ -2510,12 +2939,10 @@ def _prepare_dataset_kalman_inputs(
         raise TypeError("kalman_gp_dataset requires (model: RadiocarbonModel, dataset: Dataset).")
     if model.error_model is not None and model.error_model.student_t_dof is not None:
         raise ValueError(
-            "The Kalman likelihoods do not support Student-t errors, with or without kappa. "
-            "Use marginal_log_likelihood with ErrorModel(kappa=...) instead."
+            "These Kalman likelihoods do not support Student-t errors, with or without kappa. "
+            "Use production_log_likelihood with ErrorModel(kappa=...) instead."
         )
-    has_var_mass = bool(getattr(model.solver, "has_time_varying_masses", False))
-    if _solvers._cbm_has_nonautonomous_masses(model.cbm) or has_var_mass:
-        raise ValueError("State-space Kalman GP requires an autonomous CarbonBoxModel and solver.")
+    _require_autonomous(model)
     c_gsd, c_lsd = _concrete(global_sd), _concrete(lab_sd)
     valid_modes = ("hierarchical", "per_series", "shared", "none")
     if c_gsd is None or c_lsd is None or offset_mode not in valid_modes:
@@ -2569,6 +2996,8 @@ def kalman_gp_dataset_loglike(
 ) -> jax.Array:
     """Evaluate carry-only state-space GP marginal log-likelihood on ``(model, dataset)``.
 
+    Deprecated: use :func:`~ticktack.reconstruction.production_log_likelihood`.
+
     Subtracts ``model.predict_d14c(dataset, concat=True)`` deterministically from
     ``dataset.d14c_flat`` (evaluating all terms in ``model.production`` at their
     current parameter values rather than marginalizing ``HarmonicSolar`` or
@@ -2619,6 +3048,7 @@ def kalman_gp_dataset_loglike(
         ``kernel`` is non-Markov, ``dataset`` timestamps or ``dt`` are traced or
         misaligned, ``sigma_d14c`` is non-positive, or offset priors are invalid.
     """
+    _warn_replaced("kalman_gp_dataset_loglike", "production_log_likelihood")
     inp = _prepare_dataset_kalman_inputs(
         model, dataset, dt, offset_mode, global_offset_prior_sd, lab_offset_prior_sd
     )
@@ -2638,6 +3068,8 @@ def kalman_gp_dataset(
     global_offset_prior_sd: float = 200.0, lab_offset_prior_sd: float = 1.5,
 ) -> KalmanGPResult:
     """Compute state-space GP marginal log-likelihood and smoothed posterior on ``dataset``.
+
+    Deprecated: use :func:`~ticktack.reconstruction.reconstruct_production`.
 
     Shares CBM, seasonal sub-window, ``obs_scale``, and offset setup with
     [`kalman_gp_dataset_loglike`][ticktack.kalman.kalman_gp_dataset_loglike] and
@@ -2699,6 +3131,7 @@ def kalman_gp_dataset(
         ``kernel`` is non-Markov, ``dataset`` timestamps or ``dt`` are traced or
         misaligned, ``sigma_d14c`` is non-positive, or offset priors are invalid.
     """
+    _warn_replaced("kalman_gp_dataset", "reconstruct_production")
     inp = _prepare_dataset_kalman_inputs(
         model, dataset, dt, offset_mode, global_offset_prior_sd, lab_offset_prior_sd
     )

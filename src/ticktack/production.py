@@ -20,7 +20,7 @@ from jax.typing import ArrayLike
 import tinygp.kernels as tk
 import zodiax as zdx
 
-from ._utils import _concrete_scalar_f64
+from ._utils import _concrete, _concrete_scalar_f64
 from .constants import DEFAULT_Q_STD
 
 if TYPE_CHECKING:
@@ -417,15 +417,16 @@ class HarmonicSolar(ProductionTerm):
         self.c_sin = jnp.array(cs, dtype=jnp.float64)
         self.t_ref = float(t_ref)
 
-        is_traced = isinstance(p, jax.core.Tracer)
-        if fit_periods or is_traced:
+        # Ask the input, not ``p``: inside jax.jit, ``p`` is traced even for plain numbers.
+        static = _concrete(periods)
+        if fit_periods or static is None:
             self.fit_periods = True
             self.periods_array = jnp.array(p, dtype=jnp.float64)
             self._periods_static = ()
         else:
             self.fit_periods = False
             self.periods_array = None
-            self._periods_static = tuple(float(x) for x in p.reshape(-1).tolist())
+            self._periods_static = tuple(float(x) for x in static.reshape(-1))
 
     @property
     def periods(self) -> jax.Array:
@@ -516,6 +517,12 @@ class LinearTrend(ProductionTerm):
       ill-conditioned ``(-A)^{-2}`` subtraction).
     * ``switched_on=True``: causal ramp ``slope * max(t - t_ref, 0)`` starting from
       rest at ``t = t_ref``, integrated exactly via Van Loan ``psi_2`` / ``psi_3``.
+
+    With ``switched_on=False`` the Delta14C does not follow from the production
+    returned by ``delta_q``: the model takes the drift as a slow change on top of
+    steady state. So in :func:`~ticktack.reconstruction.reconstruct_production`,
+    ``production_mean + model_production`` does not reproduce ``d14c_mean`` for
+    such a term. Use ``switched_on=True`` where the two must agree.
     """
 
     slope: jax.Array

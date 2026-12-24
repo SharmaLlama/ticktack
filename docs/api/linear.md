@@ -14,6 +14,9 @@ Shared analytical Gaussian marginalization primitives (`LinearMarginal`, `poster
 
 Continuous-time Joseph-form Kalman filter, gap-jump carry-only marginal likelihood (`kalman_gp_loglike`, `kalman_gp_dataset_loglike`), parallel associative-scan marginal likelihood (`kalman_gp_associative_loglike`), Rauch–Tung–Striebel / Bryson–Frazier smoother (`KalmanGPResult`, `kalman_gp_marginal`, `kalman_gp_dataset`), block-arrow linear-Gaussian solvers (`ArrowProblem`, `arrow_problem`, `arrow_at`), and canonical data- and prior-orthogonal Wiener SVD modes (`CanonicalPODResult`, `canonical_pod_modes`).
 
+!!! warning "These five names are deprecated"
+    They still work, with a `DeprecationWarning`. For new code use [`ticktack.reconstruction`](reconstruction.md): `production_log_likelihood` in place of `kalman_gp_loglike`, `kalman_gp_associative_loglike` and `kalman_gp_dataset_loglike`, and `reconstruct_production` in place of `kalman_gp_marginal` and `kalman_gp_dataset`.
+
 ### Choosing carry-only likelihood, associative scan, or dense smoothed posterior
 
 - **Carry-only likelihood (`kalman_gp_dataset_loglike`, `kalman_gp_loglike`)**: Propagates a fixed-size state carry across channel-compressed, signature-deduplicated active observation clusters and jumps over unmeasured inter-observation gaps via PSD Van Loan + Smith-squaring propagators without allocating `(N_grid, d_state, d_state)` covariance arrays. Use this path for CPU hyperparameter optimization, `jax.grad` / NUTS loops, and multi-millennial or 55,000 yr IntCal20-scale schedules. On the low-level array entry point `kalman_gp_loglike(A, b_rate, ...)`, pass the inventory-rate forcing `b_rate = alpha_unit * b` (`kg yr^-1` per unit `δq`); `windows` also accepts an unpadded Python sequence of per-observation `(M_i, 2|3)` sub-window arrays.

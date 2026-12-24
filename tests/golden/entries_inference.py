@@ -260,8 +260,8 @@ def _gp_spectrum():
             F.dataset(),
             tt.MaternSpectrum(sigma=0.3, length_yr=4.0, order=2.0),
             spike=tt.MiyakeSpike(**F.SPIKE),
-            n_grid=40,
-            prior_sd=0.35,
+            prior=tt.FisherPrior(cbm_sd=0.35),
+            settings=tt.FisherSettings(n_grid=40),
         )
     )
     return dict(

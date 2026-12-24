@@ -1864,3 +1864,19 @@ def test_modal_lti_spectral_propagator_parity_and_gradients() -> None:
     )
 
 
+
+
+@pytest.mark.parametrize("profile", ["supergaussian", "boxcar"])
+def test_spike_trajectory_memory_under_jit(profile):
+    """A spike on 14,400 yr at 0.25 yr, traced: the carbon model then takes the expm route."""
+    from ticktack import load_preset
+
+    cbm = load_preset("Brehm21", chart="balanced")
+    spike = MiyakeSpike(t_start=774.5, duration=0.25, fluence=6.5, profile=profile)
+
+    def trajectory(t):
+        return ExactLinearSolver().solve_trajectory(cbm, spike, t)
+
+    t = jnp.linspace(-12400.0, 2000.0, 57600)
+    memory = jax.jit(trajectory).lower(t).compile().memory_analysis()
+    assert memory.temp_size_in_bytes < 1e9

@@ -81,8 +81,12 @@ flowchart LR
 
 ### Standard Installation (`pip` or `uv`)
 
+Version 2 is not on PyPI yet: `pip install ticktack` currently gives version 1.1.4, which has a
+different interface. Until 2.0 is released, install version 2 from GitHub (this needs
+[git](https://git-scm.com/)):
+
 ```bash
-pip install ticktack
+pip install "git+https://github.com/SharmaLlama/ticktack.git"
 ```
 
 For development from source (recommended with [`uv`](https://docs.astral.sh/uv/)):

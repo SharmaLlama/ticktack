@@ -9,6 +9,7 @@ reconstruction.
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any, Literal, NamedTuple
 
 import equinox as eqx
@@ -77,6 +78,16 @@ class MAPResult(NamedTuple):
 
     method: str
     """Optimization method used."""
+
+
+_NOT_CONVERGED = "fit_map did not converge"
+
+
+def _fit_map_quietly(*args: Any, **kwargs: Any) -> MAPResult:
+    """:func:`fit_map` without its convergence warning, for callers that only need a start."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=_NOT_CONVERGED, category=RuntimeWarning)
+        return fit_map(*args, **kwargs)
 
 
 def _neg_log_post_from_spec(
@@ -671,6 +682,16 @@ def fit_map(  # shape-exempt(carbon): required hemisphere arg (code-shape rule 6
             best_lk = lk
             best_converged = conv
             best_n_steps = n_steps
+
+    if not best_converged:
+        warnings.warn(
+            f"{_NOT_CONVERGED} with method={method!r}, so the result may not be the best fit. "
+            "Try a larger max_steps, multi_start=5, method='LevenbergMarquardt', or starting "
+            "values closer to the data (for a spike, t_start near the rise). If it still does "
+            "not converge, use sample_nuts to explore the whole posterior.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     u_map = best_u
     model_map = parameter_space.constrain(u_map, model)

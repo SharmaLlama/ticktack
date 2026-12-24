@@ -9,10 +9,12 @@ inferring cosmic-ray production histories from tree-ring radiocarbon data.
 
     import ticktack as tt
 
+    # t_start and duration are in years (CE). fluence is the extra 14C production of
+    # the event, in atoms cm^-2 s^-1 yr (6.5 is about 2.1e8 atoms cm^-2).
     cbm        = tt.load_preset("Brehm21")
     production = tt.ProductionSum(
         steady = tt.SteadyProduction(),
-        spike  = tt.MiyakeSpike(t_start=774.3, duration=1.0, fluence=120.0),
+        spike  = tt.MiyakeSpike(t_start=774.3, duration=0.25, fluence=6.5),
         solar  = tt.HarmonicSolar.from_polar(amplitudes=0.0, phases=0.0),
     )
     model = tt.RadiocarbonModel(cbm, production)
@@ -97,6 +99,7 @@ from .solvers import (  # noqa: E402
 
 # Data
 from .error_model import ErrorModel  # noqa: E402
+from .seasonal import SeasonalExchange, SeasonalTerm  # noqa: E402
 from .timing import shift_timing, timing_mixture_log_likelihood  # noqa: E402
 from .data import (  # noqa: E402
     BUNDLED_DATASET_CATALOGUE,
@@ -133,6 +136,8 @@ from .linear import (  # noqa: E402
 # Fisher / information-geometry
 from .fisher import (  # noqa: E402
     CBMModeImpulseResult,
+    FisherPrior,
+    FisherSettings,
     FisherSpectrumResult,
     RelaxationModesResult,
     cbm_fisher_spectrum,
@@ -159,6 +164,20 @@ from .likelihood import (  # noqa: E402
     linear_posterior,
     marginal_log_likelihood,
     marginal_log_posterior,
+)
+
+# Production reconstruction
+from .reconstruction import (
+    BackgroundWeights,
+    ProductionDraws,
+    ProductionReconstruction,
+    ReconstructionSetup,
+    SimulatedMeasurements,
+    background_weights,
+    production_log_likelihood,
+    reconstruct_production,
+    sample_production,
+    simulate_measurements,
 )
 
 # MAP fitting
@@ -269,6 +288,8 @@ __all__ = [
     "BUNDLED_DATASET_CATALOGUE",
     "Dataset",
     "ErrorModel",
+    "SeasonalExchange",
+    "SeasonalTerm",
     "shift_timing",
     "timing_mixture_log_likelihood",
     "TreeRingSeries",
@@ -301,6 +322,8 @@ __all__ = [
     "RelaxationModesResult",
     "cbm_fisher_spectrum",
     "cbm_gp_fisher_spectrum",
+    "FisherPrior",
+    "FisherSettings",
     "cbm_mode_impulse_responses",
     "expected_fisher",
     "fisher_projection",
@@ -319,6 +342,17 @@ __all__ = [
     "linear_posterior",
     "marginal_log_likelihood",
     "marginal_log_posterior",
+    # reconstruction
+    "ReconstructionSetup",
+    "BackgroundWeights",
+    "background_weights",
+    "production_log_likelihood",
+    "ProductionReconstruction",
+    "reconstruct_production",
+    "ProductionDraws",
+    "sample_production",
+    "SimulatedMeasurements",
+    "simulate_measurements",
     # fitting
     "MAPResult",
     "fit_map",

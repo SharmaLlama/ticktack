@@ -44,6 +44,7 @@ import zodiax as zdx
 from .cbm import CarbonBoxModel, EffectiveCBM, ReversibleCBM
 from ._utils import _concrete
 from .constants import ALPHA_ATOMS_CM2_S_TO_KG_YR, DEFAULT_Q_STD
+from .seasonal import SeasonalMatrix
 from .production import (
     GPProduction,
     GriddedProduction,
@@ -541,7 +542,8 @@ def _eval_boxcar_pointwise_van_loan(
         _, psi1_act_b = van_loan_psi1_vec(A * da, b_scaled, 1.0)
         return sc * (jax.scipy.linalg.expm(A * dp) @ psi1_act_b)
 
-    return jax.vmap(_one_t)(delta_act, delta_post, scale)
+    # Batched: one matrix exponential per time at once needs hundreds of GB on a long grid.
+    return jax.lax.map(lambda x: _one_t(*x), (delta_act, delta_post, scale), batch_size=1024)
 
 
 def _eval_boxcar_pointwise(
@@ -652,9 +654,11 @@ def _eval_smooth_spike_pointwise_van_loan(
     t: jax.Array,
 ) -> jax.Array:
     """Van Loan ``expm`` fallback for smooth ``MiyakeSpike`` pointwise evaluation."""
-    return jax.vmap(
-        lambda ti: _smooth_prefix_van_loan_one(A, b_scaled, spike, ti, ti >= spike.t_start)
-    )(t)
+    return jax.lax.map(
+        lambda ti: _smooth_prefix_van_loan_one(A, b_scaled, spike, ti, ti >= spike.t_start),
+        t,
+        batch_size=32,
+    )
 
 
 def _eval_smooth_spike_pointwise(
@@ -893,6 +897,14 @@ def _delta_y_to_d14c(
     )
     selected = _select_boxes(d14c_all, box_indices)
     return selected + jnp.asarray(delta_lab, dtype=jnp.float64)
+
+
+def _require_fixed_matrix(solver: object, routine: str, instead: str) -> None:
+    """Raise `ValueError` if `solver` has a ``matrix_A_fn`` that `routine` would ignore."""
+    if getattr(solver, "matrix_A_fn", None) is not None:
+        raise ValueError(
+            f"{routine} uses the box model's fixed matrix, so it would silently ignore the "
+            f"solver's matrix_A_fn (such as seasonal exchange). {instead}")
 
 
 class AbstractSolver(zdx.Base):
@@ -1712,6 +1724,8 @@ class _AdaptiveODESolver(AbstractSolver):
     t_equilibrium: float = eqx.field(static=True)  # +inf when not given
 
     def _A_at(self, cbm: CarbonBoxModel, t: jax.Array) -> jax.Array:
+        if isinstance(self.matrix_A_fn, SeasonalMatrix):
+            return self.matrix_A_fn.matrix(cbm, t)  # on the rates of the model being solved
         return self.matrix_A_fn(t) if self.matrix_A_fn is not None else cbm.matrix_A_at(t)
 
     def _masses_at(self, cbm: CarbonBoxModel, t: jax.Array) -> jax.Array:
@@ -1733,6 +1747,20 @@ class _AdaptiveODESolver(AbstractSolver):
         first, middle and last time requested, to 1e-6 of the norm of the model's own
         fluxes. Skipped when times or callbacks are traced (inside ``jit``).
         """
+        if isinstance(self.matrix_A_fn, SeasonalMatrix):
+            # Seasonal exchange changes gross fluxes on purpose; each stays balanced, so the
+            # masses stay fixed and there is no M(t) to agree with.
+            if self.masses_fn is not None or _cbm_has_nonautonomous_masses(cbm):
+                raise ValueError(
+                    "Seasonal exchange needs fixed carbon masses: drop masses_fn and use a "
+                    "model whose masses do not change with time."
+                )
+            if getattr(self, "_custom_backend_fn", None) is not None:
+                raise ValueError(
+                    "A ModaxSolver backend_fn is not given the matrix, so it would ignore "
+                    "seasonal exchange. Leave out backend_fn, or use DiffraxSolver.")
+            self.matrix_A_fn.check(cbm)
+            return
         if not self._uses_time_varying_masses(cbm) or (t_np := _concrete(ts)) is None:
             return
         n, lam = cbm.n_boxes, float(cbm.decay_rate)
@@ -2061,7 +2089,8 @@ def _load_modax_module() -> ModuleType:
         raise ImportError(
             "ModaxSolver requires the optional CUDA package 'modax-solvers' "
             "(Berry et al. 2026, arXiv:2609.35661). Install via "
-            "`pip install 'ticktack[cuda]'` on a CUDA-enabled machine, or use "
+            "`pip install 'ticktack[cuda] @ git+https://github.com/SharmaLlama/ticktack.git'` "
+            "on a CUDA-enabled machine, or use "
             "`ExactLinearSolver` / `DiffraxSolver`."
         ) from exc
 
