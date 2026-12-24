@@ -5,6 +5,8 @@ attribute, and the three optimiser sites in ``fields.py`` each guessed a
 different default through ``getattr`` (False, True, False).
 """
 
+from pathlib import Path
+
 import pytest
 
 import ticktack.fields as F
@@ -31,6 +33,5 @@ def test_documented_default_is_false():
 
 
 def test_no_getattr_zero_mode_fallbacks_remain():
-    import inspect
-
-    assert 'getattr(kern_opt, "zero_mode"' not in inspect.getsource(F)
+    for path in Path(F.__file__).parent.glob("*.py"):
+        assert 'getattr(kern_opt, "zero_mode"' not in path.read_text(encoding="utf-8")
