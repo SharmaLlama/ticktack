@@ -562,6 +562,46 @@ def _resolve_psi_prior_prec(
     return 0.5 * (prec + prec.T)
 
 
+def _span_basis(a: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """SVD of ``a`` keeping only its independent directions (dropped ones are zeroed).
+
+    Returns ``(q, inv_s, vt)``: an orthonormal basis of the span of ``a``, and what
+    completes its pseudo-inverse ``vt.T @ diag(inv_s) @ q.T``.
+    """
+    u, s, vt = jnp.linalg.svd(a, full_matrices=False)
+    keep = s > 1e-13 * jnp.maximum(jnp.max(s), 1.0)
+    inv_s = jnp.where(keep, 1.0 / jnp.where(keep, s, 1.0), 0.0)
+    return u * keep, inv_s, vt
+
+
+def _remove_span(q: jax.Array, b: jax.Array) -> jax.Array:
+    """``b`` minus its projection on ``q``, applied twice to limit rounding."""
+    b = b - q @ (q.T @ b)
+    return b - q @ (q.T @ b)
+
+
+@jax.custom_jvp
+def _project_off(a: jax.Array, b: jax.Array) -> jax.Array:
+    """The part of ``b`` that no combination of the columns of ``a`` can explain.
+
+    ``a`` may contain columns that are zero or repeat one another. An unpivoted
+    QR gets these wrong, because it gives each such column an arbitrary direction
+    which later columns then lean on.
+    """
+    return _remove_span(_span_basis(a)[0], b)
+
+
+@_project_off.defjvp
+def _project_off_jvp(primals, tangents):
+    # Derivative of an orthogonal projector (Golub & Pereyra 1973). Differentiating
+    # the SVD itself gives NaN when two singular values are equal, e.g. both zero.
+    (a, b), (da, db) = primals, tangents
+    q, inv_s, vt = _span_basis(a)
+    a_pinv = (vt.T * inv_s) @ q.T
+    perp = _remove_span(q, b)
+    return perp, _remove_span(q, db - da @ (a_pinv @ b)) - a_pinv.T @ (da.T @ perp)
+
+
 def cbm_fisher_spectrum(
     forward_fn: Callable[..., Any],
     theta_cbm: Any,
@@ -597,7 +637,8 @@ def cbm_fisher_spectrum(
         1D Gaussian standard deviations ``sigma`` or 2D precision matrix ``Σ_d⁻¹``.
     psi_nuisance : pytree or 1D array, optional
         Nuisance production and baseline-offset parameters ``ψ`` to marginalize
-        via stabilized QR Schur complement.
+        via a Schur complement. Nuisances with no effect, or repeating
+        one another, are allowed.
     prior_cbm_cov, prior_cbm_prec, prior_cbm_root, prior_cbm_sd : array-like, optional
         Gaussian prior specification on ``θ_CBM`` (specify at most one; defaults
         to standard normal ``I`` on active coordinates). Infinite variances or
@@ -692,7 +733,7 @@ def cbm_fisher_spectrum(
     active_idx = jnp.asarray(onp.flatnonzero(c_mask), dtype=jnp.int32)
     p_act = active_idx.shape[0]
 
-    # Stabilized QR Schur-complement marginalization over nuisance ψ:
+    # Schur-complement marginalization over nuisance ψ by orthogonal projection:
     # Project A_θ = [W_θ; 0] orthogonally off col(A_ψ), A_ψ = [W_ψ; L_{Π_ψ}ᵀ],
     # so J_{θ,⊥}ᵀ J_{θ,⊥} = F_θθ - F_θψ (F_ψψ + Π_ψ)⁻¹ F_ψθ without normal-equation
     # condition-number squaring or cancellation.
@@ -710,14 +751,7 @@ def cbm_fisher_spectrum(
         a_theta_full = jnp.concatenate(
             [w_theta, jnp.zeros((p_psi, p_full), dtype=jnp.float64)], axis=0
         )
-        q_psi, r_psi = jnp.linalg.qr(a_psi, mode="reduced")
-        r_diag = jnp.abs(jnp.diag(r_psi))
-        r_scale = jnp.maximum(jnp.max(r_diag), 1.0)
-        col_ok = (r_diag > 1e-13 * r_scale).astype(jnp.float64)
-        q_psi = q_psi * col_ok[None, :]
-        # Two-pass DGKS orthogonal projection guarantees ||Q_ψᵀ J_⊥|| < eps_mach:
-        j_full_perp = a_theta_full - q_psi @ (q_psi.T @ a_theta_full)
-        j_full_perp = j_full_perp - q_psi @ (q_psi.T @ j_full_perp)
+        j_full_perp = _project_off(a_psi, a_theta_full)
     else:
         j_full_perp = w_theta
 
@@ -1671,7 +1705,7 @@ def cbm_gp_fisher_spectrum(
     of ``L_eff^{-1} H_cov(cbm0)`` without squaring condition numbers or forming
     ``O(N^2)`` tensors, then nonlinear :class:`~ticktack.production.MiyakeSpike` tangents
     (and any uninformative infinite-variance offset columns) are projected out via the
-    stabilized QR Schur complement inside :func:`cbm_fisher_spectrum`. Setting
+    Schur complement inside :func:`cbm_fisher_spectrum`. Setting
     ``include_covariance_fisher=False`` selects the mean-only Gauss--Newton
     approximation with ``Sigma_eff`` frozen at the reference ``cbm``. The returned
     :class:`FisherSpectrumResult` can be passed directly to
