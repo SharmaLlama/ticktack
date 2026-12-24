@@ -124,7 +124,7 @@ model_v1_units = tt.RadiocarbonModel(
 )
 ```
 
-If you also use `astropy.units` in legacy analysis scripts, install the optional extra `pip install "ticktack[legacy]"`.
+If you also use `astropy.units` in legacy analysis scripts, install the optional extra `pip install "ticktack[legacy] @ git+https://github.com/SharmaLlama/ticktack.git"`.
 
 ---
 

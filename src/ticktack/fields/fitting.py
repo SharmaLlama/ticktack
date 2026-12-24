@@ -34,7 +34,7 @@ from ..linear import (
 )
 from ..model import RadiocarbonModel, _require_hemisphere_for_t_fine
 from ..production import MiyakeSpike, ProductionSum, ProductionTerm, SteadyProduction
-from ..solvers import ExactLinearSolver, _modal_decomposition
+from ..solvers import ExactLinearSolver, _modal_decomposition, _require_fixed_matrix
 from .field_classes import GaussianField, _FieldBase
 from .kernels import (
     DEFAULT_SPIKE_LOG_DURATION_PRIOR,
@@ -212,6 +212,14 @@ def _eval_extra_terms_d14c(
     return total_exc
 
 
+def _field_solver(solver: object) -> ExactLinearSolver:
+    """The solver `predict_field_d14c` uses, refusing one whose matrix it would ignore."""
+    _require_fixed_matrix(
+        solver, "predict_field_d14c",
+        "Use model.predict_d14c or predict_fine, which solve with your solver.")
+    return solver if isinstance(solver, ExactLinearSolver) else ExactLinearSolver()
+
+
 def predict_field_d14c(
     model_or_result: RadiocarbonModel | IFTFieldFitResult,
     dataset_or_series: Dataset | TreeRingSeries | None = None,
@@ -243,7 +251,7 @@ def predict_field_d14c(
             f"Expected RadiocarbonModel or IFTFieldFitResult, got {type(model_or_result)!r}."
         )
 
-    solver = model.solver if isinstance(model.solver, ExactLinearSolver) else ExactLinearSolver()
+    solver = _field_solver(model.solver)
     field, _, extras = _extract_field_and_extras(model.production)
 
     if t_fine is not None:
@@ -918,6 +926,10 @@ def _build_field_fit_workspace(
     """Build operator and QR-whitened nuisance state for a validated ``RadiocarbonModel``."""
     if not isinstance(model, RadiocarbonModel):
         raise TypeError(f"Expected RadiocarbonModel, got {type(model)!r}.")
+    _require_fixed_matrix(
+        model.solver, "A field fit, its evidence or its samples",
+        "Use a solver without matrix_A_fn, or give the field its latent values and use "
+        "joint_log_likelihood.")
     eff_mode = _validate_offset_mode(nuisance.offset_mode, nuisance.allowed_offset_modes)
     eff_inc_init = (
         True

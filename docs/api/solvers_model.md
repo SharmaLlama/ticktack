@@ -17,3 +17,11 @@ Forward time-propagation backends (`ticktack.solvers`) and the top-level `Radioc
 ::: ticktack.solvers
     options:
       show_root_heading: false
+
+---
+
+## `ticktack.seasonal`
+
+::: ticktack.seasonal
+    options:
+      show_root_heading: false

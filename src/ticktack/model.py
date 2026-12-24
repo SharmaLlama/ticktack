@@ -47,6 +47,7 @@ from .solvers import (
     ModaxSolver,
     _cbm_has_nonautonomous_masses,
     _delta_y_to_d14c,
+    _require_fixed_matrix,
 )
 
 __all__ = [
@@ -471,6 +472,8 @@ class RadiocarbonModel(zdx.Base):
         jax.Array
             Shape ``(len(t_lag),)`` impulse response values.
         """
+        _require_fixed_matrix(
+            self.solver, "impulse_response", "Solve a short pulse with predict_fine instead.")
         A = self.cbm.matrix_A()
         b = self.cbm.production_vector()
         box_idx = self._resolve_box(box, hemisphere)
@@ -507,6 +510,9 @@ class RadiocarbonModel(zdx.Base):
             Complex ``float64`` array of shape ``(len(omegas),)`` with the
             Fourier transform of the causal impulse response.
         """
+        _require_fixed_matrix(
+            self.solver, "transfer_function",
+            "A matrix that changes with time has no single transfer function.")
         A = self.cbm.matrix_A()
         b = self.cbm.production_vector()
         box_idx = self._resolve_box(box, hemisphere)
