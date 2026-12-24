@@ -2508,6 +2508,11 @@ def _prepare_dataset_kalman_inputs(
     """Validate and extract autonomous CBM operators, concrete windows, and nuisance spec."""
     if not isinstance(model, _model.RadiocarbonModel) or not isinstance(dataset, _data.Dataset):
         raise TypeError("kalman_gp_dataset requires (model: RadiocarbonModel, dataset: Dataset).")
+    if model.error_model is not None and model.error_model.student_t_dof is not None:
+        raise ValueError(
+            "The Kalman likelihoods do not support Student-t errors, with or without kappa. "
+            "Use marginal_log_likelihood with ErrorModel(kappa=...) instead."
+        )
     has_var_mass = bool(getattr(model.solver, "has_time_varying_masses", False))
     if _solvers._cbm_has_nonautonomous_masses(model.cbm) or has_var_mass:
         raise ValueError("State-space Kalman GP requires an autonomous CarbonBoxModel and solver.")
@@ -2574,6 +2579,10 @@ def kalman_gp_dataset_loglike(
     ``Σ_∞``. Agrees with [`kalman_gp_dataset`][ticktack.kalman.kalman_gp_dataset]
     and the dense SciPy double-integral MVN oracle to ``rtol=1e-11`` (verified in
     ``test_kalman_intcal_scale.py``).
+
+    Of ``model.error_model`` this reads only ``student_t_dof``, to refuse Student-t
+    errors. It ignores the extra scatter ``tau`` and the offset widths: the errors are
+    the quoted ones and the offset widths are the arguments below.
 
     Parameters
     ----------
@@ -2648,6 +2657,10 @@ def kalman_gp_dataset(
     2. ``model.predict_d14c(dataset, concat=True)`` subtracts all components in
        ``model.production`` deterministically at their current parameter values
        rather than analytically marginalizing ``HarmonicSolar`` or ``LinearTrend``.
+
+    Of ``model.error_model`` this reads only ``student_t_dof``, to refuse Student-t
+    errors. It ignores the extra scatter ``tau`` and the offset widths: the errors are
+    the quoted ones and the offset widths are the arguments below.
 
     Parameters
     ----------

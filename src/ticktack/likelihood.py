@@ -1188,18 +1188,19 @@ def _refuse_ignored_widths(
 ) -> jax.Array:
     """Return ``result``, raising if it left out laboratory or series widths.
 
-    A ``lab_sd`` of zero leaves nothing out. Under ``jax.jit`` its value is only
-    known when the code runs, so the check travels with ``result``.
+    A width of zero leaves nothing out. Under ``jax.jit`` a width is only known
+    when the code runs, so the check travels with ``result``.
     """
     em = model.error_model
     if em is None:
         return result
     message = f"ErrorModel lab_sd and series_sd {how_to_use_them}"
-    known = _concrete(em.lab_sd)
-    if em.series_sd is None and known is None:
-        return eqx.error_if(result, em.lab_sd != 0.0, message)
-    if em.series_sd is not None or known != 0.0:
+    widths = [em.lab_sd] if em.series_sd is None else [em.lab_sd, em.series_sd]
+    known = [_concrete(width) for width in widths]
+    if any(k is not None and k != 0.0 for k in known):
         raise ValueError(message)
+    if any(k is None for k in known):
+        return eqx.error_if(result, jnp.any(jnp.stack(widths) != 0.0), message)
     return result
 
 
@@ -1234,7 +1235,9 @@ def _refuse_unused_widths(
 def _has_explicit_errors(model: RadiocarbonModel) -> bool:
     """True when offsets are sampled or errors are Student-t, so nothing is integrated out."""
     em = model.error_model
-    return em is not None and (em.offset_z is not None or em.student_t_dof is not None)
+    if em is None:
+        return False
+    return em.offset_z is not None or (em.student_t_dof is not None and em.kappa is None)
 
 
 def _noise_varies(model: RadiocarbonModel, parameter_space: ParameterSpace) -> bool:
@@ -1961,8 +1964,8 @@ def marginal_log_likelihood(
     if _has_explicit_errors(model):
         raise ValueError(
             "marginal_log_likelihood integrates the offsets out of Gaussian errors. With "
-            "Student-t errors (student_t_dof) or sampled offsets (offset_z) there is no such "
-            "closed form: use joint_log_likelihood."
+            "Student-t errors (student_t_dof without kappa) or sampled offsets (offset_z) there "
+            "is no such closed form: use joint_log_likelihood."
         )
     sigma = observation_sigma(model.error_model, dataset, sigma_jitter)
     sigma = _check_offset_mode(model, cfg, sigma)
@@ -2061,7 +2064,7 @@ def _explicit_log_likelihood(
             "Student-t errors cannot have their offsets integrated out. Sample them with "
             "ErrorModel.with_sampled_offsets(), or set offset_mode='none' to have no offsets."
         )
-    if em.student_t_dof is None:
+    if em.student_t_dof is None or em.kappa is not None:
         total = jnp.sum(jsp.stats.norm.logpdf(resid, scale=sigma))
     else:
         total = jnp.sum(jsp.stats.t.logpdf(resid, em.student_t_dof, scale=sigma))
@@ -2316,7 +2319,8 @@ def _linear_posterior_impl(
     box: int | None,
     sigma_jitter_arr: jax.Array | None,
 ) -> LinearPosteriorResult:
-    sigma = observation_sigma(model.error_model, dataset, sigma_jitter_arr)
+    n_series, em = dataset.n_series, model.error_model
+    sigma = _check_offset_mode(model, cfg, observation_sigma(em, dataset, sigma_jitter_arr))
 
     resid = _nonlinear_residual(model, dataset, cfg)
     X, prior_mean, prior_sd, gp_projs, field_init_roots, init_state_blocks = (
@@ -2330,7 +2334,8 @@ def _linear_posterior_impl(
         method=cfg.whiten_method,
     )
     coeff_mean, coeff_cov = lm.posterior(resid, sigma)
-    ring_pred_mean = dataset.d14c_flat - resid + X @ coeff_mean
+    # With nothing marginalized, the predictions do not depend on sigma.
+    ring_pred_mean = _check_offset_mode(model, cfg, dataset.d14c_flat - resid + X @ coeff_mean)
 
     # --- Reconstruct initial-state posterior vector (delta_y(t_0) across all boxes) ---
     (
@@ -2343,7 +2348,6 @@ def _linear_posterior_impl(
     )
 
     # --- Reconstruct offsets ---
-    n_series, em = dataset.n_series, model.error_model
     n_off = _offset_column_count(cfg, n_series, em)
     offset_global_mean, offset_lab_means = _unpack_offset_coeffs(coeff_mean, cfg, n_series, em)
     baseline_d14c = offset_global_mean
@@ -2665,8 +2669,9 @@ def linear_posterior(
     if _has_explicit_errors(model):
         raise ValueError(
             "linear_posterior needs Gaussian errors with the offsets integrated out; with "
-            "student_t_dof or offset_z set there is no closed-form posterior."
+            "student_t_dof (without kappa) or offset_z set there is no closed-form posterior."
         )
+    _check_offset_mode(model, cfg_eff, jnp.zeros(()))  # raise early if widths are known
     n_draws_int = int(n_draws)
     if n_draws_int > 0 and rng_key is None:
         raise ValueError("rng_key is required when n_draws > 0.")
@@ -2722,7 +2727,6 @@ def linear_posterior(
         box_int,
         jit_arr,
     )
-    res = res._replace(coeff_mean=_check_offset_mode(model, cfg_eff, res.coeff_mean))
     if not anchors_match:
         return res._replace(
             initial_state_mean=None,

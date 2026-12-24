@@ -44,11 +44,52 @@ loglike_heavy = tt.joint_log_likelihood(heavy, dataset, tt.LinearMarginalConfig(
 heavy_space = tt.ParameterSpace(heavy, [tt.ParamSpec.normal("error_model.offset_z", 0.0, 1.0)])
 ```
 
-The Kalman likelihoods in `ticktack.kalman` and the Fisher-information routines
-do not read `error_model` yet: they use the quoted errors only.
+## Student-t errors with the offsets integrated out
+
+Given one weight `kappa` per measurement the heavy-tailed errors are Gaussian, so
+`marginal_log_likelihood` and `linear_posterior` work. To sample the full
+posterior, alternate draws of the offsets with draws of `kappa`. The example below
+only shows the calls: its residuals are placeholder zeros and it draws no offsets.
+In a real sampler the residuals are `dataset.d14c_flat` minus
+`model.predict_d14c(dataset, concat=True)` minus the current draw of the offsets on
+each measurement:
+
+```python
+import jax
+import numpy as np
+
+weights = np.ones(dataset.n_obs)
+errors = tt.ErrorModel(["ETH", "ETH", "Nagoya"], student_t_dof=4.0, kappa=weights)
+residuals = np.zeros(dataset.n_obs)  # placeholder
+errors = errors.with_kappa(errors.draw_kappa(jax.random.PRNGKey(0), dataset, residuals))
+```
+
+## Series that may be mis-dated
+
+Give each series a timing group (series that must move together). Each group has
+one offset in years; positive moves the growth windows later.
+
+```python
+moved = tt.shift_timing(dataset, [0, 0, 1], [0.0, 0.5])
+loglike = tt.timing_mixture_log_likelihood(
+    model, dataset, [0, 0, 1],
+    offsets=[[0.0], [-1.0, 0.0, 1.0]],
+    probabilities=[[1.0], [0.25, 0.5, 0.25]],
+)
+```
+
+The Kalman likelihoods raise for Student-t errors.
+
+Apart from that refusal, the Kalman likelihoods in `ticktack.kalman`, the
+field-fitting routines in `ticktack.fields` and the Fisher-information routines do
+not read `error_model` yet: they use the quoted errors only.
 
 ---
 
 ::: ticktack.error_model
+    options:
+      show_root_heading: false
+
+::: ticktack.timing
     options:
       show_root_heading: false
