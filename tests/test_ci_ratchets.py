@@ -262,6 +262,14 @@ def test_repo_ratchets_config_matches_baseline() -> None:
     assert total_lines <= int(cfg["max_src_code_lines"])
 
 
+def test_every_fields_module_needs_claude_review() -> None:
+    cfg = json.loads((REPO_ROOT / ".github" / "ci_ratchets.json").read_text())
+    files = (REPO_ROOT / "src" / "ticktack" / "fields").rglob("*.py")
+    present = {f.relative_to(REPO_ROOT).as_posix() for f in files}
+    missing = present - set(cfg["claude_review_modules"])
+    assert present and not missing, f"add to claude_review_modules: {sorted(missing)}"
+
+
 def test_ci_scripts_obey_function_shape_limits() -> None:
     """Every function in `.github/scripts/*.py` must be <=80 code lines and <=8 parameters."""
     for script in sorted(SCRIPTS_DIR.glob("*.py")):
@@ -493,3 +501,33 @@ def test_check_changed_function_shapes_enforces_limits_and_carbon_exemptions(
     _git("commit", "-m", "valid carbon exemption")
     assert check_ratchets.check_shape_exemptions(pkg) == []
     assert check_ratchets.check_changed_function_shapes(tmp_path, "main") == []
+
+
+def test_splitting_a_module_keeps_the_ceilings_of_moved_functions(tmp_path: Path) -> None:
+    """``x.py`` split into ``x/`` moves functions; it does not make them new ones."""
+    import subprocess
+
+    def _git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True)
+
+    _git("init", "-b", "main")
+    _git("config", "user.name", "Test")
+    _git("config", "user.email", "test@example.com")
+    pkg = tmp_path / "src" / "ticktack"
+    pkg.mkdir(parents=True)
+    wide = "def legacy_wide(a, b, c, d, e, f, g, h, i, j):\n    return a + j\n"
+    (pkg / "kernel.py").write_text(wide, encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "base")
+
+    _git("checkout", "-b", "feature")
+    (pkg / "kernel.py").unlink()
+    (pkg / "kernel").mkdir()
+    (pkg / "kernel" / "part.py").write_text(
+        wide + "\ndef too_many(a, b, c, d, e, f, g, h, i):\n    return a + i\n", encoding="utf-8"
+    )
+    _git("add", "-A")
+    _git("commit", "-m", "split")
+
+    errs = check_ratchets.check_changed_function_shapes(tmp_path, "main")
+    assert len(errs) == 1 and "too_many" in errs[0]

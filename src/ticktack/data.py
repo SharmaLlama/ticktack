@@ -678,6 +678,8 @@ class TreeRingSeries(zdx.Base):
     sub_t_starts: jax.Array
     sub_t_ends: jax.Array
     sub_weights: jax.Array
+    window_shift: jax.Array
+    """Years by which :func:`~ticktack.timing.shift_timing` has moved the windows."""
     seasonal_weights: SeasonalWeights
     name: str = eqx.field(static=True)
     hemisphere: HemisphereType = eqx.field(static=True)
@@ -742,6 +744,7 @@ class TreeRingSeries(zdx.Base):
         self.sub_t_starts = sub_s
         self.sub_t_ends = sub_e
         self.sub_weights = sub_w
+        self.window_shift = jnp.zeros((), dtype=jnp.float64)
         self.seasonal_weights = sw
         self.raw_years = jnp.asarray(raw_np, dtype=jnp.float64)
         self.years_ce = years_ce_arr

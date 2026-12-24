@@ -463,6 +463,19 @@ def _qualified_functions(
     return found
 
 
+def _base_source(repo_root: Path, merge_base: str, rel_path: str) -> str | None:
+    """``rel_path`` at ``merge_base``, or the module that this change split into its package.
+
+    Splitting ``x.py`` into ``x/`` moves functions without editing them, so they keep the
+    ceilings they had in ``x.py``.
+    """
+    source = _git_show_text(repo_root, merge_base, rel_path)
+    module = Path(rel_path).parent.with_suffix(".py")
+    if source is not None or (repo_root / module).exists():
+        return source
+    return _git_show_text(repo_root, merge_base, module.as_posix())
+
+
 def _base_function_shapes(base_src: str | None) -> dict[tuple[str, int], tuple[int, int]]:
     """Map qualified function keys in ``base_src`` to ``(code_lines, param_count)``."""
     if base_src is None:
@@ -503,7 +516,7 @@ def check_changed_function_shapes(
         if not added_code:
             continue
         exempt_by_line, _ = extract_shape_exemptions(source, filename=rel_path)
-        base_shapes = _base_function_shapes(_git_show_text(repo_root, merge_base, rel_path))
+        base_shapes = _base_function_shapes(_base_source(repo_root, merge_base, rel_path))
         for key, node in _qualified_functions(ast.parse(source)):
             deco_start = min((d.lineno for d in node.decorator_list), default=node.lineno)
             end_lineno = node.end_lineno or node.lineno
