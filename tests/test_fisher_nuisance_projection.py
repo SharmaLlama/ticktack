@@ -79,3 +79,65 @@ def test_gradient_through_degenerate_nuisances(name):
     ) / (2.0 * step)
     assert np.isfinite(grad)
     np.testing.assert_allclose(grad, reference, rtol=1e-6)
+
+
+# Two offsets on separate halves of the data (equal singular values), and the same
+# with a nuisance that does nothing.
+HALVES = [np.repeat([1.0, 0.0], 4), np.repeat([0.0, 1.0], 4)]
+CURVATURE_SETS = {"equal_offsets": HALVES, "offsets_and_no_effect": [ZERO, *HALVES]}
+
+
+def _d_eff_of(columns, x):
+    """``d_eff`` when the box-model sensitivities (not the nuisances) depend on ``x``."""
+    w_theta = jnp.asarray(W_THETA) * (1.0 + x * jnp.arange(8.0))[:, None]
+    w_psi = jnp.stack([jnp.asarray(c) for c in columns], axis=1)
+    return cbm_fisher_spectrum(
+        lambda theta, psi: w_theta @ theta + w_psi @ psi,
+        jnp.zeros(2),
+        jnp.asarray(SIGMA),
+        psi_nuisance=jnp.zeros(w_psi.shape[1]),
+        exclude_total_mass=False,
+    ).d_eff
+
+
+@pytest.mark.parametrize("name", CURVATURE_SETS)
+def test_second_derivatives_are_finite_and_correct(name):
+    columns = CURVATURE_SETS[name]
+
+    def value(x):
+        return _d_eff_of(columns, x)
+
+    step = 1e-4
+    reference = (value(0.1 + step) - 2.0 * value(0.1) + value(0.1 - step)) / step**2
+    for hessian in (jax.hessian(value), jax.jacrev(jax.grad(value))):
+        np.testing.assert_allclose(hessian(0.1), reference, rtol=1e-5)
+
+
+def test_vmap_matches_one_at_a_time():
+    xs = jnp.array([0.0, 0.1, 0.2])
+
+    def value(x):
+        return _d_eff_of(CURVATURE_SETS["offsets_and_no_effect"], x)
+
+    np.testing.assert_allclose(jax.vmap(value)(xs), [value(x) for x in xs], rtol=1e-12)
+    np.testing.assert_allclose(
+        jax.vmap(jax.grad(value))(xs), [jax.grad(value)(x) for x in xs], rtol=1e-10
+    )
+
+
+def test_a_tight_prior_on_one_nuisance_does_not_drop_the_others():
+    w_theta = jnp.asarray(W_THETA)
+    w_psi = jnp.stack([jnp.asarray(U), jnp.asarray(V)], axis=1)
+
+    def marginal(precision):
+        return cbm_fisher_spectrum(
+            lambda theta, psi: w_theta @ theta + w_psi @ psi,
+            jnp.zeros(2),
+            jnp.asarray(SIGMA),
+            psi_nuisance=jnp.zeros(2),
+            prior_psi_prec=jnp.diag(jnp.array([0.0, precision])),
+            exclude_total_mass=False,
+        ).marginal_fisher
+
+    # A very tight prior pins V, so only U is left to marginalize.
+    np.testing.assert_allclose(marginal(1e28), _dense([U])[0], rtol=1e-8)
