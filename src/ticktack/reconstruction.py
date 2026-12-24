@@ -26,11 +26,20 @@ from .error_model import observation_sigma
 from .likelihood import _obs_boxes
 from .linear import LinearMarginal, _build_obs_matrix, hierarchical_offset_design
 from .model import RadiocarbonModel
+from .production import GPProduction
 
 __all__ = ["ReconstructionSetup", "production_log_likelihood"]
 
 # Width of the series offsets (permil) when no error model gives one.
 _DEFAULT_SERIES_SD = 1.5
+
+
+class _Fixed:
+    """The dataset and time steps. ``jax.jit`` treats them as constants, not as arguments."""
+
+    def __init__(self, dataset: Dataset, schedule: _kalman._CompressedKalmanSchedule) -> None:
+        self.dataset = dataset
+        self.schedule = schedule
 
 
 class ReconstructionSetup(zdx.Base):
@@ -62,10 +71,9 @@ class ReconstructionSetup(zdx.Base):
         largest step that fits), or ``extra_terms`` has the wrong number of rows.
     """
 
-    dataset: Dataset
+    fixed: _Fixed = eqx.field(static=True)
     d14c: jax.Array
     rows: jax.Array
-    schedule: _kalman._CompressedKalmanSchedule
     extra_terms: LinearMarginal | None
     level_prior_sd: jax.Array
     step_years: float = eqx.field(static=True)
@@ -79,7 +87,12 @@ class ReconstructionSetup(zdx.Base):
     ) -> None:
         if not isinstance(dataset, Dataset):
             raise TypeError("ReconstructionSetup needs a Dataset; pass Dataset([series]).")
-        self.step_years = _kalman._validate_scalar_step_dt(step_years)
+        step = _concrete(step_years)
+        if step is None or step.ndim != 0 or not (np.isfinite(step) and step > 0.0):
+            raise ValueError(
+                f"step_years must be a number of years greater than zero; got {step_years}."
+            )
+        self.step_years = float(step)
         self.level_prior_sd = jnp.asarray(level_prior_sd, dtype=jnp.float64)
         known = _concrete(self.level_prior_sd)
         if known is not None and not (np.isfinite(known) and known > 0.0):
@@ -92,11 +105,19 @@ class ReconstructionSetup(zdx.Base):
                 f"extra_terms must be a LinearMarginal with one row per measurement "
                 f"({dataset.n_obs})."
             )
-        self.dataset = dataset
+        design = None if extra_terms is None else _concrete(extra_terms.design)
+        if design is not None and not np.all(np.isfinite(design)):
+            raise ValueError("The extra_terms design must be finite.")
         self.d14c = dataset.d14c_flat
         self.extra_terms = extra_terms
         self.rows = jnp.arange(dataset.n_obs)
-        self.schedule = _build_schedule(dataset, self.step_years, np.arange(dataset.n_obs))
+        schedule = _build_schedule(dataset, self.step_years, np.arange(dataset.n_obs))
+        self.fixed = _Fixed(dataset, schedule)
+
+    @property
+    def dataset(self) -> Dataset:
+        """The measurements the setup was built from."""
+        return self.fixed.dataset
 
     def with_d14c(self, values: ArrayLike) -> ReconstructionSetup:
         """Return a copy with new measured values (permil), for example simulated ones.
@@ -136,7 +157,9 @@ class ReconstructionSetup(zdx.Base):
             raise ValueError("mask leaves no measurements.")
         rows = np.flatnonzero(known)
         schedule = _build_schedule(self.dataset, self.step_years, rows)
-        return eqx.tree_at(lambda s: (s.rows, s.schedule), self, (jnp.asarray(rows), schedule))
+        chosen = eqx.tree_at(lambda s: s.rows, self, jnp.asarray(rows))
+        object.__setattr__(chosen, "fixed", _Fixed(self.dataset, schedule))
+        return chosen
 
 
 def _box_labels(dataset: Dataset) -> list[tuple[str, str]]:
@@ -164,7 +187,7 @@ def _build_schedule(
     edges = np.concatenate([windows.starts_flat, windows.ends_flat])
     steps = (edges - edges.min()) / step_years
     if np.any(np.abs(steps - np.round(steps)) > _kalman._AUTO_DT_GRID_RTOL):
-        best = _kalman._resolve_auto_step_dt(windows)
+        best = _largest_step(dataset, windows, used)
         raise ValueError(
             f"A growing season starts or ends between two steps of {step_years} yr. "
             f"The largest step that fits these measurements is {best} yr."
@@ -178,6 +201,31 @@ def _build_schedule(
     )
     return _kalman._build_compressed_kalman_schedule(
         windows, channels, zeros, step_years, "production_log_likelihood"
+    )
+
+
+def _largest_step(dataset: Dataset, windows: _kalman._RaggedWindows, used: np.ndarray) -> float:
+    """The largest step on which every window starts and ends, or a message naming the series."""
+    try:
+        return _kalman._resolve_auto_step_dt(windows)
+    except ValueError:
+        pass
+    series = np.repeat(np.arange(dataset.n_series), [s.n_obs for s in dataset.series])[used]
+    part = np.repeat(series, windows.lengths)
+    first = windows.starts_flat.min()
+    bad = []
+    for i, one in enumerate(dataset.series):
+        edges = np.r_[first, windows.starts_flat[part == i], windows.ends_flat[part == i]]
+        try:
+            _kalman._resolve_auto_step_dt(
+                _kalman._RaggedWindows(edges, edges, np.ones_like(edges), np.array([edges.size]))
+            )
+        except ValueError:
+            bad.append(one.name)
+    named = f"of series {', '.join(map(repr, bad))} " if bad else ""
+    raise ValueError(
+        f"The growing seasons {named}fit no time step of at least 0.0001 yr; "
+        "round their start and end times, for example to whole months."
     )
 
 
@@ -214,6 +262,20 @@ def _offsets_and_terms(
     return columns, mean
 
 
+def _refuse_gp_production(model: RadiocarbonModel) -> None:
+    """A ``GPProduction`` in the model adds nothing here, so say so rather than ignore it."""
+
+    def is_gp(part):
+        return isinstance(part, GPProduction)
+
+    parts = jax.tree_util.tree_leaves(model.production, is_leaf=is_gp)
+    if any(is_gp(p) and p.coefficients is None for p in parts):
+        raise ValueError(
+            "model.production holds a GPProduction, which production_log_likelihood would "
+            "ignore. Pass its kernel as the kernel argument and remove it from the model."
+        )
+
+
 def production_log_likelihood(
     model: RadiocarbonModel, kernel: tgk.Kernel, setup: ReconstructionSetup
 ) -> jax.Array:
@@ -230,7 +292,8 @@ def production_log_likelihood(
     ``series_sd`` (1.5 permil if not set). Without an error model the quoted
     errors and series offsets of 1.5 permil are used.
 
-    It works under ``jax.jit``, and ``jax.grad`` differentiates it in the
+    It works under ``jax.jit`` (the setup's measurement dates are then built into
+    the compiled function), and ``jax.grad`` differentiates it in the
     kernel, ``tau``, the offset widths, ``kappa`` and the priors of the extra
     terms.
 
@@ -241,7 +304,8 @@ def production_log_likelihood(
         known production (a steady level, a spike).
     kernel : tinygp.kernels.Kernel
         A ``tinygp.kernels.quasisep`` kernel, or a sum of them, for the unknown
-        production in atoms cm^-2 s^-1, with time in years.
+        production in atoms cm^-2 s^-1, with time in years. Keep length scales
+        well above 0.01 yr, below which the result is not a number.
     setup : ReconstructionSetup
         The measurements and time step.
 
@@ -255,8 +319,11 @@ def production_log_likelihood(
     ValueError
         If the errors are Student-t without ``kappa`` (there is then no formula
         for this likelihood), if the offsets are sampled (``offset_z``; they are
-        averaged over here), if the reservoirs change in time, or if ``kernel``
-        is not quasiseparable.
+        averaged over here), if the reservoirs change in time, if ``kernel`` is
+        not quasiseparable, or if ``model.production`` holds a ``GPProduction``
+        without ``coefficients`` (give its kernel as ``kernel`` instead).
+    TypeError
+        If ``setup`` is not a ``ReconstructionSetup``.
 
     Examples
     --------
@@ -273,7 +340,13 @@ def production_log_likelihood(
     >>> float(tt.production_log_likelihood(model, kernel, setup)) < 0.0
     True
     """
+    if not isinstance(setup, ReconstructionSetup):
+        raise TypeError(
+            "production_log_likelihood needs a ReconstructionSetup as its third argument; "
+            "make one with ReconstructionSetup(dataset, step_years)."
+        )
     _kalman._require_autonomous(model)
+    _refuse_gp_production(model)
     errors = model.error_model
     if errors is not None and errors.student_t_dof is not None and errors.kappa is None:
         raise ValueError(
@@ -285,7 +358,7 @@ def production_log_likelihood(
             "production_log_likelihood averages over the offsets, so it cannot take "
             "sampled ones (offset_z)."
         )
-    dataset, rows = setup.dataset, setup.rows
+    dataset, rows, fixed = setup.dataset, setup.rows, setup.fixed
     boxes, ratios, y_trop, m_rel = _obs_boxes(model, dataset)
     columns, mean = _offsets_and_terms(model, setup, ratios)
     resid = setup.d14c - model.predict_d14c(dataset, concat=True) - mean
@@ -293,7 +366,7 @@ def production_log_likelihood(
     reps = {(s.hemisphere, s.box_name): s for s in dataset.series}
     channel_boxes = [model._box_index_for_series(reps[label]) for label in _box_labels(dataset)]
     scale = 1000.0 / (y_trop * m_rel[boxes])
-    schedule = setup.schedule._replace(
+    schedule = fixed.schedule._replace(
         c_chan=jax.nn.one_hot(jnp.asarray(channel_boxes), a_mat.shape[0], dtype=jnp.float64),
         c_scales=scale[rows],
         c_obs=_build_obs_matrix(

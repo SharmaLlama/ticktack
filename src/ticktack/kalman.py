@@ -1978,6 +1978,36 @@ def _cluster_active_windows(tracks: _TrackAssignment):
     return cluster_starts, cluster_ends, cluster_step_offsets, obs_step_shifts, n_steps
 
 
+def _chunk_positions(rows_at_step: np.ndarray) -> tuple[np.ndarray, int]:
+    """Where each step goes in the flattened ``(n_chunks, 256)`` scan arrays.
+
+    Every chunk returns as many measurement rows as the busiest one, so memory
+    would grow with how tightly the dates cluster. A crowded chunk is therefore
+    closed early and its remaining places are left as empty steps. Returns the
+    place of each step and the number of chunks.
+    """
+    n_steps = rows_at_step.size
+    total = np.r_[0, np.cumsum(rows_at_step)]
+    n_even = max((n_steps + _KALMAN_CHUNK_SIZE - 1) // _KALMAN_CHUNK_SIZE, 1)
+    # A quarter more than the average, so that evenly spread dates need no extra chunks.
+    cap = max(int(np.max(rows_at_step, initial=0)), math.ceil(1.25 * total[-1] / n_even))
+    place = np.zeros(n_steps, dtype=np.int64)
+    start = n_chunks = 0
+    while start < n_steps:
+        fits = int(np.searchsorted(total, total[start] + cap, side="right")) - 1
+        end = min(start + _KALMAN_CHUNK_SIZE, fits, n_steps)
+        place[start:end] = n_chunks * _KALMAN_CHUNK_SIZE + np.arange(end - start)
+        start, n_chunks = end, n_chunks + 1
+    return place, max(n_chunks, 1)
+
+
+def _spread(values: np.ndarray, place: np.ndarray, n_pad: int, empty: int = 0) -> np.ndarray:
+    """``values`` (one row per step) moved to ``place``, with ``empty`` everywhere else."""
+    out = np.full((n_pad, *values.shape[1:]), empty, dtype=values.dtype)
+    out[place] = values
+    return out
+
+
 def _build_compressed_kalman_schedule(
     win_np: tuple[np.ndarray, np.ndarray, np.ndarray] | _RaggedWindows,
     c_obs: jax.Array | _ObsChannels,
@@ -1996,21 +2026,26 @@ def _build_compressed_kalman_schedule(
     cl_s, cl_e, cl_off, obs_shifts, n_steps = _cluster_active_windows(tracks)
     meas_nodes, obs_meas_row = np.unique(tracks.obs_e_max + obs_shifts, return_inverse=True)
     meas_rows, _ = _pack_obs_node_slots(obs_meas_row, meas_nodes.size, tracks.obs_track)
-    n_chunks = max((n_steps + _KALMAN_CHUNK_SIZE - 1) // _KALMAN_CHUNK_SIZE, 1)
-    n_pad = n_chunks * _KALMAN_CHUNK_SIZE
-    gap_code = np.full(n_pad, _STEP_PAD, dtype=np.int32)
-    gap_code[:n_steps] = _STEP_ACTIVE
+    gap_code = np.full(n_steps, _STEP_ACTIVE, dtype=np.int32)
     uniq_gap_steps = np.zeros(1, dtype=np.float64)
     if cl_s.size > 1:
         uniq_gap_steps, gap_code[cl_off[1:] - 1] = np.unique(cl_s[1:] - cl_e[:-1], return_inverse=True)
-    meas_at_step = np.full(n_pad, -1, dtype=np.int32)
+    meas_at_step = np.full(n_steps, -1, dtype=np.int32)
     meas_at_step[meas_nodes[meas_nodes > 0] - 1] = np.flatnonzero(meas_nodes > 0)
-    keep_np, rate_np, tchan_np = _fill_track_step_arrays(tracks, obs_shifts, n_pad, step_dt, ch.obs_chan)
+    per_node = np.bincount(obs_meas_row)
+    place, n_chunks = _chunk_positions(np.where(meas_at_step >= 0, per_node[meas_at_step], 0))
+    n_pad = n_chunks * _KALMAN_CHUNK_SIZE
+    gap_code = _spread(gap_code, place, n_pad, _STEP_PAD)
+    meas_at_step = _spread(meas_at_step, place, n_pad, -1)
+    keep_np, rate_np, tchan_np = (
+        _spread(a, place, n_pad)
+        for a in _fill_track_step_arrays(tracks, obs_shifts, n_steps, step_dt, ch.obs_chan)
+    )
     sh2, sh3 = (n_chunks, _KALMAN_CHUNK_SIZE), (n_chunks, _KALMAN_CHUNK_SIZE, tracks.n_tracks)
     # Where each chunk's measurement rows sit among its (step, slot) outputs; unused
     # places point one past the end, at a row of zeros.
     n_slots = meas_rows[0].shape[1]
-    count_at_step = np.where(meas_at_step >= 0, np.bincount(obs_meas_row)[meas_at_step], 0)
+    count_at_step = np.where(meas_at_step >= 0, per_node[meas_at_step], 0)
     step, slot = np.nonzero(np.arange(n_slots) < count_at_step[:, None])
     chunk = step // _KALMAN_CHUNK_SIZE
     per_chunk = np.bincount(chunk, minlength=n_chunks)
@@ -2252,11 +2287,14 @@ def _run_compressed_associative_loglike(
     gap_props = _van_loan_smith_propagators(dyn.f_joint, dyn.q_joint, comp.gap_split)
     d_bal_pair = (d_bal, d_bal_inv)
     n_pad = comp.chunks.gap_code.size
-    kp_j = comp.chunks.keep_mask.reshape(n_pad, n_tr)[:n_steps]
-    rt_j = comp.chunks.track_rate.reshape(n_pad, n_tr)[:n_steps]
-    tch_j = comp.chunks.track_chan.reshape(n_pad, n_tr)[:n_steps]
-    gc_j = comp.chunks.gap_code.reshape(n_pad)[:n_steps]
-    mrow_j = comp.chunks.meas_row.reshape(n_pad)[:n_steps]
+    # The real steps, in order: chunks may hold empty ones between them.
+    empty = comp.chunks.gap_code.reshape(n_pad) == _STEP_PAD
+    real = jnp.argsort(empty, stable=True)[:n_steps]
+    kp_j = comp.chunks.keep_mask.reshape(n_pad, n_tr)[real]
+    rt_j = comp.chunks.track_rate.reshape(n_pad, n_tr)[real]
+    tch_j = comp.chunks.track_chan.reshape(n_pad, n_tr)[real]
+    gc_j = comp.chunks.gap_code.reshape(n_pad)[real]
+    mrow_j = comp.chunks.meas_row.reshape(n_pad)[real]
     fq_seq = jax.vmap(
         lambda kp_k, rt_k, tch_k, gc_k: _assoc_bal_step_fq(
             (kp_k, rt_k, tch_k, gc_k), dyn, gap_props, d_bal_pair
@@ -2524,8 +2562,8 @@ def _prepare_dataset_kalman_inputs(
         raise TypeError("kalman_gp_dataset requires (model: RadiocarbonModel, dataset: Dataset).")
     if model.error_model is not None and model.error_model.student_t_dof is not None:
         raise ValueError(
-            "The Kalman likelihoods do not support Student-t errors, with or without kappa. "
-            "Use marginal_log_likelihood with ErrorModel(kappa=...) instead."
+            "These Kalman likelihoods do not support Student-t errors, with or without kappa. "
+            "Use production_log_likelihood with ErrorModel(kappa=...) instead."
         )
     _require_autonomous(model)
     c_gsd, c_lsd = _concrete(global_sd), _concrete(lab_sd)

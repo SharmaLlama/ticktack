@@ -406,9 +406,11 @@ def test_docstring_example():
 # ---------------------------------------------------------------------------
 
 
-def test_memory_over_the_holocene_stays_within_budget(cbm):
-    """14,400 yr at 0.25 yr steps, 14,608 measurements and 251 offset columns."""
-    edges = np.array_split(np.linspace(-12400, 2000, 14608).round(), 250)
+@pytest.mark.parametrize("crowded", [0, 1000])
+def test_memory_over_the_holocene_stays_within_budget(cbm, crowded):
+    """14,400 yr at 0.25 yr steps, with ``crowded`` of the measurements within 50 yr."""
+    years = np.r_[np.linspace(-12400, 2000, 14608 - crowded), np.linspace(-5000, -4950, crowded)]
+    edges = np.array_split(np.sort(years.round()), 250)
     series = [
         tt.TreeRingSeries(
             years=years,
@@ -432,3 +434,83 @@ def test_memory_over_the_holocene_stays_within_budget(cbm):
         peak = memory.temp_size_in_bytes + memory.argument_size_in_bytes
         print(f"peak {peak / 1e9:.3f} GB")
         assert peak < budget
+
+
+# ---------------------------------------------------------------------------
+# Clustered dates, jit of the public function, and refusals
+# ---------------------------------------------------------------------------
+
+
+def test_chunks_of_clustered_steps_are_split_and_keep_their_order():
+    rows_at_step = np.zeros(2000, dtype=np.int64)
+    rows_at_step[500:700] = 5
+    place, n_chunks = tt.kalman._chunk_positions(rows_at_step)
+    assert np.all(np.diff(place) > 0) and place[-1] < n_chunks * 256
+    per_chunk = np.bincount(place // 256, weights=rows_at_step, minlength=n_chunks)
+    assert per_chunk.max() <= np.ceil(1.25 * 1000 / 8) and per_chunk.sum() == 1000
+
+
+def test_jit_of_the_function_itself(dataset, cbm):
+    model, kernel = _model(cbm), _kernel(TWO_TERMS)
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP)
+    jitted = jax.jit(tt.production_log_likelihood)
+    moved = setup.with_d14c(setup.d14c + 1.0)
+    for one in (setup, moved, setup.with_used(np.arange(dataset.n_obs) > 1)):
+        np.testing.assert_allclose(
+            jitted(model, kernel, one),
+            tt.production_log_likelihood(model, kernel, one),
+            rtol=1e-12,
+        )
+
+
+def test_clear_errors(dataset, cbm):
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP)
+    model, kernel = _model(cbm), _kernel(TWO_TERMS)
+    with pytest.raises(TypeError, match="ReconstructionSetup"):
+        tt.production_log_likelihood(model, kernel, dataset)
+    with pytest.raises(ValueError, match="step_years"):
+        tt.ReconstructionSetup(dataset, step_years=0.0)
+    with pytest.raises(ValueError, match="design must be finite"):
+        design = np.full((dataset.n_obs, 1), np.nan)
+        extra = tt.LinearMarginal(design, prior_mean=[0.0], prior_sd=[1.0])
+        tt.ReconstructionSetup(dataset, step_years=STEP, extra_terms=extra)
+    odd = tt.TreeRingSeries(
+        years=[774.0],
+        d14c=[0.0],
+        sigma_d14c=[1.0],
+        hemisphere="north",
+        year_convention="explicit_bounds",
+        t_starts=[774.0 + np.pi / 10],
+        t_ends=[775.0],
+        name="odd one",
+    )
+    with pytest.raises(ValueError, match="'odd one'"):
+        tt.ReconstructionSetup(tt.Dataset([*dataset.series, odd]), step_years=STEP)
+    gp = tt.ProductionSum(steady=tt.SteadyProduction(), gp=tt.GPProduction(kernel))
+    with_gp = eqx.tree_at(lambda m: m.production, model, gp)
+    with pytest.raises(ValueError, match="GPProduction"):
+        tt.production_log_likelihood(with_gp, kernel, setup)
+
+
+def test_splitting_chunks_does_not_change_the_likelihood(cbm, monkeypatch):
+    """Annual steps over 700 yr with a crowd of dates, against both filters without splits."""
+    starts = np.sort(np.r_[np.arange(700.0), np.arange(300.0, 340.0, 0.25)])
+    windows = [np.array([t, t + 1.0]) for t in starts]
+    rng = np.random.default_rng(5)
+    resid, sigma = rng.normal(0.0, 3.0, starts.size), np.full(starts.size, 2.0)
+    args = (cbm.matrix_A(), cbm.production_vector(), _kernel([(0.3, 5.0)]), resid, sigma, windows)
+
+    def both():
+        return [
+            f(*args, dt=0.25)
+            for f in (tt.kalman.kalman_gp_loglike, tt.kalman.kalman_gp_associative_loglike)
+        ]
+
+    assert tt.kalman._chunk_positions(np.r_[np.ones(300), np.full(100, 5), np.ones(300)])[1] > 3
+    split = both()
+    monkeypatch.setattr(
+        tt.kalman,
+        "_chunk_positions",
+        lambda rows: (np.arange(rows.size), max((rows.size + 255) // 256, 1)),
+    )
+    np.testing.assert_allclose(split, both(), rtol=1e-11)
