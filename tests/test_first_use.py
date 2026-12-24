@@ -90,6 +90,12 @@ def test_from_csv_errors_name_the_place(tmp_path, text, message):
         tt.TreeRingSeries.from_csv(path, hemisphere="north")
 
 
+def test_from_csv_accepts_trailing_commas(tmp_path):
+    path = tmp_path / "rings.csv"
+    path.write_text("year,d14c,sig_d14c\n774,-14,1,,\n,,,,\n", encoding="utf-8")
+    assert tt.TreeRingSeries.from_csv(path, hemisphere="north").n_obs == 1
+
+
 def test_from_csv_names_the_file_for_errors_found_later(tmp_path):
     path = tmp_path / "rings.csv"
     path.write_text("year,d14c,sig_d14c\n0,-14,1\n", encoding="utf-8")

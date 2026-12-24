@@ -2669,8 +2669,7 @@ def linear_posterior(
     if _has_explicit_errors(model):
         raise ValueError(
             "linear_posterior needs Gaussian errors with the offsets integrated out; with "
-            "student_t_dof (without kappa) or offset_z set there is no closed-form posterior. "
-            "Use sample_nuts instead, which samples the offsets."
+            "student_t_dof (without kappa) or offset_z set there is no closed form: use sample_nuts."
         )
     _check_offset_mode(model, cfg_eff, jnp.zeros(()))  # raise early if widths are known
     n_draws_int = int(n_draws)

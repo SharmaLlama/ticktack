@@ -895,7 +895,8 @@ class TreeRingSeries(zdx.Base):
             )
 
         for line, row in rows_iter:
-            if None in row:
+            # Trailing commas, as spreadsheets write them, are harmless.
+            if any(v.strip() for v in row.pop(None, [])):
                 raise ValueError(
                     f"{csv_path}, line {line}: there are more values than column names. "
                     "Write decimals with a point (-14.2, not -14,2) and remove extra commas."
@@ -928,8 +929,8 @@ class TreeRingSeries(zdx.Base):
                     "crosses New Year, so which year labels each ring? Pass "
                     "year_convention='schulman_start' if a ring is named for the year its "
                     "growth began (the Schulman convention), or year_convention='end_year' if "
-                    "it is named for the year its growth finished. The season is taken to be "
-                    "October to March; pass growth_season= if yours differs. (With exact "
+                    "it is named for the year its growth finished. Without a growth_season, "
+                    "October to March is assumed. (With exact "
                     "t_start and t_end columns, use 'explicit_bounds'.) The wrong choice moves "
                     "every date by one year."
                 )
