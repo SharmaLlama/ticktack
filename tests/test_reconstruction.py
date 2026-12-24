@@ -671,6 +671,33 @@ def test_noise_free_level_is_recovered_without_the_gp(cbm):
     np.testing.assert_allclose(result.production_mean, 1.1 * 1.76, atol=1e-4)
 
 
+def test_level_is_counted_from_the_model_steady_rate(cbm):
+    dataset = _short_dataset()
+    model = tt.RadiocarbonModel(cbm, tt.SteadyProduction(1.95))
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP).with_d14c(
+        model.predict_d14c(dataset, concat=True)
+    )
+    result = tt.reconstruct_production(model, _kernel([(0.3, 5.0)]), setup)
+    np.testing.assert_allclose(result.production_mean, 1.95, atol=1e-8)
+    np.testing.assert_allclose(result.model_production, 0.0)
+    assert result.box_names == ("Troposphere (south)", "Troposphere (north)")
+
+
+def test_report_boxes_takes_pairs_and_refuses_the_rest(cbm):
+    dataset = _short_dataset()
+    setup = tt.ReconstructionSetup(
+        dataset, step_years=STEP, report_boxes=[("Troposphere", "north"), 0]
+    )
+    result = tt.reconstruct_production(_model(cbm), _kernel(ONE_TERM), setup)
+    assert result.box_names == ("Troposphere (north)", "Stratosphere (south)")
+    for wrong in ("Troposphere", [1.0], [True], [("Troposphere",)]):
+        with pytest.raises(TypeError, match="report_boxes"):
+            tt.ReconstructionSetup(dataset, step_years=STEP, report_boxes=wrong)
+    missing = tt.ReconstructionSetup(dataset, step_years=STEP, report_boxes=["Attic"])
+    with pytest.raises(ValueError, match="report_boxes"):
+        tt.reconstruct_production(_model(cbm), _kernel(ONE_TERM), missing)
+
+
 def test_reconstruction_under_jit_and_known_production(cbm):
     dataset = tt.Dataset([*_dataset().series[:2], _dataset().series[3]])  # 13 yr
     spike = tt.MiyakeSpike(fluence=6.5, duration=0.25, t_start=774.5)
@@ -679,6 +706,7 @@ def test_reconstruction_under_jit_and_known_production(cbm):
     result = jax.jit(tt.reconstruct_production)(model, _kernel([(0.0, 5.0)]), setup)
     # The reservoirs hold the model's own spike; the reported production does not.
     np.testing.assert_allclose(result.production_mean, 1.76, atol=1e-8)
+    np.testing.assert_allclose(result.model_production, spike.delta_q(result.year), atol=1e-12)
     np.testing.assert_allclose(
         result.d14c_mean[:, 1], model.predict_fine(result.year, hemisphere="north"), atol=1e-6
     )
@@ -713,12 +741,15 @@ def test_reconstruction_memory_over_the_holocene(cbm):
         for i, part in enumerate(years)
     ]
     setup = tt.ReconstructionSetup(tt.Dataset(series), step_years=0.25)
-    model = _model(cbm)
+    spike = tt.MiyakeSpike(t_start=774.5)
+    spiked = tt.RadiocarbonModel(cbm, tt.ProductionSum(steady=tt.SteadyProduction(), spike=spike))
 
-    def reconstruct(scale):
-        return tt.reconstruct_production(model, _kernel([(0.3, scale)]), setup)
+    for model in (_model(cbm), spiked):
 
-    memory = jax.jit(reconstruct).lower(100.0).compile().memory_analysis()
-    peak = memory.temp_size_in_bytes + memory.argument_size_in_bytes
-    print(f"peak {peak / 1e9:.3f} GB")
-    assert peak < 2e9
+        def reconstruct(scale, model=model):
+            return tt.reconstruct_production(model, _kernel([(0.3, scale)]), setup)
+
+        memory = jax.jit(reconstruct).lower(100.0).compile().memory_analysis()
+        peak = memory.temp_size_in_bytes + memory.argument_size_in_bytes
+        print(f"peak {peak / 1e9:.3f} GB")
+        assert peak < 2e9

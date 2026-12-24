@@ -12,6 +12,7 @@ well a kernel and a model explain the measurements, and
 
 from __future__ import annotations
 
+from operator import index
 from typing import NamedTuple
 
 import equinox as eqx
@@ -29,7 +30,8 @@ from .error_model import observation_sigma
 from .likelihood import _obs_boxes
 from .linear import LinearMarginal, _build_obs_matrix, hierarchical_offset_design
 from .model import RadiocarbonModel
-from .production import GPProduction
+from .production import GPProduction, SteadyProduction
+from .solvers import _unpack_terms
 
 __all__ = [
     "ProductionReconstruction",
@@ -40,6 +42,24 @@ __all__ = [
 
 # Width of the series offsets (permil) when no error model gives one.
 _DEFAULT_SERIES_SD = 1.5
+
+
+def _box_choices(boxes) -> tuple | None:
+    """``report_boxes`` as a tuple of positions, names and (name, hemisphere) pairs."""
+    if boxes is None:
+        return None
+    if isinstance(boxes, str):
+        raise TypeError(f"report_boxes must be a list; got the string {boxes!r}.")
+    chosen = []
+    for box in boxes:
+        pair = isinstance(box, (tuple, list)) and [type(part) for part in box] == [str, str]
+        if isinstance(box, str) or pair:
+            chosen.append(tuple(box) if pair else box)
+        elif isinstance(box, (bool, np.bool_)) or not hasattr(box, "__index__"):
+            raise TypeError(f"report_boxes takes positions, names or pairs; got {box!r}.")
+        else:
+            chosen.append(index(box))
+    return tuple(chosen)
 
 
 class _Fixed:
@@ -71,16 +91,19 @@ class ReconstructionSetup(zdx.Base):
         Further effects to allow for, one column per effect and one row per
         measurement, each with its own prior mean and width. An example is the
         response to an event of unknown size.
-    report_boxes : sequence of int or str, optional
+    report_boxes : sequence of int, str or (str, str), optional
         Reservoirs whose 14C :func:`reconstruct_production` reports, as positions
-        in ``model.cbm.box_names`` (from 0) or as names that occur only once
-        there. By default the troposphere of each hemisphere.
+        in ``model.cbm.topology.box_names`` (from 0), as names that occur only once
+        there, or as (name, hemisphere) pairs such as
+        ``("Troposphere", "north")``. By default the troposphere of each hemisphere.
 
     Raises
     ------
     ValueError
         If a season starts or ends between two steps (the message names the
         largest step that fits), or ``extra_terms`` has the wrong number of rows.
+    TypeError
+        If ``report_boxes`` is a single string or holds anything but the above.
     """
 
     fixed: _Fixed = eqx.field(static=True)
@@ -89,7 +112,7 @@ class ReconstructionSetup(zdx.Base):
     extra_terms: LinearMarginal | None
     level_prior_sd: jax.Array
     step_years: float = eqx.field(static=True)
-    report_boxes: tuple[int | str, ...] | None = eqx.field(static=True)
+    report_boxes: tuple | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -97,7 +120,7 @@ class ReconstructionSetup(zdx.Base):
         step_years: float,
         level_prior_sd: float = 200.0,
         extra_terms: LinearMarginal | None = None,
-        report_boxes: tuple[int | str, ...] | None = None,
+        report_boxes: tuple | None = None,
     ) -> None:
         if not isinstance(dataset, Dataset):
             raise TypeError("ReconstructionSetup needs a Dataset; pass Dataset([series]).")
@@ -122,7 +145,7 @@ class ReconstructionSetup(zdx.Base):
         design = None if extra_terms is None else _concrete(extra_terms.design)
         if design is not None and not np.all(np.isfinite(design)):
             raise ValueError("The extra_terms design must be finite.")
-        self.report_boxes = None if report_boxes is None else tuple(report_boxes)
+        self.report_boxes = _box_choices(report_boxes)
         self.d14c = dataset.d14c_flat
         self.extra_terms = extra_terms
         self.rows = jnp.arange(dataset.n_obs)
@@ -470,11 +493,19 @@ class ProductionReconstruction(zdx.Base):
     production_mean, production_sd : jax.Array
         Production rate in atoms cm^-2 s^-1, shape ``(T,)``. It includes the
         level: a common baseline of the measurements is read as a change in
-        steady production. Production already in the model (a spike, say) is not
-        added.
+        steady production, counted from the model's own steady rate. Production
+        already in the model other than that rate (a spike, say) is not added.
+    model_production : jax.Array
+        That other production of the model at the same years, shape ``(T,)``.
+        ``production_mean + model_production`` is what drives ``d14c_mean``. A
+        pulse shorter than a step can fall between the years and not show here.
     d14c_mean, d14c_sd : jax.Array
         Delta14C of the reported reservoirs (permil), baseline included, shape
-        ``(T, boxes)``. It includes the model's own production.
+        ``(T, boxes)``.
+    box_names : tuple of str
+        The reservoir of each column of ``d14c_mean``, such as
+        ``"Troposphere (south)"``. The order is that of ``report_boxes``, or by
+        default the model's, which for Brehm21 puts the south first.
     fitted_mean, fitted_sd : jax.Array
         The true value of each sample including its offsets and extra terms,
         without the quoted error and extra scatter (permil), shape ``(n_obs,)``.
@@ -490,8 +521,10 @@ class ProductionReconstruction(zdx.Base):
     year: jax.Array
     production_mean: jax.Array
     production_sd: jax.Array
+    model_production: jax.Array
     d14c_mean: jax.Array
     d14c_sd: jax.Array
+    box_names: tuple[str, ...] = eqx.field(static=True)
     fitted_mean: jax.Array
     fitted_sd: jax.Array
     offset_names: tuple[str, ...] = eqx.field(static=True)
@@ -500,15 +533,33 @@ class ProductionReconstruction(zdx.Base):
 
 
 def _report_boxes(model: RadiocarbonModel, setup: ReconstructionSetup) -> np.ndarray:
-    """Numbers of the reservoirs to report, from numbers or names."""
+    """Numbers of the reservoirs to report, from numbers, names or pairs."""
     chosen = setup.report_boxes
     if chosen is None:
         chosen = model.cbm.topology.trop_box_indices
-    boxes = [model.cbm.box_index(b) if isinstance(b, str) else int(b) for b in chosen]
+    try:
+        boxes = [
+            model.cbm.box_index(b) if isinstance(b, str)
+            else model.cbm.box_index(*b) if isinstance(b, tuple) else int(b)
+            for b in chosen
+        ]
+    except KeyError as missing:
+        raise ValueError(f"report_boxes: {missing.args[0]}") from None
     n_boxes = model.cbm.production_vector().shape[0]
     if not boxes or not all(0 <= b < n_boxes for b in boxes):
         raise ValueError(f"report_boxes must be box names or numbers below {n_boxes}; got {chosen}.")
     return np.array(boxes)
+
+
+def _model_rates(model: RadiocarbonModel, year: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """The model's steady production rate, and its other production at ``year``."""
+    steady, other = model.q_std, jnp.zeros_like(year)
+    for term in _unpack_terms(model.production):
+        if isinstance(term, SteadyProduction):
+            steady = steady + (term.rate - model.q_std)
+        else:
+            other = other + term.delta_q(year, q_std=model.q_std)
+    return steady, other
 
 
 def reconstruct_production(
@@ -519,7 +570,8 @@ def reconstruct_production(
     It takes the same arguments as :func:`production_log_likelihood` and makes
     the same assumptions; fit the kernel with that function first. Every result
     is for one time, given all the measurements, and averages over the common
-    baseline and the offsets.
+    baseline and the offsets. The uncertainties take the kernel, the error
+    widths and the carbon model as exact.
 
     The work is split into stretches of time steps, so that the memory needed
     grows only slowly with the length of the record. It works under ``jax.jit``.
@@ -594,13 +646,17 @@ def reconstruct_production(
         cbm, model.production, year, q_std=model.q_std, alpha_unit=model.alpha_unit
     )
     sd = jnp.sqrt(result.node_var)
+    steady, other = _model_rates(model, year)
+    named = list(zip(cbm.topology.box_names, cbm.topology.hemispheres))
     return ProductionReconstruction(
         log_likelihood=result.loglike,
         year=year,
-        production_mean=model.q_std + result.node_mean[:, 0],
+        production_mean=steady + result.node_mean[:, 0],
         production_sd=sd[:, 0],
+        model_production=other,
         d14c_mean=known[:, boxes] * scale - 1000.0 + result.node_mean[:, 1:],
         d14c_sd=sd[:, 1:],
+        box_names=tuple(n if h == "none" else f"{n} ({h})" for n, h in (named[b] for b in boxes)),
         fitted_mean=setup.d14c - problem.nuis.resid_shifted + result.obs_mean,
         fitted_sd=jnp.sqrt(result.obs_var),
         offset_names=offsets.names,
