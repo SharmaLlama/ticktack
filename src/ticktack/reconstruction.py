@@ -778,7 +778,7 @@ def background_weights(
     width = schedule.n_tracks + problem.sigma_xi_inf.shape[0]
     result = _kalman._run_compressed_smoother(
         schedule, problem.dynamics, problem.sigma_xi_inf, nuis, used,
-        jnp.zeros((1, width)), jnp.zeros((1, nuis.p_nuis)), n_columns=k,
+        (jnp.zeros((1, width)), jnp.zeros((1, nuis.p_nuis))), n_columns=k,
     )
     # With data v and noise variance D: C⁻¹v = (v − E[signal | v]) / D, and the
     # diagonal of C⁻¹ is (D − Var[signal | v]) / D².
@@ -867,7 +867,7 @@ def reconstruct_production(
         rows_b = rows_b.at[-1, 0].set(level[0])
 
     result = _kalman._run_compressed_smoother(
-        schedule, problem.dynamics, problem.sigma_xi_inf, problem.nuis, used, rows_h, rows_b,
+        schedule, problem.dynamics, problem.sigma_xi_inf, problem.nuis, used, (rows_h, rows_b),
         blocks=problem.block_ends,
     )
     first = _kalman._dataset_ragged_windows(dataset).starts_flat.min()

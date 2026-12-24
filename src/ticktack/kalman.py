@@ -2361,14 +2361,14 @@ def _smoother_back_chunk(adj, carry, chunk, marks, model: _SmootherModel, offset
 
 def _run_compressed_smoother(
     comp: _CompressedKalmanSchedule, dynamics: _KalmanStepDynamics, sigma_xi_inf: jax.Array,
-    nuis: _KalmanNuisanceSpec, used: jax.Array, rows_h: jax.Array, rows_b: jax.Array,
+    nuis: _KalmanNuisanceSpec, used: jax.Array, rows: tuple[jax.Array, jax.Array],
     n_columns: int = 0, blocks: tuple[jax.Array, int] | None = None,
 ) -> _SmootherResult:
     """Smooth a dense schedule one chunk at a time, so memory does not grow with its length.
 
     A first forward pass keeps the filter state at the start of each chunk. The
-    backward pass filters a chunk again from there and smooths it. ``rows_h`` and
-    ``rows_b`` say how the state and the offset weights enter each reported row, and
+    backward pass filters a chunk again from there and smooths it. ``rows`` are
+    ``(rows_h, rows_b)``, which say how the state and the offset weights enter each reported row, and
     ``used`` which measurements are taken in.
 
     With ``n_columns``, the last columns of ``nuis.nuis_u_raw`` are data vectors
@@ -2381,7 +2381,7 @@ def _run_compressed_smoother(
     accumulator track must then hold the block average and the last row of
     ``rows_h`` read it; ``block_cov`` is the posterior covariance of those averages.
     """
-    n_obs, p_nuis = used.shape[0], nuis.p_nuis
+    n_obs, p_nuis, (rows_h, rows_b) = used.shape[0], nuis.p_nuis, rows
     slots, slot_obs, node0, chunks = _smoother_slots(comp, used)
     dyn = _project_dynamics_channels(dynamics, comp.c_chan)
     model = _SmootherModel(comp._replace(meas_slots=slots), dyn, nuis, rows_h, rows_b)
