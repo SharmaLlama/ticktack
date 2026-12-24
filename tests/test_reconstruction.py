@@ -958,15 +958,14 @@ def test_too_short_a_length_scale_is_named(cbm, dataset, family, scale):
     assert np.isnan(jax.jit(lambda: tt.production_log_likelihood(model, kernel, setup))())
 
 
-def _dense_joint(model, dataset, pars, extra, used):
+def _dense_joint(model, dataset, pars, extra, used, nodes, blocks):
     """Prior and posterior of everything a draw holds, by the textbook formulae.
 
-    The quantities are production and the reported boxes at ``NODES``, three block
-    averages, the fitted values and the offsets.
+    The quantities are production and the reported boxes at ``nodes``, the averages
+    of ``blocks``, the fitted values and the offsets.
     """
     n_obs, q = dataset.n_obs, float(model.q_std)
-    blocks = [(-24, 30), (30, 3000), (3000, 9840)]
-    joint = _gp_covariance(model, dataset, pars, NODES, list(REPORTED), blocks)
+    joint = _gp_covariance(model, dataset, pars, nodes, list(REPORTED), blocks)
     x, widths, mean = _design(model, dataset, extra)
     y_ss = np.asarray(model.cbm.steady_state_c14(q_std=model.q_std, alpha_unit=model.alpha_unit))
     mass = np.asarray(model.cbm.relative_reservoir_masses())
@@ -978,9 +977,9 @@ def _dense_joint(model, dataset, pars, extra, used):
     b_block = np.zeros((len(blocks), x.shape[1]))
     b_block[:, 0] = widths[0] * q / 1000.0
     b_offsets = sla.block_diag(np.diag(widths), np.asarray(extra.prior_root))
-    b = np.concatenate([np.tile(b_node, (len(NODES), 1)), b_block, x, b_offsets])
+    b = np.concatenate([np.tile(b_node, (len(nodes), 1)), b_block, x, b_offsets])
     prior = np.r_[
-        np.tile(np.r_[q, 1000.0 * (ratio - 1.0)], len(NODES)),
+        np.tile(np.r_[q, 1000.0 * (ratio - 1.0)], len(nodes)),
         np.full(len(blocks), q),
         mean,
         np.zeros(widths.size),
@@ -998,13 +997,18 @@ def _dense_joint(model, dataset, pars, extra, used):
     return (
         (posterior, k_xx - gain @ a[:, used].T),
         (np.r_[prior, mean], np.block([[k_xx, a], [a.T, c]])),
-        blocks,
     )
+
+
+# Steps from the first season. The record starts 12 steps early and runs on past one
+# chunk of 256 steps.
+DRAW_NODES = [0, 1, 7, 80, 150, 155]
+DRAW_BLOCKS = [(-12, 30), (30, 90), (90, 270)]
 
 
 def _stacked(draws, fitted, d14c):
     """The same quantities, in the same order, one row per draw."""
-    nodes = np.array(NODES) + 24  # the first block edge starts the record 24 steps early
+    nodes = np.array(DRAW_NODES) - DRAW_BLOCKS[0][0]
     at_nodes = np.concatenate(
         [np.asarray(draws.production)[:, nodes, None], np.asarray(d14c)[:, nodes]], axis=2
     )
@@ -1013,52 +1017,89 @@ def _stacked(draws, fitted, d14c):
     )
 
 
-def _check_sample(sample, mean, cov):
-    """Draws agree with a Gaussian within their Monte Carlo errors.
-
-    The mean and each covariance within 5 standard errors. Then the combinations of
-    quantities: the chi squared of those the covariance resolves, and no scatter
-    along the ones it says hardly vary.
-    """
-    n = len(sample)
-    sd = np.sqrt(np.diag(cov))
-    assert np.all(np.abs(sample.mean(0) - mean) <= 5.0 * sd / np.sqrt(n))
-    centred = (sample - mean) / sd
-    correlation = cov / np.outer(sd, sd)
-    se = np.sqrt((1.0 + correlation**2) / n)
-    assert np.all(np.abs(centred.T @ centred / n - correlation) <= 5.0 * se)
-    values, vectors = np.linalg.eigh(correlation)
-    along = np.mean((centred @ vectors) ** 2, axis=0)
-    kept = values > 1e-4
-    dof = n * kept.sum()
-    assert abs(n * np.sum(along[kept] / values[kept]) - dof) <= 3.3 * np.sqrt(2.0 * dof)
-    assert np.all(along[~kept] <= 1e-4 * (1.0 + 5.0 * np.sqrt(2.0 / n)))
-
-
 def _draw_problem(cbm, masked):
-    """A small problem with a laboratory offset, an extra term and three blocks."""
-    dataset, model = _short_dataset(), _model(cbm, _errors())
+    """A small problem with laboratory offsets, an extra term and three blocks."""
+    dataset = tt.Dataset([*_dataset().series[:2], _dataset().series[3]])  # 13 yr
+    errors = _errors()
+    errors = tt.ErrorModel(LABS, tau=errors.tau, lab_sd=errors.lab_sd, series_sd=errors.series_sd)
+    model = _model(cbm, errors)
     design = np.zeros((dataset.n_obs, 1))
     design[2:5] = [[1.0], [2.0], [3.0]]
     extra = tt.LinearMarginal(design, prior_mean=1.0, prior_sd=4.0)
     used = np.ones(dataset.n_obs, dtype=bool)
     if masked:
-        used[[1, 4, 5, 9]] = False
-    dense = _dense_joint(model, dataset, TWO_TERMS, extra, used)
+        used[[1, 4, 5]] = False
+    dense = _dense_joint(model, dataset, TWO_TERMS, extra, used, DRAW_NODES, DRAW_BLOCKS)
     start = min(float(np.min(s.quadrature_windows()[0])) for s in dataset.series)
-    edges = start + STEP * np.array([-24, 30, 3000, 9840])
+    edges = start + STEP * np.array([-12, 30, 90, 270])
     setup = tt.ReconstructionSetup(
         dataset, step_years=STEP, extra_terms=extra, report_boxes=REPORTED, report_edges=edges
     ).with_used(used)
     return model, setup, dense
 
 
+def _unit_normals(monkeypatch, n_numbers):
+    """Replace the random numbers so that draw ``k`` uses only the ``k``-th of them.
+
+    A draw is then the mean plus column ``k`` of the linear map from standard
+    normals to everything drawn. A key becomes the list of what made it, and each
+    set of normals gets its own range of columns. ``n_numbers`` bounds the time
+    steps. Returns a list that holds how many columns are in use.
+    """
+    starts, used = {}, [0]
+
+    def normal(key, shape):
+        batch, choices = key[1][1], key[2:]
+        name = tuple(i for kind, i in choices if kind == "split")
+        stepped = bool(choices) and choices[-1][0] == "fold"
+        if name not in starts:
+            starts[name] = used[0]
+            used[0] += shape[0] * (n_numbers if stepped else 1)
+        step = choices[-1][1] if stepped else 0
+        index = starts[name] + step * shape[0] + jnp.arange(shape[0])[:, None]
+        return (index == batch * shape[1] + jnp.arange(shape[1])).astype(jnp.float64)
+
+    def fold_in(key, number):
+        return (*(key if isinstance(key, tuple) else ()), ("fold", number))
+
+    def split(key, num=2):
+        return [(*key, ("split", i)) for i in range(num)]
+
+    monkeypatch.setattr(jax.random, "normal", normal)
+    monkeypatch.setattr(jax.random, "fold_in", fold_in)
+    monkeypatch.setattr(jax.random, "split", split)
+    return used
+
+
+def _check_map(sample, used, mean, cov, prior_sd):
+    """The last draw used no random numbers; the others give the columns of the map."""
+    assert used[0] < len(sample)
+    columns = sample[:-1] - sample[-1]
+    assert np.all(np.abs(sample[-1] - mean) <= 1e-8 * prior_sd)
+    assert np.all(np.abs(columns.T @ columns - cov) <= 1e-8 * np.outer(prior_sd, prior_sd))
+
+
 @pytest.mark.parametrize("masked", [False, True])
-def test_draws_match_dense(cbm, masked):
-    model, setup, ((mean, cov), _, _) = _draw_problem(cbm, masked)
-    kernel, key = _kernel(TWO_TERMS), jax.random.PRNGKey(3)
-    draws = tt.sample_production(model, kernel, setup, key, n_draws=640)
-    _check_sample(_stacked(draws, draws.fitted, draws.d14c), mean, cov)
+def test_draws_match_dense(cbm, monkeypatch, masked):
+    model, setup, ((mean, cov), (_, prior_cov)) = _draw_problem(cbm, masked)
+    used = _unit_normals(monkeypatch, n_numbers=300)
+    draws = tt.sample_production(
+        model, _kernel(TWO_TERMS), setup, jax.random.PRNGKey(0), n_draws=10000
+    )
+    prior_sd = np.sqrt(np.diag(prior_cov))[: mean.size]
+    _check_map(_stacked(draws, draws.fitted, draws.d14c), used, mean, cov, prior_sd)
+
+
+def test_simulated_data_match_dense(cbm, monkeypatch):
+    model, setup, (_, (mean, cov)) = _draw_problem(cbm, masked=True)
+    used = _unit_normals(monkeypatch, n_numbers=300)
+    fake = tt.simulate_measurements(
+        model, _kernel(TWO_TERMS), setup, jax.random.PRNGKey(0), n_datasets=10000
+    )
+    sample = _stacked(fake, fake.fitted, fake.box_d14c)
+    # Every measurement is simulated, whatever the mask.
+    sample = np.concatenate([sample, fake.d14c], axis=1)
+    _check_map(sample, used, mean, cov, np.sqrt(np.diag(cov)))
 
 
 def test_draws_repeat_with_the_key(cbm):
@@ -1073,24 +1114,14 @@ def test_draws_repeat_with_the_key(cbm):
     )
     np.testing.assert_allclose(few.production, draws.production[:3], rtol=1e-10)
     np.testing.assert_allclose(few.offset, draws.offset[:3], rtol=1e-10, atol=1e-10)
-    other = tt.sample_production(model, kernel, setup, jax.random.PRNGKey(4), n_draws=1)
+    other = tt.sample_production(model, kernel, setup, jax.random.key(4), n_draws=1)
     assert not np.allclose(other.production, draws.production[:1])
-    np.testing.assert_allclose(
-        draws.log_likelihood, tt.production_log_likelihood(model, kernel, setup)
-    )
     assert draws.block is None and draws.offset_names[0] == "level"
 
-
-def test_simulated_data_match_dense(cbm):
-    model, setup, (_, (mean, cov), _) = _draw_problem(cbm, masked=True)
-    kernel, key = _kernel(TWO_TERMS), jax.random.PRNGKey(5)
-    fake = tt.simulate_measurements(model, kernel, setup, key, n_datasets=640)
-    sample = _stacked(fake, fake.fitted, fake.box_d14c)
-    _check_sample(np.concatenate([sample, fake.d14c], axis=1), mean, cov)
-    # A mask changes nothing: every measurement is simulated.
-    every = setup.with_used(np.ones(setup.dataset.n_obs, dtype=bool))
-    again = tt.simulate_measurements(model, kernel, every, key, n_datasets=3)
-    np.testing.assert_allclose(again.d14c, fake.d14c[:3], rtol=1e-12)
+    # One key for both functions: the draws do not follow the simulated histories.
+    fake = tt.simulate_measurements(model, kernel, setup, key, n_datasets=70)
+    a, b = (np.asarray(x.production - x.production.mean(0)) for x in (draws, fake))
+    assert abs(np.sum(a * b) / np.sqrt(np.sum(a**2) * np.sum(b**2))) < 0.25
 
 
 def test_simulating_student_t_errors(cbm):
@@ -1131,6 +1162,10 @@ def test_simulating_without_a_kernel(cbm):
 @pytest.mark.parametrize("function", [tt.sample_production, tt.simulate_measurements])
 def test_number_of_draws_must_be_positive(cbm, function):
     setup = tt.ReconstructionSetup(_short_dataset(), step_years=STEP)
+    key = jax.random.PRNGKey(0)
+    for wrong_key, count in ((0, 2), (2, key)):  # a seed for a key; the two swapped
+        with pytest.raises(TypeError, match="rng_key must be a key"):
+            function(_model(cbm), _kernel(ONE_TERM), setup, wrong_key, count)
     for bad in (0, -1, 2.5):
         with pytest.raises(ValueError, match="whole number"):
             function(_model(cbm), _kernel(ONE_TERM), setup, jax.random.PRNGKey(0), bad)

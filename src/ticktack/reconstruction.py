@@ -1001,6 +1001,9 @@ def reconstruct_production(
 # Draws are made this many at a time: each batch shares one smoothing pass, and draw
 # number i is the same however many are asked for.
 _DRAW_BATCH = 64
+# Each function folds its own number into the key, so that one key given to both
+# does not make draws that follow the truth behind a simulated data set.
+_SAMPLE_STREAM, _SIMULATE_STREAM = 1, 2
 
 
 class ProductionDraws(zdx.Base):
@@ -1011,8 +1014,6 @@ class ProductionDraws(zdx.Base):
 
     Attributes
     ----------
-    log_likelihood : jax.Array
-        Log marginal likelihood of the data (nats), one number for all draws.
     year : jax.Array
         Astronomical years CE, shape ``(T,)``.
     production : jax.Array
@@ -1034,7 +1035,6 @@ class ProductionDraws(zdx.Base):
         The offsets (permil; extra terms in their own units), ``(n_draws, p)``.
     """
 
-    log_likelihood: jax.Array
     year: jax.Array
     production: jax.Array
     model_production: jax.Array
@@ -1084,6 +1084,17 @@ class SimulatedMeasurements(zdx.Base):
     fitted: jax.Array
     offset_names: tuple[str, ...] = eqx.field(static=True)
     offset: jax.Array
+
+
+def _check_key(key: jax.Array) -> None:
+    dtype, shape = getattr(key, "dtype", None), getattr(key, "shape", None)
+    old_style = dtype == np.uint32 and shape == (2,)
+    typed = dtype is not None and jnp.issubdtype(dtype, jax.dtypes.prng_key) and shape == ()
+    if not (old_style or typed):
+        raise TypeError(
+            "rng_key must be a key from jax.random.PRNGKey(seed), given before the "
+            f"number of draws; got {key!r}."
+        )
 
 
 def _check_count(value: int, name: str) -> int:
@@ -1140,7 +1151,8 @@ def sample_production(
     rng_key : jax.Array
         A key from ``jax.random.PRNGKey``. The same key gives the same draws.
     n_draws : int
-        Number of draws. Each takes about ``8 T (1 + boxes)`` bytes, 1.4 MB for
+        Number of draws. They are made 64 at a time, so one draw costs as much as
+        64. Each takes about ``8 T (1 + boxes)`` bytes, 1.4 MB for
         14,400 yr at 0.25 yr steps with two reported boxes. Under ``jax.jit`` it
         must be a fixed number.
 
@@ -1154,6 +1166,10 @@ def sample_production(
     ValueError, TypeError
         As :func:`production_log_likelihood`, or if ``n_draws`` is not a positive
         whole number.
+
+    Notes
+    -----
+    Draws cannot be differentiated: gradients through them are NaN.
 
     Examples
     --------
@@ -1172,7 +1188,9 @@ def sample_production(
     >>> draws.production.shape == (10, draws.year.size)
     True
     """
+    _check_key(rng_key)
     n_draws = _check_count(n_draws, "n_draws")
+    rng_key = jax.random.fold_in(rng_key, _SAMPLE_STREAM)
     problem, used = _smoothing_problem(model, kernel, setup, "sample_production")
     report = _report(model, kernel, setup, problem)
     nuis, schedule, offsets = problem.nuis, problem.schedule, problem.offsets
@@ -1209,7 +1227,6 @@ def sample_production(
     production, d14c, block, fitted, beta = _in_batches(_batch, rng_key, n_draws)
     _check_finite(kernel, "sample_production", production, d14c, fitted)
     return ProductionDraws(
-        log_likelihood=production_log_likelihood(model, kernel, setup),
         year=report.year,
         production=production,
         model_production=report.other,
@@ -1250,7 +1267,7 @@ def simulate_measurements(
     rng_key : jax.Array
         A key from ``jax.random.PRNGKey``. The same key gives the same data sets.
     n_datasets : int
-        Number of data sets. Under ``jax.jit`` it must be a fixed number.
+        Number of data sets, made 64 at a time, so one costs as much as 64. Under ``jax.jit`` it must be a fixed number.
 
     Returns
     -------
@@ -1282,7 +1299,9 @@ def simulate_measurements(
     (4, 3)
     >>> again = tt.reconstruct_production(model, kernel, setup.with_d14c(fake.d14c[0]))
     """
+    _check_key(rng_key)
     n_datasets = _check_count(n_datasets, "n_datasets")
+    rng_key = jax.random.fold_in(rng_key, _SIMULATE_STREAM)
     if kernel is None:
         kernel = tgk.quasisep.Matern32(scale=1.0, sigma=0.0)
     problem, _ = _smoothing_problem(model, kernel, setup, "simulate_measurements")
