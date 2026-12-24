@@ -84,7 +84,7 @@ Given noise-whitened forward Jacobians $\widetilde{J}_\theta = \Sigma_n^{-1/2} \
 `cbm_fisher_spectrum` treats every unknown as something that changes the predicted curve. `cbm_gp_fisher_spectrum` also allows an unknown, randomly varying production background (a Gaussian process) and measurement offsets. These are integrated out, so they add correlated scatter $\Sigma(\theta)$ to the data, and the information about the box model then has two sources:
 
 - **the mean**: how the exchange rates change the *shape* of the expected curve, mainly the response to the event. With no event and a steady state that does not move, it carries nothing.
-- **the covariance**: how the exchange rates change the *scatter* about that curve. A carbon cycle that damps or delays the background differently produces different ring-to-ring variations, even without an event.
+- **the covariance**: how the exchange rates change the *scatter* about that curve. A carbon cycle that damps or delays the background differently produces different ring-to-ring variations, even without an event. This part also counts how the box model changes the offset, solar and trend columns that are integrated out.
 
 $$
 F_{ij} = \underbrace{\partial_i \mu^\top \Sigma^{-1} \partial_j \mu}_{\text{mean, with the event profiled out}}
@@ -92,6 +92,8 @@ F_{ij} = \underbrace{\partial_i \mu^\top \Sigma^{-1} \partial_j \mu}_{\text{mean
 $$
 
 `settings=FisherSettings(include_covariance_fisher=False)` returns the spectrum of the mean term alone. Subtracting its `marginal_fisher` from the default call's gives the covariance term. The matrices add because the fitted event parameters change only the mean; their `eigenvalues`, `d_eff` and `info_bits` do **not** add.
+
+One known limit: `jax.grad` of the result with respect to the box model is `nan` for a kernel background when the covariance part is included. Use finite differences there; the gradient of the mean-only result is not affected.
 
 `HarmonicSolar` and `LinearTrend` terms may be added to `spike`. With `marginalize_solar` / `marginalize_trend` on (the default), their amplitudes are integrated out with the widths `solar_prior_sd` / `trend_prior_sd` of `marginal_config`, as in `marginal_log_likelihood`; with a switch off, they are fitted with no prior, like the event.
 
