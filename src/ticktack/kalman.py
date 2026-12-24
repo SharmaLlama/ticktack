@@ -2011,9 +2011,13 @@ def _spread(values: np.ndarray, place: np.ndarray, n_pad: int, empty: int = 0) -
 def _build_compressed_kalman_schedule(
     win_np: tuple[np.ndarray, np.ndarray, np.ndarray] | _RaggedWindows,
     c_obs: jax.Array | _ObsChannels,
-    r_vars: jax.Array, step_dt: float, caller: str = "kalman_gp_loglike",
+    r_vars: jax.Array, step_dt: float, caller: str = "kalman_gp_loglike", dense: bool = False,
 ) -> _CompressedKalmanSchedule:
-    """Map active clusters onto compressed steps, Smith-squaring gaps, and measurement rows."""
+    """Map active clusters onto compressed steps, Smith-squaring gaps, and measurement rows.
+
+    ``dense=True`` keeps every step from the first window to the last, gaps included,
+    for a smoother that reports each of them.
+    """
     ragged = win_np if isinstance(win_np, _RaggedWindows) else _dense_to_ragged_windows(*win_np)
     if isinstance(c_obs, _ObsChannels):
         ch = c_obs
@@ -2024,6 +2028,9 @@ def _build_compressed_kalman_schedule(
     n_grid_span = max(round((t_max - t0) / step_dt), 1) + 1
     tracks = _assign_tracks_from_ragged((t0, n_grid_span), ragged, step_dt, ch.obs_chan)
     cl_s, cl_e, cl_off, obs_shifts, n_steps = _cluster_active_windows(tracks)
+    if dense:
+        cl_s, cl_e, cl_off = np.array([0]), np.array([n_grid_span - 1]), np.array([0])
+        obs_shifts, n_steps = np.zeros_like(obs_shifts), n_grid_span - 1
     meas_nodes, obs_meas_row = np.unique(tracks.obs_e_max + obs_shifts, return_inverse=True)
     meas_rows, _ = _pack_obs_node_slots(obs_meas_row, meas_nodes.size, tracks.obs_track)
     gap_code = np.full(n_steps, _STEP_ACTIVE, dtype=np.int32)
@@ -2131,6 +2138,230 @@ def _run_compressed_kalman_loglike(
         fin = carry
     offsets = _qr_whiten_and_posterior(rows0[:, 0], rows0[:, 1:])  # one factorization
     return fin[3] - 0.5 * offsets.quad - offsets.half_logdet
+
+
+class _SmootherResult(NamedTuple):
+    """Log likelihood, offset posterior, and reported values at nodes and measurements.
+
+    Means are what the data add to the prior mean. ``node_*`` have shape
+    ``(n_steps + 1, n_rows)``; ``obs_*`` have shape ``(n_obs,)``.
+    """
+
+    loglike: jax.Array
+    offset_mean: jax.Array
+    offset_cov: jax.Array
+    node_mean: jax.Array
+    node_var: jax.Array
+    obs_mean: jax.Array
+    obs_var: jax.Array
+
+
+class _SmootherModel(NamedTuple):
+    """Everything the two passes of the smoother share."""
+
+    comp: _CompressedKalmanSchedule
+    dynamics: _KalmanStepDynamics
+    nuis: _KalmanNuisanceSpec
+    rows_h: jax.Array
+    rows_b: jax.Array
+
+
+def _smoother_filter_step(carry, step, model: _SmootherModel):
+    """Predict one step and take in its measurements. Returns the new state and its rows."""
+    gap_code, keep_mask, track_rate, track_chan, meas_row = step
+    comp, nuis = model.comp, model.nuis
+
+    def _predict(state):
+        channels = jax.nn.one_hot(track_chan, comp.c_chan.shape[0], dtype=jnp.float64)
+        return _block_predict(state, keep_mask, track_rate[:, None] * channels, model.dynamics)
+
+    state = jax.lax.cond(gap_code == _STEP_PAD, lambda x: x, _predict, carry[:3])
+    upd = _node_measurement_updates(
+        *state, meas_row, comp, nuis.resid_shifted, comp.r_vars, nuis.nuis_u_raw
+    )
+    new = (upd.mean, upd.cov, upd.m_extra, carry[3] + upd.ll_node)
+    rows = jnp.concatenate([upd.std_innov[:, None], upd.std_extra], axis=1)
+    return new, (*new[:3], upd.k_gain, upd.inv_sqrt_s, rows)
+
+
+def _smoother_posterior(adj, state, h: jax.Array, b: jax.Array, offsets):
+    """Posterior mean and variance of ``h x + b β`` for the state ``x`` of one node.
+
+    ``adj`` holds what later measurements say, ``state`` what earlier ones do, and
+    ``offsets`` the posterior mean and covariance root of the offset weights ``β``.
+    """
+    lam, cap, lam_x = adj
+    mean, cov, m_extra = state
+    omega, root = offsets
+    g = cov @ h.T
+    value = h @ (mean - m_extra @ omega) + g.T @ lam + b @ omega
+    sens = b - h @ m_extra - g.T @ lam_x
+    var = jnp.sum(h * g.T, axis=1) - jnp.sum(g * (cap @ g), axis=0)
+    return value, var + jnp.sum(jnp.square(sens @ root), axis=1)
+
+
+def _smoother_node(adj, node, model: _SmootherModel, offsets):
+    """Report one node, then carry the backward adjoints past its measurements."""
+    mean, cov, m_extra, k_gain, inv_sqrt_s, rows, meas_row = node
+    comp = model.comp
+    idx, _, track = (a[meas_row] for a in comp.meas_slots)
+    z_gp = jnp.zeros(mean.shape[0] - comp.n_tracks - comp.c_obs.shape[1])
+    h_obs = jax.vmap(lambda tr, i: _slot_h_vector(tr, i, comp, z_gp))(track, idx)
+    h = jnp.concatenate([model.rows_h, h_obs])
+    b = jnp.concatenate([model.rows_b, model.nuis.nuis_u_raw[idx]])
+    out = _smoother_posterior(adj, (mean, cov, m_extra), h, b, offsets)
+
+    def _fold(carry, slot):
+        lam, cap, lam_x = carry
+        h_i, k_g, scale, row = slot
+        h_std = h_i * scale
+        cap_1 = cap - jnp.outer(h_i, cap @ k_g)
+        cap_new = jnp.outer(h_std, h_std) + cap_1 - jnp.outer(cap_1 @ k_g, h_i)
+        innov = row[0] - row[1:] @ offsets[0]
+        lam_new = h_std * innov + lam - h_i * jnp.dot(k_g, lam)
+        lam_x_new = jnp.outer(h_std, row[1:]) + lam_x - jnp.outer(h_i, k_g @ lam_x)
+        used = scale > 0.0
+        return (
+            jnp.where(used, lam_new, lam),
+            jnp.where(used, 0.5 * (cap_new + cap_new.T), cap),
+            jnp.where(used, lam_x_new, lam_x),
+        ), None
+
+    adj, _ = jax.lax.scan(_fold, adj, (h_obs, k_gain, inv_sqrt_s, rows), reverse=True)
+    return adj, out
+
+
+def _smoother_slots(comp: _CompressedKalmanSchedule, used: jax.Array):
+    """Measurement slots of the smoother, leaving out the measurements not ``used``.
+
+    Returns the slots with a last row of empty ones, for steps without a
+    measurement; which measurement each slot reports (``n_obs`` marks none); the
+    row of the first node; and the chunks with every step given a row.
+    """
+    idx, present, track = comp.meas_slots
+    none, n_slots = idx.shape
+    empty = jnp.full((1, n_slots), -1)
+    slots = (
+        jnp.concatenate([idx, jnp.zeros((1, n_slots), idx.dtype)]),
+        jnp.concatenate([present & used[idx], empty > 0]),
+        jnp.concatenate([track, empty.astype(track.dtype)]),
+    )
+    no_obs = jnp.full((1, n_slots), used.shape[0], idx.dtype)
+    slot_obs = jnp.concatenate([jnp.where(present, idx, used.shape[0]), no_obs])
+    node0 = comp.node0_row if comp.node0_row >= 0 else none
+    meas_row = jnp.where(comp.chunks.meas_row >= 0, comp.chunks.meas_row, none)
+    return slots, slot_obs, node0, comp.chunks._replace(meas_row=meas_row)
+
+
+def _assemble_smoother(heads, bodies, chunks: _CompressedScanChunks, n_steps: int, n_rows: int):
+    """Put the first node before the others, dropping the empty places between chunks.
+
+    ``heads`` are the mean and variance at the first node, ``bodies`` those of the
+    scanned steps. Returns ``node_mean`` and ``node_var`` of the reported rows.
+    """
+    real = jnp.argsort(chunks.gap_code.reshape(-1) == _STEP_PAD, stable=True)[:n_steps]
+    return tuple(
+        jnp.concatenate([head[None, :n_rows], body.reshape(-1, n_rows)[real]])
+        for head, body in zip(heads, bodies)
+    )
+
+
+def _smoother_steps(chunk: _CompressedScanChunks):
+    """The per-step inputs of ``_smoother_filter_step``."""
+    return chunk.gap_code, chunk.keep_mask, chunk.track_rate, chunk.track_chan, chunk.meas_row
+
+
+def _smoother_compact(per_step: jax.Array, take: jax.Array, pad: jax.Array) -> jax.Array:
+    """The ``(step, slot, ...)`` entries that hold a measurement, plus ``pad`` places."""
+    flat = per_step.reshape((-1, *per_step.shape[2:]))
+    return jnp.concatenate([flat, pad])[take]
+
+
+def _smoother_back_chunk(adj, carry, chunk, model: _SmootherModel, offsets, slot_obs):
+    """Filter one chunk again from its starting state ``carry``, then smooth it backwards.
+
+    Returns the adjoints at its start and ``(node_mean, node_var, obs, obs_mean,
+    obs_var)``, where ``obs`` numbers the measurements the last two belong to.
+    """
+    comp = model.comp
+    _, kept = jax.lax.scan(
+        lambda c, s: _smoother_filter_step(c, s, model), carry, _smoother_steps(chunk)
+    )
+
+    def _step(adj_next, xs):
+        node, (gap_code, keep_mask, track_rate, track_chan) = xs
+        adj_node, out = _smoother_node(adj_next, node, model, offsets)
+
+        def _pull(a):
+            channels = jax.nn.one_hot(track_chan, comp.c_chan.shape[0], dtype=jnp.float64)
+            w_ch = track_rate[:, None] * channels
+            return _block_adjoint_pullback(a, keep_mask, w_ch, model.dynamics)
+
+        return jax.lax.cond(gap_code == _STEP_PAD, lambda _: adj_next, _pull, adj_node), out
+
+    xs = ((*kept, chunk.meas_row), _smoother_steps(chunk)[:4])
+    adj, (value, var) = jax.lax.scan(_step, adj, xs, reverse=True)
+    n_rows, take = model.rows_h.shape[0], chunk.row_take
+    none = slot_obs[-1, :1]  # the last row is all empty
+    obs = _smoother_compact(slot_obs[chunk.meas_row], take, none)
+    at_obs = [_smoother_compact(a[:, n_rows:], take, jnp.zeros((1,))) for a in (value, var)]
+    return adj, (value[:, :n_rows], var[:, :n_rows], obs, *at_obs)
+
+
+def _run_compressed_smoother(
+    comp: _CompressedKalmanSchedule, dynamics: _KalmanStepDynamics, sigma_xi_inf: jax.Array,
+    nuis: _KalmanNuisanceSpec, used: jax.Array, rows_h: jax.Array, rows_b: jax.Array,
+) -> _SmootherResult:
+    """Smooth a dense schedule one chunk at a time, so memory does not grow with its length.
+
+    A first forward pass keeps the filter state at the start of each chunk. The
+    backward pass filters a chunk again from there and smooths it. ``rows_h`` and
+    ``rows_b`` say how the state and the offset weights enter each reported row, and
+    ``used`` which measurements are taken in.
+    """
+    n_obs, p_nuis = used.shape[0], nuis.p_nuis
+    slots, slot_obs, node0, chunks = _smoother_slots(comp, used)
+    dyn = _project_dynamics_channels(dynamics, comp.c_chan)
+    model = _SmootherModel(comp._replace(meas_slots=slots), dyn, nuis, rows_h, rows_b)
+    n_state = comp.n_tracks + sigma_xi_inf.shape[0]
+    cov0 = jsl.block_diag(jnp.zeros((comp.n_tracks, comp.n_tracks)), sigma_xi_inf)
+    start = (jnp.zeros(n_state), cov0, jnp.zeros((n_state, p_nuis)), jnp.asarray(0.0))
+    pre = (jnp.int32(_STEP_PAD), *(a[0, 0] for a in chunks[1:4]), jnp.int32(node0))
+    first, at0 = _smoother_filter_step(start, pre, model)
+    no_row = jnp.zeros((1, 1 + p_nuis))
+
+    @jax.checkpoint
+    def _forward(carry, chunk):
+        end, kept = jax.lax.scan(
+            lambda c, s: _smoother_filter_step(c, s, model), carry, _smoother_steps(chunk)
+        )
+        return end, (carry, _smoother_compact(kept[-1], chunk.row_take, no_row))
+
+    end, (starts, whitened) = jax.lax.scan(_forward, first, chunks)
+    whitened = jnp.concatenate([at0[-1], whitened.reshape(-1, 1 + p_nuis)])
+    post = _qr_whiten_and_posterior(whitened[:, 0], whitened[:, 1:])
+    offsets = (post.mean, jnp.linalg.cholesky(post.cov))
+
+    zero = (jnp.zeros(n_state), jnp.zeros((n_state, n_state)), jnp.zeros((n_state, p_nuis)))
+    adj, (value, var, obs, obs_value, obs_var) = jax.lax.scan(
+        lambda a, x: _smoother_back_chunk(a, *x, model, offsets, slot_obs),
+        zero, (starts, chunks), reverse=True,
+    )
+    _, (value0, var0) = _smoother_node(adj, (*at0, jnp.int32(node0)), model, offsets)
+    n_rows = rows_h.shape[0]
+    node_mean, node_var = _assemble_smoother(
+        (value0, var0), (value, var), chunks, comp.n_steps, n_rows
+    )
+    obs = jnp.concatenate([slot_obs[node0], obs.reshape(-1)])
+    obs_mean, obs_var = (
+        jnp.zeros(n_obs).at[obs].set(jnp.concatenate([head[n_rows:], body.reshape(-1)]), mode="drop")
+        for head, body in ((value0, obs_value), (var0, obs_var))
+    )
+    return _SmootherResult(
+        loglike=end[3] - 0.5 * post.quad - post.half_logdet,
+        offset_mean=post.mean, offset_cov=post.cov, node_mean=node_mean,
+        node_var=jnp.maximum(node_var, 0.0), obs_mean=obs_mean, obs_var=jnp.maximum(obs_var, 0.0),
+    )
 
 
 def _assoc_balance_scales(

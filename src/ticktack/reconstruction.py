@@ -5,11 +5,14 @@ production rate as a Gaussian process in time, a Kalman filter works through the
 measurements in order and infers that history from them.
 
 :class:`ReconstructionSetup` holds what stays fixed while parameters change (the
-measurements and the time step), and :func:`production_log_likelihood` says how
-well a kernel and a model explain the measurements.
+measurements and the time step), :func:`production_log_likelihood` says how
+well a kernel and a model explain the measurements, and
+:func:`reconstruct_production` gives the history itself.
 """
 
 from __future__ import annotations
+
+from typing import NamedTuple
 
 import equinox as eqx
 import jax
@@ -28,7 +31,12 @@ from .linear import LinearMarginal, _build_obs_matrix, hierarchical_offset_desig
 from .model import RadiocarbonModel
 from .production import GPProduction
 
-__all__ = ["ReconstructionSetup", "production_log_likelihood"]
+__all__ = [
+    "ProductionReconstruction",
+    "ReconstructionSetup",
+    "production_log_likelihood",
+    "reconstruct_production",
+]
 
 # Width of the series offsets (permil) when no error model gives one.
 _DEFAULT_SERIES_SD = 1.5
@@ -63,6 +71,10 @@ class ReconstructionSetup(zdx.Base):
         Further effects to allow for, one column per effect and one row per
         measurement, each with its own prior mean and width. An example is the
         response to an event of unknown size.
+    report_boxes : sequence of int or str, optional
+        Reservoirs whose 14C :func:`reconstruct_production` reports, as positions
+        in ``model.cbm.box_names`` (from 0) or as names that occur only once
+        there. By default the troposphere of each hemisphere.
 
     Raises
     ------
@@ -77,6 +89,7 @@ class ReconstructionSetup(zdx.Base):
     extra_terms: LinearMarginal | None
     level_prior_sd: jax.Array
     step_years: float = eqx.field(static=True)
+    report_boxes: tuple[int | str, ...] | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -84,6 +97,7 @@ class ReconstructionSetup(zdx.Base):
         step_years: float,
         level_prior_sd: float = 200.0,
         extra_terms: LinearMarginal | None = None,
+        report_boxes: tuple[int | str, ...] | None = None,
     ) -> None:
         if not isinstance(dataset, Dataset):
             raise TypeError("ReconstructionSetup needs a Dataset; pass Dataset([series]).")
@@ -108,6 +122,7 @@ class ReconstructionSetup(zdx.Base):
         design = None if extra_terms is None else _concrete(extra_terms.design)
         if design is not None and not np.all(np.isfinite(design)):
             raise ValueError("The extra_terms design must be finite.")
+        self.report_boxes = None if report_boxes is None else tuple(report_boxes)
         self.d14c = dataset.d14c_flat
         self.extra_terms = extra_terms
         self.rows = jnp.arange(dataset.n_obs)
@@ -168,12 +183,12 @@ def _box_labels(dataset: Dataset) -> list[tuple[str, str]]:
 
 
 def _build_schedule(
-    dataset: Dataset, step_years: float, rows: np.ndarray
+    dataset: Dataset, step_years: float, rows: np.ndarray, dense: bool = False
 ) -> _kalman._CompressedKalmanSchedule:
     """Time steps of the measurements ``rows``, with one readout channel per box label.
 
     Which box each label is depends on the model, so the readouts and variances
-    are left as zeros and filled in by :func:`production_log_likelihood`.
+    are left as zeros and filled in by :func:`_prepare`.
     """
     windows = _kalman._dataset_ragged_windows(dataset)
     used = np.isin(np.arange(dataset.n_obs), rows)
@@ -200,7 +215,7 @@ def _build_schedule(
         jnp.zeros((len(labels), 1)), zeros, channel, jnp.zeros((rows.size, 1))
     )
     return _kalman._build_compressed_kalman_schedule(
-        windows, channels, zeros, step_years, "production_log_likelihood"
+        windows, channels, zeros, step_years, "production_log_likelihood", dense
     )
 
 
@@ -229,14 +244,25 @@ def _largest_step(dataset: Dataset, windows: _kalman._RaggedWindows, used: np.nd
     )
 
 
+class _Offsets(NamedTuple):
+    """The offsets and extra terms as standard normal weights ``β``.
+
+    ``columns`` ``(n_obs, p)`` says how ``β`` moves each measurement (permil),
+    ``mean`` ``(n_obs,)`` is what the extra terms add on average, and the offsets
+    themselves are ``prior_mean + transform @ β``.
+    """
+
+    columns: jax.Array
+    mean: jax.Array
+    names: tuple[str, ...]
+    prior_mean: jax.Array
+    transform: jax.Array
+
+
 def _offsets_and_terms(
     model: RadiocarbonModel, setup: ReconstructionSetup, ratios: jax.Array
-) -> tuple[jax.Array, jax.Array]:
-    """Offset and extra-term columns, each times its prior width, and their prior mean.
-
-    Returns ``(columns, mean)``: ``columns`` has shape ``(n_obs, p)`` in permil,
-    and ``mean`` is what the extra terms add to the prediction on average.
-    """
+) -> _Offsets:
+    """The columns of the common baseline, series and laboratory offsets and extra terms."""
     dataset, errors = setup.dataset, model.error_model
     widths = {"lab_prior_sd": _DEFAULT_SERIES_SD}
     if errors is not None:
@@ -253,16 +279,29 @@ def _offsets_and_terms(
         global_prior_sd=setup.level_prior_sd,
         **widths,
     )
-    columns = design * sd
+    # The same rule as hierarchical_offset_design: a width known to be zero has no offsets.
+    names = ["level"]
+    blocks = [("series", [one.name for one in dataset.series], widths["lab_prior_sd"])]
+    if errors is not None:
+        blocks.append(("laboratory", errors.lab_names, errors.lab_sd))
+    for kind, members, width in blocks:
+        known = _concrete(width)
+        if known is None or known > 0.0:
+            names += [f"{kind}:{member}" for member in members]
+    columns, transform = design * sd, jnp.diag(sd)
     mean = jnp.zeros((dataset.n_obs,), dtype=jnp.float64)
+    prior_mean = jnp.zeros((sd.shape[0],), dtype=jnp.float64)
     extra = setup.extra_terms
     if extra is not None:
         columns = jnp.concatenate([columns, extra.design @ extra.prior_root], axis=1)
         mean = extra.design @ extra.prior_mean
-    return columns, mean
+        names += [f"extra:{i}" for i in range(extra.design.shape[1])]
+        prior_mean = jnp.concatenate([prior_mean, extra.prior_mean])
+        transform = jax.scipy.linalg.block_diag(transform, extra.prior_root)
+    return _Offsets(columns, mean, tuple(names), prior_mean, transform)
 
 
-def _refuse_gp_production(model: RadiocarbonModel) -> None:
+def _refuse_gp_production(model: RadiocarbonModel, caller: str) -> None:
     """A ``GPProduction`` in the model adds nothing here, so say so rather than ignore it."""
 
     def is_gp(part):
@@ -271,9 +310,78 @@ def _refuse_gp_production(model: RadiocarbonModel) -> None:
     parts = jax.tree_util.tree_leaves(model.production, is_leaf=is_gp)
     if any(is_gp(p) and p.coefficients is None for p in parts):
         raise ValueError(
-            "model.production holds a GPProduction, which production_log_likelihood would "
+            f"model.production holds a GPProduction, which {caller} would "
             "ignore. Pass its kernel as the kernel argument and remove it from the model."
         )
+
+
+def _check_problem(model: RadiocarbonModel, setup: ReconstructionSetup, caller: str) -> None:
+    """Refuse what the Kalman functions of this module cannot do."""
+    if not isinstance(setup, ReconstructionSetup):
+        raise TypeError(
+            f"{caller} needs a ReconstructionSetup as its third argument; "
+            "make one with ReconstructionSetup(dataset, step_years)."
+        )
+    _kalman._require_autonomous(model)
+    _refuse_gp_production(model, caller)
+    errors = model.error_model
+    if errors is not None and errors.student_t_dof is not None and errors.kappa is None:
+        raise ValueError(
+            f"{caller} has no formula for Student-t errors without kappa; "
+            "give ErrorModel(kappa=...)."
+        )
+    if errors is not None and errors.offset_z is not None:
+        raise ValueError(
+            f"{caller} averages over the offsets, so it cannot take sampled ones (offset_z)."
+        )
+
+
+class _Problem(NamedTuple):
+    """The arrays the filter needs for one model and kernel."""
+
+    schedule: _kalman._CompressedKalmanSchedule
+    dynamics: _kalman._KalmanStepDynamics
+    sigma_xi_inf: jax.Array
+    nuis: _kalman._KalmanNuisanceSpec
+    offsets: _Offsets
+
+
+def _prepare(
+    model: RadiocarbonModel,
+    kernel: tgk.Kernel,
+    setup: ReconstructionSetup,
+    schedule: _kalman._CompressedKalmanSchedule,
+    rows: jax.Array,
+) -> _Problem:
+    """Fill the time steps of the measurements ``rows`` with what the model says of them."""
+    dataset = setup.dataset
+    boxes, ratios, y_trop, m_rel = _obs_boxes(model, dataset)
+    offsets = _offsets_and_terms(model, setup, ratios)
+    resid = setup.d14c - model.predict_d14c(dataset, concat=True) - offsets.mean
+    a_mat = model.cbm.matrix_A()
+    reps = {(s.hemisphere, s.box_name): s for s in dataset.series}
+    channel_boxes = [model._box_index_for_series(reps[label]) for label in _box_labels(dataset)]
+    scale = 1000.0 / (y_trop * m_rel[boxes])
+    schedule = schedule._replace(
+        c_chan=jax.nn.one_hot(jnp.asarray(channel_boxes), a_mat.shape[0], dtype=jnp.float64),
+        c_scales=scale[rows],
+        c_obs=_build_obs_matrix(
+            rows.shape[0], a_mat.shape[0], box_indices=boxes[rows], obs_scale=scale[rows]
+        ),
+        r_vars=jnp.square(observation_sigma(model.error_model, dataset))[rows],
+    )
+    p_nuis = offsets.columns.shape[1]
+    nuis = _kalman._KalmanNuisanceSpec(
+        p_nuis=p_nuis,
+        resid_shifted=resid[rows],
+        nuis_u_raw=offsets.columns[rows],
+        prior_mean=jnp.zeros((p_nuis,)),
+        prior_root=jnp.eye(p_nuis),
+    )
+    dynamics, sigma_xi_inf = _kalman._prepare_compressed_dynamics(
+        a_mat, model.alpha_unit * model.cbm.production_vector(), kernel, schedule
+    )
+    return _Problem(schedule, dynamics, sigma_xi_inf, nuis, offsets)
 
 
 def production_log_likelihood(
@@ -340,48 +448,162 @@ def production_log_likelihood(
     >>> float(tt.production_log_likelihood(model, kernel, setup)) < 0.0
     True
     """
-    if not isinstance(setup, ReconstructionSetup):
-        raise TypeError(
-            "production_log_likelihood needs a ReconstructionSetup as its third argument; "
-            "make one with ReconstructionSetup(dataset, step_years)."
-        )
-    _kalman._require_autonomous(model)
-    _refuse_gp_production(model)
-    errors = model.error_model
-    if errors is not None and errors.student_t_dof is not None and errors.kappa is None:
-        raise ValueError(
-            "production_log_likelihood has no formula for Student-t errors without kappa; "
-            "give ErrorModel(kappa=...)."
-        )
-    if errors is not None and errors.offset_z is not None:
-        raise ValueError(
-            "production_log_likelihood averages over the offsets, so it cannot take "
-            "sampled ones (offset_z)."
-        )
-    dataset, rows, fixed = setup.dataset, setup.rows, setup.fixed
-    boxes, ratios, y_trop, m_rel = _obs_boxes(model, dataset)
-    columns, mean = _offsets_and_terms(model, setup, ratios)
-    resid = setup.d14c - model.predict_d14c(dataset, concat=True) - mean
-    a_mat = model.cbm.matrix_A()
-    reps = {(s.hemisphere, s.box_name): s for s in dataset.series}
-    channel_boxes = [model._box_index_for_series(reps[label]) for label in _box_labels(dataset)]
-    scale = 1000.0 / (y_trop * m_rel[boxes])
-    schedule = fixed.schedule._replace(
-        c_chan=jax.nn.one_hot(jnp.asarray(channel_boxes), a_mat.shape[0], dtype=jnp.float64),
-        c_scales=scale[rows],
-        c_obs=_build_obs_matrix(
-            rows.shape[0], a_mat.shape[0], box_indices=boxes[rows], obs_scale=scale[rows]
-        ),
-        r_vars=jnp.square(observation_sigma(errors, dataset))[rows],
+    _check_problem(model, setup, "production_log_likelihood")
+    problem = _prepare(model, kernel, setup, setup.fixed.schedule, setup.rows)
+    return _kalman._run_compressed_kalman_loglike(
+        problem.schedule, problem.dynamics, problem.sigma_xi_inf, problem.nuis
     )
-    nuis = _kalman._KalmanNuisanceSpec(
-        p_nuis=columns.shape[1],
-        resid_shifted=resid[rows],
-        nuis_u_raw=columns[rows],
-        prior_mean=jnp.zeros((columns.shape[1],)),
-        prior_root=jnp.eye(columns.shape[1]),
+
+
+class ProductionReconstruction(zdx.Base):
+    """The production history behind a set of tree rings, with its uncertainties.
+
+    ``T`` is the number of time steps from the first growing season to the last,
+    and each ``_sd`` is one standard deviation.
+
+    Attributes
+    ----------
+    log_likelihood : jax.Array
+        Log marginal likelihood (nats), as from :func:`production_log_likelihood`.
+    year : jax.Array
+        Astronomical years CE, shape ``(T,)``.
+    production_mean, production_sd : jax.Array
+        Production rate in atoms cm^-2 s^-1, shape ``(T,)``. It includes the
+        level: a common baseline of the measurements is read as a change in
+        steady production. Production already in the model (a spike, say) is not
+        added.
+    d14c_mean, d14c_sd : jax.Array
+        Delta14C of the reported reservoirs (permil), baseline included, shape
+        ``(T, boxes)``. It includes the model's own production.
+    fitted_mean, fitted_sd : jax.Array
+        The true value of each sample including its offsets and extra terms,
+        without the quoted error and extra scatter (permil), shape ``(n_obs,)``.
+        Measurements left out with ``with_used`` get a prediction.
+    offset_names : tuple of str
+        ``"level"``, ``"series:..."``, ``"laboratory:..."`` and ``"extra:..."``.
+    offset_mean, offset_cov : jax.Array
+        The offsets (permil) and the extra terms (their own units), shapes
+        ``(p,)`` and ``(p, p)``.
+    """
+
+    log_likelihood: jax.Array
+    year: jax.Array
+    production_mean: jax.Array
+    production_sd: jax.Array
+    d14c_mean: jax.Array
+    d14c_sd: jax.Array
+    fitted_mean: jax.Array
+    fitted_sd: jax.Array
+    offset_names: tuple[str, ...] = eqx.field(static=True)
+    offset_mean: jax.Array
+    offset_cov: jax.Array
+
+
+def _report_boxes(model: RadiocarbonModel, setup: ReconstructionSetup) -> np.ndarray:
+    """Numbers of the reservoirs to report, from numbers or names."""
+    chosen = setup.report_boxes
+    if chosen is None:
+        chosen = model.cbm.topology.trop_box_indices
+    boxes = [model.cbm.box_index(b) if isinstance(b, str) else int(b) for b in chosen]
+    n_boxes = model.cbm.production_vector().shape[0]
+    if not boxes or not all(0 <= b < n_boxes for b in boxes):
+        raise ValueError(f"report_boxes must be box names or numbers below {n_boxes}; got {chosen}.")
+    return np.array(boxes)
+
+
+def reconstruct_production(
+    model: RadiocarbonModel, kernel: tgk.Kernel, setup: ReconstructionSetup
+) -> ProductionReconstruction:
+    """The production history that the measurements imply, with its uncertainties.
+
+    It takes the same arguments as :func:`production_log_likelihood` and makes
+    the same assumptions; fit the kernel with that function first. Every result
+    is for one time, given all the measurements, and averages over the common
+    baseline and the offsets.
+
+    The work is split into stretches of time steps, so that the memory needed
+    grows only slowly with the length of the record. It works under ``jax.jit``.
+
+    Parameters
+    ----------
+    model : RadiocarbonModel
+        Carbon box model with reservoirs that do not change in time, and any
+        known production (a steady level, a spike).
+    kernel : tinygp.kernels.Kernel
+        A ``tinygp.kernels.quasisep`` kernel, or a sum of them, for the unknown
+        production in atoms cm^-2 s^-1, with time in years.
+    setup : ReconstructionSetup
+        The measurements, time step and reservoirs to report.
+
+    Returns
+    -------
+    ProductionReconstruction
+        Production, reservoir Delta14C, fitted values and offsets.
+
+    Raises
+    ------
+    ValueError, TypeError
+        As :func:`production_log_likelihood`.
+
+    Examples
+    --------
+    >>> import ticktack as tt
+    >>> from tinygp.kernels import quasisep
+    >>> rings = tt.TreeRingSeries(
+    ...     years=[773.0, 774.0, 775.0], d14c=[-15.0, -14.2, -2.9],
+    ...     sigma_d14c=[1.6, 1.5, 1.7], hemisphere="north",
+    ...     seasonal_weights="april-september",
+    ... )
+    >>> setup = tt.ReconstructionSetup(tt.Dataset([rings]), step_years=0.25)
+    >>> model = tt.RadiocarbonModel(tt.load_preset("Brehm21"), tt.SteadyProduction())
+    >>> kernel = quasisep.Matern32(scale=5.0, sigma=0.3)
+    >>> history = tt.reconstruct_production(model, kernel, setup)
+    >>> history.year.shape == history.production_mean.shape
+    True
+    >>> history.offset_names
+    ('level', 'series:series')
+    """
+    _check_problem(model, setup, "reconstruct_production")
+    dataset, every = setup.dataset, np.arange(setup.dataset.n_obs)
+    schedule = _build_schedule(dataset, setup.step_years, every, dense=True)
+    problem = _prepare(model, kernel, setup, schedule, jnp.asarray(every))
+    offsets, schedule = problem.offsets, problem.schedule
+
+    cbm = model.cbm
+    boxes = _report_boxes(model, setup)
+    y_ss = model.steady_state()
+    y_trop = jnp.sum(y_ss[jnp.asarray(cbm.topology.trop_box_indices)])
+    m_rel = cbm.relative_reservoir_masses()[boxes]
+    scale, ratio = 1000.0 / (y_trop * m_rel), y_ss[boxes] / (y_trop * m_rel)
+    h_gp = _kalman._extract_markov_sde(kernel, "reconstruct_production")[2]
+    first_gp = schedule.n_tracks + y_ss.shape[0]
+    rows_h = jnp.zeros((1 + boxes.size, first_gp + h_gp.shape[0]))
+    rows_h = rows_h.at[0, first_gp:].set(h_gp)
+    rows_h = rows_h.at[1 + np.arange(boxes.size), schedule.n_tracks + boxes].set(scale)
+    # The level is the first offset: it shifts production and every reservoir.
+    level = jnp.concatenate([model.q_std.reshape(1) / 1000.0, ratio]) * setup.level_prior_sd
+    rows_b = jnp.zeros((1 + boxes.size, offsets.columns.shape[1])).at[:, 0].set(level)
+
+    used = jnp.zeros((dataset.n_obs,), dtype=bool).at[setup.rows].set(True)
+    result = _kalman._run_compressed_smoother(
+        schedule, problem.dynamics, problem.sigma_xi_inf, problem.nuis, used, rows_h, rows_b
     )
-    dynamics, sigma_xi_inf = _kalman._prepare_compressed_dynamics(
-        a_mat, model.alpha_unit * model.cbm.production_vector(), kernel, schedule
+    first = _kalman._dataset_ragged_windows(dataset).starts_flat.min()
+    year = jnp.asarray(first + setup.step_years * np.arange(schedule.n_steps + 1))
+    known = model.solver.solve_trajectory(
+        cbm, model.production, year, q_std=model.q_std, alpha_unit=model.alpha_unit
     )
-    return _kalman._run_compressed_kalman_loglike(schedule, dynamics, sigma_xi_inf, nuis)
+    sd = jnp.sqrt(result.node_var)
+    return ProductionReconstruction(
+        log_likelihood=result.loglike,
+        year=year,
+        production_mean=model.q_std + result.node_mean[:, 0],
+        production_sd=sd[:, 0],
+        d14c_mean=known[:, boxes] * scale - 1000.0 + result.node_mean[:, 1:],
+        d14c_sd=sd[:, 1:],
+        fitted_mean=setup.d14c - problem.nuis.resid_shifted + result.obs_mean,
+        fitted_sd=jnp.sqrt(result.obs_var),
+        offset_names=offsets.names,
+        offset_mean=offsets.prior_mean + offsets.transform @ result.offset_mean,
+        offset_cov=offsets.transform @ result.offset_cov @ offsets.transform.T,
+    )
