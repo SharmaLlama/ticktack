@@ -181,3 +181,31 @@ def test_unsupported_settings_are_refused() -> None:
         _spectrum(False, False, spike=SPIKE + fitted_period)
     with pytest.raises(ValueError, match="spike_prior_precision"):
         _spectrum(False, False, spike=SOLAR, spike_prior_precision=1.0)
+
+
+def test_kernel_background_under_jit() -> None:
+    dataset, kernel = _dataset(), tt.MaternSpectrum(sigma=0.3, length_yr=4.0)
+
+    def d_eff(cbm: tt.EffectiveCBM) -> jax.Array:
+        return tt.cbm_gp_fisher_spectrum(
+            cbm,
+            dataset,
+            kernel,
+            spike=SPIKE,
+            marginal_config=CFG,
+            prior_sd=PRIOR_SD,
+            n_grid=24,
+        ).d_eff
+
+    cbm = tt.EffectiveCBM(K=2)
+    np.testing.assert_allclose(jax.jit(d_eff)(cbm), d_eff(cbm), rtol=1e-10)
+
+
+def test_solar_term_built_under_jit_keeps_fixed_periods() -> None:
+    @jax.jit
+    def build(amplitude: jax.Array) -> tt.HarmonicSolar:
+        return tt.HarmonicSolar(11.0, amplitude)
+
+    term = build(0.2)
+    assert not term.fit_periods
+    np.testing.assert_allclose(term.periods, [11.0])

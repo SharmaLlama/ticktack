@@ -1677,6 +1677,16 @@ def cbm_gp_fisher_spectrum(
     :class:`FisherSpectrumResult` can be passed directly to
     :meth:`~ticktack.cbm.SubspaceCBM.from_fisher`.
 
+    The covariance part counts every way the box model enters the scatter: through
+    the background, and also through the offset columns and any solar or trend
+    columns that are integrated out.
+
+    **Known limit.** ``jax.grad`` of the result with respect to ``cbm`` is ``nan``
+    for a kernel background with ``include_covariance_fisher=True``: the
+    background's columns are not all independent, and the derivative of their QR
+    factorisation does not exist. Use finite differences there; the mean-only
+    gradient is not affected.
+
     **Mean and covariance information.** A second call with
     ``include_covariance_fisher=False`` gives the information from the shape of the
     predicted curve alone (mainly the response to the event). The default call's

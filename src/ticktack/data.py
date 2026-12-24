@@ -1100,13 +1100,12 @@ class Dataset(zdx.Base):
     @property
     def time_span(self) -> tuple[float, float]:
         """Overall physical integration span covering outer and sub-window bounds in CE."""
+        # NumPy, not jax.numpy: the times are plain numbers even inside jax.jit.
         t_min = min(
-            min(float(jnp.min(s.t_starts)), float(jnp.min(s.sub_t_starts)))
-            for s in self.series
+            float(min(np.asarray(s.t_starts).min(), np.asarray(s.sub_t_starts).min())) for s in self.series
         )
         t_max = max(
-            max(float(jnp.max(s.t_ends)), float(jnp.max(s.sub_t_ends)))
-            for s in self.series
+            float(max(np.asarray(s.t_ends).max(), np.asarray(s.sub_t_ends).max())) for s in self.series
         )
         return (t_min, t_max)
 
