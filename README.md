@@ -113,10 +113,13 @@ mean:
 
 - The first line must name the columns (`year,d14c,sig_d14c`), with nothing above it.
 - `year` is a CE calendar year. For years BP, pass `calendar="cal_bp"` to `from_csv`.
+- For BC dates typed as written (660 BC as `-660`), pass `calendar="historical_bce"`, or every
+  such date is [one year out](docs/conventions.md#3-mandatory-calendar--hemispheric-ring-dating-conventions).
 - `d14c` is Δ¹⁴C in permil, not F¹⁴C or a radiocarbon age.
 - The fit only searches near your guess for the event (`t_start=774.5`), and can report
-  `converged: True` for a wrong date. Try guesses a year either side and keep the fit with
-  the highest `result.log_posterior`.
+  `converged: True` for a wrong date. To find the right peak, try guesses a year either side
+  and keep the fit with the highest `result.log_likelihood`. (This is a way to search, not a
+  comparison between models.)
 
 What you get:
 

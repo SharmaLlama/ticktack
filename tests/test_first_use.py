@@ -81,6 +81,11 @@ def test_linear_posterior_refusal_names_sample_nuts(small_fit):
         ("year,d14c,sig_d14c\n774,-14,2,1\n", "line 2: there are more values"),
         ("year,d14c,sig_d14c\n774,-14,0\n", "line 2, column 'sig_d14c'.*greater than zero"),
         ("year d14c sig_d14c\n# note\n774 -14 1\n775 nan 1\n", "line 4, column 'd14c'"),
+        ("year d14c sig_d14c\n774 -14 1 oak\n", "line 2: there are more values.*name it"),
+        (
+            "year,d14c,sig_d14c,t_start,t_end\n774,-14,1,774.3,774.7\n775,-3,1,775.3,\n",
+            "line 3, column 't_end': the value is missing",
+        ),
     ],
 )
 def test_from_csv_errors_name_the_place(tmp_path, text, message):
@@ -110,6 +115,11 @@ def test_southern_errors_ask_how_the_rings_are_labelled(tmp_path):
         tt.TreeRingSeries.from_csv(path, hemisphere="south")
     with pytest.raises(ValueError, match="(?s)growth season.*which year.*year_convention"):
         tt.data.parse_growth_season_bounds("october-march")
+
+
+def test_bad_hemisphere_for_an_event_names_the_choices():
+    with pytest.raises(ValueError, match="'north' or 'south'"):
+        tt.load_bundled_event("775CE", hemisphere="Northern")
 
 
 def test_unknown_event_lists_the_catalogue():

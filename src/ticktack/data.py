@@ -689,6 +689,8 @@ def _read_table(
         if not tokens or tokens[0].startswith("#"):
             continue
         row = {col: (tokens[j] if j < len(tokens) else "") for j, col in enumerate(fieldnames)}
+        if len(tokens) > len(fieldnames):
+            row[None] = tokens[len(fieldnames) :]
         rows.append((number, row))
     return header_idx + 1, fieldnames, rows
 
@@ -872,6 +874,7 @@ class TreeRingSeries(zdx.Base):
         t_start_list: list[float] = []
         t_end_list: list[float] = []
         csv_season: str | None = None
+        has_bounds, gap = False, None
 
         header_line, fieldnames, rows_iter = _read_table(csv_path)
         norm_map = {h.strip().lower(): h for h in fieldnames if h is not None}
@@ -898,8 +901,9 @@ class TreeRingSeries(zdx.Base):
             # Trailing commas, as spreadsheets write them, are harmless.
             if any(v.strip() for v in row.pop(None, [])):
                 raise ValueError(
-                    f"{csv_path}, line {line}: there are more values than column names. "
-                    "Write decimals with a point (-14.2, not -14,2) and remove extra commas."
+                    f"{csv_path}, line {line}: there are more values than column names. If "
+                    "a column has no name (notes, say), name it in the first line; if a number "
+                    "has a decimal comma, write -14.2, not -14,2."
                 )
             if all((v is None or not v.strip()) for v in row.values()):
                 continue
@@ -915,9 +919,19 @@ class TreeRingSeries(zdx.Base):
             if season_col is not None and csv_season is None:
                 csv_season = (row.get(season_col) or "").strip() or None
             if ts_col is not None and te_col is not None:
-                if (row.get(ts_col) or "").strip() and (row.get(te_col) or "").strip():
+                filled = [bool((row.get(c) or "").strip()) for c in (ts_col, te_col)]
+                has_bounds = has_bounds or any(filled)
+                if all(filled):
                     t_start_list.append(_parse_cell(row, ts_col, line, csv_path))
                     t_end_list.append(_parse_cell(row, te_col, line, csv_path))
+                elif gap is None:
+                    gap = (line, te_col if filled[0] else ts_col)
+
+        if has_bounds and gap and year_convention in (None, "explicit_bounds"):
+            raise ValueError(
+                f"{csv_path}, line {gap[0]}, column {gap[1]!r}: the value is missing. Give "
+                "t_start and t_end on every line, or remove both columns."
+            )
 
         eff_season = growth_season if growth_season is not None else csv_season
         if year_convention is None:
@@ -1564,6 +1578,10 @@ def load_bundled_event(
     hemisphere: HemisphereType | None = None,
 ) -> Dataset:
     """Load all audited bundled series for a given cosmic-ray event into a :class:`Dataset`."""
+    if hemisphere not in (None, *VALID_HEMISPHERES):
+        raise ValueError(
+            f"Invalid hemisphere={hemisphere!r}: it must be 'north' or 'south', or left out."
+        )
     matched = [
         entry
         for entry in BUNDLED_DATASET_CATALOGUE.values()
