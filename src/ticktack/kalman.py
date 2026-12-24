@@ -2214,12 +2214,14 @@ def _smoother_posterior(adj, state, h: jax.Array, b: jax.Array, offsets):
     omega, root = offsets
     g = cov @ h.T
     sens = b - h @ m_extra - g.T @ lam_x
+    # With data columns, ``root`` covers the offsets and the last columns are the data.
+    p_off = root.shape[0]
     if omega.ndim == 2:
-        value = sens @ omega
+        value = sens[:, :p_off] @ omega - sens[:, p_off:]
     else:
         value = h @ (mean - m_extra @ omega) + g.T @ lam + b @ omega
     var = jnp.sum(h * g.T, axis=1) - jnp.sum(g * (cap @ g), axis=0)
-    return value, var + jnp.sum(jnp.square(sens @ root), axis=1)
+    return value, var + jnp.sum(jnp.square(sens[:, :p_off] @ root), axis=1)
 
 
 def _smoother_block(adj, blocks, state, mark, model: _SmootherModel):
@@ -2254,7 +2256,7 @@ def _smoother_node(adj, node, model: _SmootherModel, offsets):
     h_obs = jax.vmap(lambda tr, i: _slot_h_vector(tr, i, comp, z_gp))(track, idx)
     h = jnp.concatenate([model.rows_h, h_obs])
     b = jnp.concatenate([model.rows_b, model.nuis.nuis_u_raw[idx]])
-    p = offsets[1].shape[0]  # columns after these belong to blocks
+    p = model.nuis.p_nuis  # columns after these belong to blocks
     out = _smoother_posterior((*adj[:2], adj[2][:, :p]), (mean, cov, m_extra), h, b, offsets)
 
     def _fold(carry, slot):
@@ -2375,8 +2377,9 @@ def _run_compressed_smoother(
 
     With ``n_columns``, the last columns of ``nuis.nuis_u_raw`` are data vectors
     ``v`` instead of offsets, and ``resid_shifted`` is zero. Each gets its own
-    posterior mean from the one set of covariances; ``obs_mean`` is then that
-    mean minus ``v``, shape ``(n_obs, n_columns)``.
+    posterior mean from the one set of covariances; ``node_mean`` and ``offset_mean``
+    gain a last axis over them, and ``obs_mean`` is that mean minus ``v``, shape
+    ``(n_obs, n_columns)``.
 
     ``blocks`` is ``(marks, K)``: ``marks``, shaped like ``comp.chunks.gap_code``,
     numbers which of the ``K`` blocks ends after each step (-1 for none). The last
@@ -2407,12 +2410,6 @@ def _run_compressed_smoother(
     data = whitened[:, 1 + p_off :] if n_columns else whitened[:, 0]
     post = _qr_whiten_and_posterior(data, whitened[:, 1 : 1 + p_off])
     offsets = (post.mean, jnp.linalg.cholesky(post.cov))
-    if n_columns:
-        offsets = (
-            jnp.concatenate([post.mean, -jnp.eye(n_columns)]),
-            jnp.zeros((p_nuis, p_off)).at[:p_off].set(offsets[1]),
-        )
-
     marks, n_blocks = (jnp.full(chunks.gap_code.shape, -1), 0) if blocks is None else blocks
     zero = (
         (jnp.zeros(n_state), jnp.zeros((n_state, n_state)), jnp.zeros((n_state, p_nuis + n_blocks))),
@@ -2423,7 +2420,7 @@ def _run_compressed_smoother(
         zero, (starts, chunks, marks), reverse=True,
     )
     cov_blocks = jnp.triu(blocks[0]) + jnp.triu(blocks[0], 1).T
-    spread = blocks[1] @ offsets[1][:p_off]
+    spread = blocks[1] @ offsets[1]
 
     _, (value0, var0) = _smoother_node(adj, (*at0, jnp.int32(node0)), model, offsets)
     n_rows = rows_h.shape[0]
@@ -2642,6 +2639,68 @@ def _run_compressed_associative_loglike(
         all_sin, jnp.concatenate([sex0[None], sexs_k], axis=0).reshape(-1, p_nuis)
     )
     return log_norm - 0.5 * qr_fin.quad - qr_fin.half_logdet
+
+
+def _psd_root(cov: jax.Array) -> jax.Array:
+    """A matrix ``R`` with ``R Rᵀ = cov``, for a covariance that may be singular."""
+    scale = jnp.sqrt(jnp.diag(cov))
+    scale = jnp.where(scale > 0.0, scale, 1.0)
+    values, vectors = jnp.linalg.eigh(cov / jnp.outer(scale, scale))
+    return scale[:, None] * vectors * jnp.sqrt(jnp.maximum(values, 0.0))
+
+
+def _simulate_compressed_states(
+    comp: _CompressedKalmanSchedule, dynamics: _KalmanStepDynamics, sigma_xi_inf: jax.Array,
+    key: jax.Array, rows_h: jax.Array, n_obs: int, n_draws: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Draw histories of the state from its prior, on a dense schedule.
+
+    Returns ``rows_h x`` at every node, shape ``(n_steps + 1, n_rows, n_draws)``,
+    and the value each measurement would see without offsets or errors,
+    ``(n_obs, n_draws)``.
+    """
+    slots, slot_obs, node0, chunks = _smoother_slots(comp, jnp.ones(n_obs, dtype=bool))
+    comp = comp._replace(meas_slots=slots)
+    dyn = _project_dynamics_channels(dynamics, comp.c_chan)
+    n_tr, r_ch = comp.n_tracks, comp.c_chan.shape[0]
+    root = _psd_root(jnp.block([[dyn.sig_ss, dyn.sig_s_xi], [dyn.sig_s_xi.T, dyn.sig_xi]]))
+    key_start, key_steps = jax.random.split(key)
+    xi = _psd_root(sigma_xi_inf) @ jax.random.normal(key_start, (sigma_xi_inf.shape[0], n_draws))
+    start = jnp.concatenate([jnp.zeros((n_tr, n_draws)), xi])
+    z_gp = jnp.zeros(start.shape[0] - n_tr - comp.c_obs.shape[1])
+
+    def _observe(x, meas_row):
+        idx, _, track = (a[meas_row] for a in comp.meas_slots)
+        return jax.vmap(lambda tr, i: _slot_h_vector(tr, i, comp, z_gp))(track, idx) @ x
+
+    def _step(x, step):
+        gap_code, keep, rate, chan, meas_row, number = step
+
+        def _predict(x):
+            noise = root @ jax.random.normal(
+                jax.random.fold_in(key_steps, number), (root.shape[0], n_draws)
+            )
+            tracks, xi = x[:n_tr], x[n_tr:]
+            integral = dyn.phi_s_xi @ xi + noise[:r_ch]
+            tracks = keep[:, None] * tracks + rate[:, None] * integral[chan]
+            return jnp.concatenate([tracks, dyn.phi_xi @ xi + noise[r_ch:]])
+
+        x = jax.lax.cond(gap_code == _STEP_PAD, lambda y: y, _predict, x)
+        return x, (rows_h @ x, _observe(x, meas_row))
+
+    def _chunk(x, inputs):
+        chunk, number = inputs
+        x, (rows, seen) = jax.lax.scan(_step, x, (*_smoother_steps(chunk), number))
+        obs = _smoother_compact(slot_obs[chunk.meas_row], chunk.row_take, slot_obs[-1, :1])
+        return x, (rows, obs, _smoother_compact(seen, chunk.row_take, jnp.zeros((1, n_draws))))
+
+    real = chunks.gap_code != _STEP_PAD  # number the steps without the empty places
+    number = jnp.cumsum(real.reshape(-1)).reshape(real.shape)
+    _, (rows, obs, seen) = jax.lax.scan(_chunk, start, (chunks, number))
+    (nodes,) = _assemble_smoother((rows_h @ start,), (rows,), chunks, comp.n_steps, rows_h.shape[0])
+    at = jnp.concatenate([slot_obs[node0], obs.reshape(-1)])
+    values = jnp.concatenate([_observe(start, node0), seen.reshape(-1, n_draws)])
+    return nodes, jnp.zeros((n_obs, n_draws)).at[at].set(values, mode="drop")
 
 
 def _prepare_compressed_dynamics(

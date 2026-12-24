@@ -169,11 +169,15 @@ from .likelihood import (  # noqa: E402
 # Production reconstruction
 from .reconstruction import (
     BackgroundWeights,
+    ProductionDraws,
     ProductionReconstruction,
     ReconstructionSetup,
+    SimulatedMeasurements,
     background_weights,
     production_log_likelihood,
     reconstruct_production,
+    sample_production,
+    simulate_measurements,
 )
 
 # MAP fitting
@@ -345,6 +349,10 @@ __all__ = [
     "production_log_likelihood",
     "ProductionReconstruction",
     "reconstruct_production",
+    "ProductionDraws",
+    "sample_production",
+    "SimulatedMeasurements",
+    "simulate_measurements",
     # fitting
     "MAPResult",
     "fit_map",

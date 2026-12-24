@@ -44,6 +44,20 @@ For averages over blocks of years, such as 20 yr means of solar activity, give
 time step). `history.block_mean` and `history.block_cov` then hold the averages
 and their covariance, which keeps track of how neighbouring blocks trade off.
 
+`sample_production` draws whole histories that explain the measurements, and
+`simulate_measurements` makes up measurements with the same dates and errors, to
+test a method on. Each gives the same answer for the same key. Give the two
+different keys when you use them together:
+
+```python
+import jax
+
+key_draws, key_fake = jax.random.split(jax.random.PRNGKey(0))
+draws = tt.sample_production(model, kernel, setup, key_draws, n_draws=50)
+fake = tt.simulate_measurements(model, kernel, setup, key_fake, n_datasets=10)
+again = tt.reconstruct_production(model, kernel, setup.with_d14c(fake.d14c[0]))
+```
+
 `background_weights` weighs a pattern of ¹⁴C, such as the step a single event
 would leave, against everything else that moves the measurements. Continuing the
 example above:
