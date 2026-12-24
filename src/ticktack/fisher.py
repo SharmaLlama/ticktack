@@ -581,6 +581,28 @@ def _remove_span(q: jax.Array, b: jax.Array) -> jax.Array:
     return b - q @ (q.T @ b)
 
 
+# The derivative rules below are those of Golub & Pereyra (1973) for constant rank.
+# Differentiating the SVD itself gives NaN when two singular values are equal (for
+# example both zero), so the rules only ever differentiate each other.
+@jax.custom_jvp
+def _pinv(a: jax.Array) -> jax.Array:
+    """Pseudo-inverse of ``a``, which may have zero or repeated columns."""
+    q, inv_s, vt = _span_basis(a)
+    return (vt.T * inv_s) @ q.T
+
+
+@_pinv.defjvp
+def _pinv_jvp(primals, tangents):
+    (a,), (da,) = primals, tangents
+    p = _pinv(a)
+    tangent = (
+        -p @ (da @ p)
+        + p @ (p.T @ (da.T - (da.T @ a) @ p))
+        + (da.T - p @ (a @ da.T)) @ (p.T @ p)
+    )
+    return p, tangent
+
+
 @jax.custom_jvp
 def _project_off(a: jax.Array, b: jax.Array) -> jax.Array:
     """The part of ``b`` that no combination of the columns of ``a`` can explain.
@@ -594,13 +616,25 @@ def _project_off(a: jax.Array, b: jax.Array) -> jax.Array:
 
 @_project_off.defjvp
 def _project_off_jvp(primals, tangents):
-    # Derivative of an orthogonal projector (Golub & Pereyra 1973). Differentiating
-    # the SVD itself gives NaN when two singular values are equal, e.g. both zero.
     (a, b), (da, db) = primals, tangents
-    q, inv_s, vt = _span_basis(a)
-    a_pinv = (vt.T * inv_s) @ q.T
-    perp = _remove_span(q, b)
-    return perp, _remove_span(q, db - da @ (a_pinv @ b)) - a_pinv.T @ (da.T @ perp)
+    p = _pinv(a)
+
+    def off(v: jax.Array) -> jax.Array:
+        v = v - a @ (p @ v)
+        return v - a @ (p @ v)
+
+    perp = off(b)
+    return perp, off(db - da @ (p @ b)) - p.T @ (da.T @ perp)
+
+
+def _unit_columns(a: jax.Array) -> jax.Array:
+    """``a`` with each column scaled to unit length, which leaves its span unchanged.
+
+    This stops one very large column (such as a tightly constrained nuisance) from
+    making the others look negligible. Columns that are zero are left alone.
+    """
+    square = jax.lax.stop_gradient(jnp.sum(a**2, axis=0))
+    return a / jnp.sqrt(jnp.where(square > 1e-26, square, 1.0))
 
 
 def cbm_fisher_spectrum(
@@ -752,7 +786,7 @@ def cbm_fisher_spectrum(
         a_theta_full = jnp.concatenate(
             [w_theta, jnp.zeros((p_psi, p_full), dtype=jnp.float64)], axis=0
         )
-        j_full_perp = _project_off(a_psi, a_theta_full)
+        j_full_perp = _project_off(_unit_columns(a_psi), a_theta_full)
     else:
         j_full_perp = w_theta
 
