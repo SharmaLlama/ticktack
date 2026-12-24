@@ -896,6 +896,14 @@ def _delta_y_to_d14c(
     return selected + jnp.asarray(delta_lab, dtype=jnp.float64)
 
 
+def _require_fixed_matrix(solver: object, routine: str, instead: str) -> None:
+    """Raise `ValueError` if `solver` has a ``matrix_A_fn`` that `routine` would ignore."""
+    if getattr(solver, "matrix_A_fn", None) is not None:
+        raise ValueError(
+            f"{routine} uses the box model's fixed matrix, so it would silently ignore the "
+            f"solver's matrix_A_fn (such as seasonal exchange). {instead}")
+
+
 class AbstractSolver(zdx.Base):
     """Abstract base solver for ``ticktack 2.0`` radiocarbon propagation."""
 
@@ -1744,6 +1752,10 @@ class _AdaptiveODESolver(AbstractSolver):
                     "Seasonal exchange needs fixed carbon masses: drop masses_fn and use a "
                     "model whose masses do not change with time."
                 )
+            if getattr(self, "_custom_backend_fn", None) is not None:
+                raise ValueError(
+                    "A ModaxSolver backend_fn is not given the matrix, so it would ignore "
+                    "seasonal exchange. Leave out backend_fn, or use DiffraxSolver.")
             self.matrix_A_fn.check(cbm)
             return
         if not self._uses_time_varying_masses(cbm) or (t_np := _concrete(ts)) is None:

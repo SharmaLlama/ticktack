@@ -165,3 +165,8 @@ years = jnp.arange(772.0, 778.0)
 trop_north = cbm.topology.box_index("Troposphere", "north")
 d14c = solver.predict_d14c(cbm, spike, years + 0.33, years + 0.75, box_indices=trop_north)
 ```
+
+A negative amplitude makes the phase the time of slowest exchange. To fit amplitude and phase,
+build the terms and the solver inside the function you differentiate or `jit`; the
+[`ticktack.seasonal`](api/solvers_model.md) notes show how. Routines that assume one fixed
+matrix, such as the field fits and the marginalized solar and GP terms, raise `ValueError`.

@@ -10,7 +10,8 @@ exchange is made faster in one season and slower in the opposite one, multiplyin
 
 where ``t`` is the calendar year (CE, decimal), ``S`` the ``amplitude`` (0.5 means the rate
 swings from 50 % above to 50 % below its yearly mean) and ``phase`` the fraction of the year
-at which the exchange is fastest (0.37 is mid-May).
+at which the exchange is fastest (0.37 is mid-May) when ``amplitude`` is positive. A negative
+``amplitude`` is allowed, and makes the exchange slowest then.
 
 What the model cannot represent:
 
@@ -32,13 +33,35 @@ Starting a calculation
 ----------------------
 A solve starts from the equilibrium of the *unmodulated* model, which is not the repeating
 yearly cycle of the seasonal one. Set ``t_equilibrium`` some decades before the first data
-so that the difference dies away. In ``Brehm21`` with a northern amplitude of 0.5, the
-atmosphere starts several permil off the cycle and is within 0.002 permil after 50 years;
-for other settings, check that an earlier year changes nothing. Do not pass ``t0`` or ``y0``
+so that the difference dies away. In ``Brehm21`` with a northern amplitude of 0.5 and phase
+0.37, on 1 January the stratosphere starts 2.5 permil off the cycle and the troposphere less
+than 0.5; after 50 years both are within 0.002 permil. For other settings, check that an
+earlier year changes nothing. Do not pass ``t0`` or ``y0``
 as well, because ``t_equilibrium`` is then ignored::
 
     exchange = SeasonalExchange((SeasonalTerm("north_stratosphere", 0.5, 0.37),))
     solver = DiffraxSolver(matrix_A_fn=exchange.matrix_A_fn(cbm), t_equilibrium=1850.0)
+
+What works with it
+------------------
+Solve with ``DiffraxSolver``, or ``ModaxSolver`` without a ``backend_fn``: predictions,
+explicit (sampled or optimized) production values, and marginalized offsets and trends.
+Routines that assume one fixed matrix raise `ValueError` when given such a solver: the field
+fits, marginalized solar, GP and field terms, the Kalman likelihoods, ``impulse_response``
+and ``transfer_function``. Functions that take only a box model (``evidence_grid``,
+``select_gp_kernel``, the Fisher forecasts) never see the season.
+
+Fitting ``amplitude`` and ``phase``
+-----------------------------------
+Build the terms and the solver inside the function you differentiate or ``jit``. A solver
+built outside it for each new value compiles again every time. Traced amplitudes are not
+checked to lie between -1 and 1, so give them a prior or transform that keeps them there::
+
+    @jax.jit
+    def predict(amplitude, phase):
+        exchange = SeasonalExchange((SeasonalTerm("north_stratosphere", amplitude, phase),))
+        solver = DiffraxSolver(matrix_A_fn=exchange.matrix_A_fn(cbm), t_equilibrium=1850.0)
+        return RadiocarbonModel(cbm, production, solver=solver).predict_d14c(data, concat=True)
 """
 
 from __future__ import annotations
@@ -170,6 +193,9 @@ class SeasonalExchange(eqx.Module):
     def matrix_A_fn(self, cbm: CarbonBoxModel) -> SeasonalMatrix:
         """The ``A(t)`` callable for ``DiffraxSolver(matrix_A_fn=...)``.
 
+        Give the solver a ``t_equilibrium`` some decades before the first data as well: a
+        solve otherwise starts from the equilibrium of the unmodulated model.
+
         Parameters
         ----------
         cbm : CarbonBoxModel
@@ -179,7 +205,7 @@ class SeasonalExchange(eqx.Module):
         -------
         SeasonalMatrix
             Maps a year (CE) to the ``(n_boxes, n_boxes)`` matrix in yr^-1. A solver rebuilds
-            it from the model being solved, so the two cannot disagree.
+            it from the boxes and rates of the model being solved, so the two cannot disagree.
         """
         matrix = SeasonalMatrix(self, cbm)
         matrix.check(cbm)
@@ -192,16 +218,24 @@ class SeasonalMatrix:
     def __init__(self, exchange: SeasonalExchange, cbm: CarbonBoxModel):
         self.exchange = exchange
         self.cbm = cbm
-        self.pairs = tuple(_box_pair(cbm, term.kind) for term in exchange.terms)
 
     def __call__(self, t: ArrayLike) -> jax.Array:
         return self.matrix(self.cbm, t)
 
     def matrix(self, cbm: CarbonBoxModel, t: ArrayLike) -> jax.Array:
-        """``A(t)`` built on the rates of `cbm`."""
+        """``A(t)`` built on the boxes and rates of `cbm`."""
         A0 = cbm.matrix_A()
+        pairs = [_box_pair(cbm, term.kind) for term in self.exchange.terms]
+        if pairs and _concrete(A0) is None:
+            # `check` could not look at traced values, so test the balance here.
+            M = cbm.reservoir_masses()
+            unbalanced = jnp.stack([~_balanced(A0, M, i, j) for i, j in pairs])
+            A0 = eqx.error_if(
+                A0, jnp.any(unbalanced),
+                "A seasonal term would change the box masses: its exchange carries different "
+                "amounts of carbon each way in this model.")
         A = A0
-        for term, (i, j) in zip(self.exchange.terms, self.pairs):
+        for term, (i, j) in zip(self.exchange.terms, pairs):
             swing = term.amplitude * jnp.cos(2.0 * jnp.pi * (t - term.phase))
             # Change both directions, taking from each box what the other gains.
             to_j, to_i = swing * A0[j, i], swing * A0[i, j]
@@ -210,21 +244,27 @@ class SeasonalMatrix:
         return A
 
     def check(self, cbm: CarbonBoxModel) -> None:
-        """Raise `ValueError` unless each modulated exchange carries equal carbon both ways.
+        """Raise `ValueError` unless `cbm` has each pair of boxes, exchanging carbon equally.
 
-        Otherwise speeding it up would move carbon from one box to the other. Skipped when
-        the model's values are traced (inside ``jit``).
+        Otherwise speeding the exchange up would move carbon from one box to the other. The
+        values of a traced model (inside ``jit``) are tested by `matrix` instead.
         """
+        pairs = [_box_pair(cbm, term.kind) for term in self.exchange.terms]
         A0, M = _concrete(cbm.matrix_A()), _concrete(cbm.reservoir_masses())
         if A0 is None or M is None:
             return
-        for term, (i, j) in zip(self.exchange.terms, self.pairs):
-            there, back = A0[j, i] * M[i], A0[i, j] * M[j]
-            if not (there > 0.0 and abs(there - back) <= 1e-9 * there):
+        for term, (i, j) in zip(self.exchange.terms, pairs):
+            if not _balanced(A0, M, i, j):
                 raise ValueError(
-                    f"{term.kind} cannot be seasonal in this model: it carries {there:.4g} "
-                    f"GtC/yr one way and {back:.4g} the other, so modulating it would change "
-                    "the box masses. Leave this term out.")
+                    f"{term.kind} cannot be seasonal in this model: it carries "
+                    f"{A0[j, i] * M[i]:.4g} GtC/yr one way and {A0[i, j] * M[j]:.4g} the other, "
+                    "so modulating it would change the box masses. Leave this term out.")
+
+
+def _balanced(A0, M, i: int, j: int):
+    """Whether boxes `i` and `j` exchange the same, non-zero, amount of carbon each way."""
+    there, back = A0[j, i] * M[i], A0[i, j] * M[j]
+    return (there > 0.0) & (abs(there - back) <= 1e-9 * there)
 
 
 def _box_pair(cbm: CarbonBoxModel, kind: str) -> tuple[int, int]:
