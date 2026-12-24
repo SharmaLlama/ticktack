@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import scipy.linalg as sla
+import scipy.stats
 import tinygp
 from tinygp.kernels import quasisep
 
@@ -955,3 +956,181 @@ def test_too_short_a_length_scale_is_named(cbm, dataset, family, scale):
         with pytest.raises(ValueError, match=f"{family} {scale} yr"):
             call()
     assert np.isnan(jax.jit(lambda: tt.production_log_likelihood(model, kernel, setup))())
+
+
+def _dense_joint(model, dataset, pars, extra, used):
+    """Prior and posterior of everything a draw holds, by the textbook formulae.
+
+    The quantities are production and the reported boxes at ``NODES``, three block
+    averages, the fitted values and the offsets.
+    """
+    n_obs, q = dataset.n_obs, float(model.q_std)
+    blocks = [(-24, 30), (30, 3000), (3000, 9840)]
+    joint = _gp_covariance(model, dataset, pars, NODES, list(REPORTED), blocks)
+    x, widths, mean = _design(model, dataset, extra)
+    y_ss = np.asarray(model.cbm.steady_state_c14(q_std=model.q_std, alpha_unit=model.alpha_unit))
+    mass = np.asarray(model.cbm.relative_reservoir_masses())
+    boxes = list(REPORTED)
+    ratio = y_ss[boxes] / y_ss[np.asarray(model.cbm.topology.trop_box_indices)].sum() / mass[boxes]
+
+    b_node = np.zeros((1 + len(boxes), x.shape[1]))
+    b_node[:, 0] = widths[0] * np.r_[q / 1000.0, ratio]
+    b_block = np.zeros((len(blocks), x.shape[1]))
+    b_block[:, 0] = widths[0] * q / 1000.0
+    b_offsets = sla.block_diag(np.diag(widths), np.asarray(extra.prior_root))
+    b = np.concatenate([np.tile(b_node, (len(NODES), 1)), b_block, x, b_offsets])
+    prior = np.r_[
+        np.tile(np.r_[q, 1000.0 * (ratio - 1.0)], len(NODES)),
+        np.full(len(blocks), q),
+        mean,
+        np.zeros(widths.size),
+        np.asarray(extra.prior_mean),
+    ]
+    # ``joint`` holds the measurements, then the blocks, then the values at nodes.
+    n_block = n_obs + len(blocks)
+    order = np.r_[np.arange(n_block, joint.shape[0]), np.arange(n_obs, n_block), np.arange(n_obs)]
+    n_off = b_offsets.shape[0]
+    k_xx = sla.block_diag(joint[np.ix_(order, order)], np.zeros((n_off, n_off))) + b @ b.T
+    a = np.concatenate([joint[order, :n_obs], np.zeros((n_off, n_obs))]) + b @ x.T
+    c = joint[:n_obs, :n_obs] + x @ x.T + np.diag(_noise_variance(dataset, model.error_model))
+    gain = np.linalg.solve(c[np.ix_(used, used)], a[:, used].T).T
+    posterior = prior + gain @ (np.asarray(dataset.d14c_flat) - mean)[used]
+    return (
+        (posterior, k_xx - gain @ a[:, used].T),
+        (np.r_[prior, mean], np.block([[k_xx, a], [a.T, c]])),
+        blocks,
+    )
+
+
+def _stacked(draws, fitted, d14c):
+    """The same quantities, in the same order, one row per draw."""
+    nodes = np.array(NODES) + 24  # the first block edge starts the record 24 steps early
+    at_nodes = np.concatenate(
+        [np.asarray(draws.production)[:, nodes, None], np.asarray(d14c)[:, nodes]], axis=2
+    )
+    return np.concatenate(
+        [at_nodes.reshape(len(fitted), -1), draws.block, fitted, draws.offset], axis=1
+    )
+
+
+def _check_sample(sample, mean, cov):
+    """Draws agree with a Gaussian within their Monte Carlo errors.
+
+    The mean and each covariance within 5 standard errors. Then the combinations of
+    quantities: the chi squared of those the covariance resolves, and no scatter
+    along the ones it says hardly vary.
+    """
+    n = len(sample)
+    sd = np.sqrt(np.diag(cov))
+    assert np.all(np.abs(sample.mean(0) - mean) <= 5.0 * sd / np.sqrt(n))
+    centred = (sample - mean) / sd
+    correlation = cov / np.outer(sd, sd)
+    se = np.sqrt((1.0 + correlation**2) / n)
+    assert np.all(np.abs(centred.T @ centred / n - correlation) <= 5.0 * se)
+    values, vectors = np.linalg.eigh(correlation)
+    along = np.mean((centred @ vectors) ** 2, axis=0)
+    kept = values > 1e-4
+    dof = n * kept.sum()
+    assert abs(n * np.sum(along[kept] / values[kept]) - dof) <= 3.3 * np.sqrt(2.0 * dof)
+    assert np.all(along[~kept] <= 1e-4 * (1.0 + 5.0 * np.sqrt(2.0 / n)))
+
+
+def _draw_problem(cbm, masked):
+    """A small problem with a laboratory offset, an extra term and three blocks."""
+    dataset, model = _short_dataset(), _model(cbm, _errors())
+    design = np.zeros((dataset.n_obs, 1))
+    design[2:5] = [[1.0], [2.0], [3.0]]
+    extra = tt.LinearMarginal(design, prior_mean=1.0, prior_sd=4.0)
+    used = np.ones(dataset.n_obs, dtype=bool)
+    if masked:
+        used[[1, 4, 5, 9]] = False
+    dense = _dense_joint(model, dataset, TWO_TERMS, extra, used)
+    start = min(float(np.min(s.quadrature_windows()[0])) for s in dataset.series)
+    edges = start + STEP * np.array([-24, 30, 3000, 9840])
+    setup = tt.ReconstructionSetup(
+        dataset, step_years=STEP, extra_terms=extra, report_boxes=REPORTED, report_edges=edges
+    ).with_used(used)
+    return model, setup, dense
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_draws_match_dense(cbm, masked):
+    model, setup, ((mean, cov), _, _) = _draw_problem(cbm, masked)
+    kernel, key = _kernel(TWO_TERMS), jax.random.PRNGKey(3)
+    draws = tt.sample_production(model, kernel, setup, key, n_draws=640)
+    _check_sample(_stacked(draws, draws.fitted, draws.d14c), mean, cov)
+
+
+def test_draws_repeat_with_the_key(cbm):
+    dataset = tt.Dataset([*_dataset().series[:2], _dataset().series[3]])  # 13 yr
+    model, kernel = _model(cbm), _kernel(ONE_TERM)
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP)
+    key = jax.random.PRNGKey(3)
+    draws = tt.sample_production(model, kernel, setup, key, n_draws=70)
+    # The same key gives the same draws, however many are asked for, also under jit.
+    few = jax.jit(tt.sample_production, static_argnames="n_draws")(
+        model, kernel, setup, key, n_draws=3
+    )
+    np.testing.assert_allclose(few.production, draws.production[:3], rtol=1e-10)
+    np.testing.assert_allclose(few.offset, draws.offset[:3], rtol=1e-10, atol=1e-10)
+    other = tt.sample_production(model, kernel, setup, jax.random.PRNGKey(4), n_draws=1)
+    assert not np.allclose(other.production, draws.production[:1])
+    np.testing.assert_allclose(
+        draws.log_likelihood, tt.production_log_likelihood(model, kernel, setup)
+    )
+    assert draws.block is None and draws.offset_names[0] == "level"
+
+
+def test_simulated_data_match_dense(cbm):
+    model, setup, (_, (mean, cov), _) = _draw_problem(cbm, masked=True)
+    kernel, key = _kernel(TWO_TERMS), jax.random.PRNGKey(5)
+    fake = tt.simulate_measurements(model, kernel, setup, key, n_datasets=640)
+    sample = _stacked(fake, fake.fitted, fake.box_d14c)
+    _check_sample(np.concatenate([sample, fake.d14c], axis=1), mean, cov)
+    # A mask changes nothing: every measurement is simulated.
+    every = setup.with_used(np.ones(setup.dataset.n_obs, dtype=bool))
+    again = tt.simulate_measurements(model, kernel, every, key, n_datasets=3)
+    np.testing.assert_allclose(again.d14c, fake.d14c[:3], rtol=1e-12)
+
+
+def test_simulating_student_t_errors(cbm):
+    dof, n = 5.0, 640
+    dataset = _short_dataset()
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP)
+    model = _model(cbm, _errors(student_t_dof=dof))
+    with pytest.raises(ValueError, match="sample_production has no formula"):
+        tt.sample_production(model, _kernel(ONE_TERM), setup, jax.random.PRNGKey(0), n_draws=2)
+    fake = tt.simulate_measurements(
+        model, _kernel(ONE_TERM), setup, jax.random.PRNGKey(0), n_datasets=n
+    )
+    scale = np.sqrt(_noise_variance(dataset, _errors()))
+    errors = np.asarray(fake.d14c - fake.fitted) / scale
+    # Student-t: more in the tails than a Gaussian of the same scale.
+    tail = np.mean(np.abs(errors) > 3.0)
+    expected = 2.0 * scipy.stats.t.sf(3.0, dof)
+    assert abs(tail - expected) <= 5.0 * np.sqrt(expected / errors.size)
+
+
+def test_simulating_without_a_kernel(cbm):
+    dataset = _short_dataset()
+    setup = tt.ReconstructionSetup(dataset, step_years=STEP, level_prior_sd=1e-9)
+    spike = tt.MiyakeSpike(fluence=6.5, duration=0.25, t_start=774.5)
+    production = tt.ProductionSum(steady=tt.SteadyProduction(1.76), spike=spike)
+    model = tt.RadiocarbonModel(cbm, production)
+    fake = tt.simulate_measurements(model, None, setup, jax.random.PRNGKey(0), n_datasets=2)
+    np.testing.assert_allclose(fake.production, 1.76, atol=1e-8)
+    np.testing.assert_allclose(fake.model_production, spike.delta_q(fake.year), atol=1e-12)
+    predicted = model.predict_d14c(dataset, concat=True)
+    errors = np.asarray(fake.d14c) - np.asarray(predicted)
+    assert np.all(np.abs(errors) < 6.0 * np.asarray(dataset.sigma_flat))
+    # With no error model there are still series offsets, here what each sample holds.
+    of_sample = fake.offset[:, 1 + np.asarray(dataset.series_indices)]
+    np.testing.assert_allclose(fake.fitted - predicted, of_sample, atol=1e-6)
+
+
+@pytest.mark.parametrize("function", [tt.sample_production, tt.simulate_measurements])
+def test_number_of_draws_must_be_positive(cbm, function):
+    setup = tt.ReconstructionSetup(_short_dataset(), step_years=STEP)
+    for bad in (0, -1, 2.5):
+        with pytest.raises(ValueError, match="whole number"):
+            function(_model(cbm), _kernel(ONE_TERM), setup, jax.random.PRNGKey(0), bad)
