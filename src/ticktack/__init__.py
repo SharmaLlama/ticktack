@@ -97,6 +97,7 @@ from .solvers import (  # noqa: E402
 
 # Data
 from .error_model import ErrorModel  # noqa: E402
+from .seasonal import SeasonalExchange, SeasonalTerm  # noqa: E402
 from .timing import shift_timing, timing_mixture_log_likelihood  # noqa: E402
 from .data import (  # noqa: E402
     BUNDLED_DATASET_CATALOGUE,
@@ -133,6 +134,8 @@ from .linear import (  # noqa: E402
 # Fisher / information-geometry
 from .fisher import (  # noqa: E402
     CBMModeImpulseResult,
+    FisherPrior,
+    FisherSettings,
     FisherSpectrumResult,
     RelaxationModesResult,
     cbm_fisher_spectrum,
@@ -269,6 +272,8 @@ __all__ = [
     "BUNDLED_DATASET_CATALOGUE",
     "Dataset",
     "ErrorModel",
+    "SeasonalExchange",
+    "SeasonalTerm",
     "shift_timing",
     "timing_mixture_log_likelihood",
     "TreeRingSeries",
@@ -301,6 +306,8 @@ __all__ = [
     "RelaxationModesResult",
     "cbm_fisher_spectrum",
     "cbm_gp_fisher_spectrum",
+    "FisherPrior",
+    "FisherSettings",
     "cbm_mode_impulse_responses",
     "expected_fisher",
     "fisher_projection",
